@@ -1,72 +1,150 @@
-# Tuneberth（听泊）
+<div align="center">
 
-项目仓库：[yzfh-ty/Tuneberth](https://github.com/yzfh-ty/Tuneberth)。
+<p>
+  <img src="assets/images/tuneberth_logo.png" alt="Tuneberth · 听泊图标" width="120" height="120" />
+</p>
 
-项目路径：`E:\project\flutter\Tuneberth`。Flutter 工程名为 `tuneberth`，Android 包名为 `de.tyverse.tuneberth`。
+<h1>Tuneberth · 听泊</h1>
 
-Flutter 客户端框架，目标平台为 Windows、Linux、Android。新版本计划使用 115 OpenAPI，音乐库也为本地文件夹预留了接口。
+<p><strong>让网盘音乐与本地收藏相聚。</strong></p>
 
-目前包含黑白灰深浅主题、桌面侧栏与手机底部导航、音乐库/收藏/歌单/设置空状态，以及认证凭据、OpenAPI、音乐仓储和播放引擎的接口。界面沿用旧项目的应用图标和主题色。
+<p>
+面向 Windows、Linux 与 Android 的个人音乐播放器。<br />
+计划接入 115 OpenAPI 与本地音乐库，当前处于 Flutter 客户端框架阶段。
+</p>
 
-账号连接、文件夹选择、标签解析、数据库、实际音频播放与系统媒体控制尚未接入；对应按钮保持禁用。主题切换当前只在本次运行中生效。框架中没有 Cookie 客户端、Go 服务、自研 Rust 模块或内置 AppSecret。
+<p>
+  <a href="https://flutter.dev/"><img src="https://img.shields.io/badge/Flutter-3.47.5-02569B?logo=flutter&amp;logoColor=white" alt="Flutter 3.47.5" /></a>
+  <a href="https://dart.dev/"><img src="https://img.shields.io/badge/Dart-3.13.4%2B-0175C2?logo=dart&amp;logoColor=white" alt="Dart 3.13.4+" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20Linux%20%7C%20Android-555555" alt="目标平台：Windows、Linux、Android" /></a>
+  <a href="https://github.com/yzfh-ty/Tuneberth/stargazers"><img src="https://img.shields.io/github/stars/yzfh-ty/Tuneberth?style=flat" alt="GitHub stars" /></a>
+  <a href="https://github.com/yzfh-ty/Tuneberth/issues"><img src="https://img.shields.io/github/issues/yzfh-ty/Tuneberth?style=flat" alt="GitHub issues" /></a>
+</p>
 
-## 开发
+<p>
+  <a href="#功能特性">功能特性</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#项目结构">项目结构</a> ·
+  <a href="#开发计划">开发计划</a> ·
+  <a href="#问题反馈">问题反馈</a>
+</p>
 
-生成时使用 Flutter 3.47.5 / Dart 3.13.4。先安装与 `pubspec.yaml` 兼容的 Flutter SDK：
+</div>
 
-```powershell
+---
+
+## 项目简介
+
+Tuneberth（听泊）是一个使用 Flutter 构建的个人音乐播放器项目，希望将 115 网盘中的音乐与本地收藏汇聚到同一个音乐库，在桌面和手机上提供一致的浏览与播放体验。
+
+项目面向 Windows、Linux 和 Android，围绕认证凭据、115 OpenAPI、音乐仓储和播放引擎划分接口，为后续接入云端与本地音乐来源做准备。
+
+> **当前进度：客户端框架已搭建。** 可以体验导航、主题切换和页面布局；115 账号连接、本地文件夹选择、标签解析、数据库、实际音频播放与系统媒体控制仍待接入，相关按钮暂时禁用。
+
+## 功能特性
+
+| 功能 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 自适应导航 | 已实现 | 桌面侧栏与手机底部导航随窗口宽度切换 |
+| 深浅主题 | 已实现 | 黑白灰配色，支持浅色、深色及跟随系统；主题选择暂未持久化 |
+| 音乐库、收藏与歌单 | 页面框架 | 已提供导航与空状态，等待音乐数据接入 |
+| 音乐来源设置 | 页面框架 | 已提供 115 账号和本地文件夹入口，连接功能待实现 |
+| 播放控制栏 | 页面框架 | 已搭建曲目信息与控制布局，实际播放待实现 |
+| 认证与 OpenAPI | 接口已定义 | 已定义 token 模型、安全存储及云端访问接口 |
+| 音乐仓储与播放引擎 | 接口已定义 | 为音乐来源聚合和各平台播放适配预留边界 |
+
+## 快速开始
+
+### 环境准备
+
+项目生成时使用 **Flutter 3.47.5 / Dart 3.13.4**，Dart SDK 约束见 [pubspec.yaml](pubspec.yaml)。请先安装兼容的 Flutter SDK，并准备目标平台工具链：
+
+| 平台 | 开发环境 | 验证进度 |
+| --- | --- | --- |
+| Windows | Windows、Visual Studio 的“使用 C++ 的桌面开发”工作负载 | 已有 Debug 编译与启动验证 |
+| Linux | 带图形桌面的 Linux 环境及 Flutter Linux 桌面工具链 | 平台工程已生成，待编译与运行验证 |
+| Android | Android SDK、模拟器或开启 USB 调试的设备 | 平台工程已生成，待编译与运行验证 |
+
+使用 `flutter doctor` 检查开发环境。
+
+### 获取并运行
+
+```sh
+git clone https://github.com/yzfh-ty/Tuneberth.git
+cd Tuneberth
 flutter pub get
+```
+
+Windows 桌面：
+
+```sh
 flutter run -d windows
 ```
 
-Linux 在带图形桌面的 Linux 环境运行 `flutter run -d linux`；Android 在连接设备后运行 `flutter run -d <device-id>`。三端分别需要其平台工具链。
+Linux 桌面，在 Linux 环境中运行：
 
-```powershell
+```sh
+flutter run -d linux
+```
+
+Android，先查询设备，再替换命令中的 `<device-id>`：
+
+```sh
+flutter devices
+flutter run -d <device-id>
+```
+
+启动后可以浏览音乐库、收藏、歌单与设置页面，并体验主题切换。
+
+## 项目结构
+
+```text
+lib/
+  main.dart                       应用入口
+  app/                            应用外壳、主题与自适应导航
+  core/
+    auth/                         token 模型与安全存储接口
+    network/                      OpenAPI 访问接口
+  features/
+    library/domain/               曲目模型与音乐仓储接口
+    playback/domain/              临时播放源与播放引擎接口
+    playback/presentation/        播放控制栏
+    settings/presentation/        音乐来源与外观设置
+  shared/widgets/                 共用空状态组件
+assets/images/                    应用图片资源
+android/                          Android 平台工程
+windows/                          Windows 平台工程
+linux/                            Linux 平台工程
+test/                             导航、主题与多视口布局测试
+```
+
+Flutter 工程名为 `tuneberth`，Android 包名为 `de.tyverse.tuneberth`。平台源码、`pubspec.lock` 和应用资源纳入版本管理；构建缓存、IDE 文件、签名文件和本地凭据由 `.gitignore` 排除。
+
+## 开发计划
+
+- [x] 搭建 Flutter 工程与 Windows、Linux、Android 平台目录。
+- [x] 实现自适应导航、深浅主题和主要页面空状态。
+- [x] 定义认证凭据、OpenAPI、音乐仓储与播放引擎接口。
+- [ ] 接入 115 OpenAPI 认证、凭据安全存储与音乐文件访问。
+- [ ] 接入本地文件夹选择、音乐标签解析与数据库。
+- [ ] 实现音乐库数据、收藏与歌单管理。
+- [ ] 接入实际音频播放及系统媒体控制。
+- [ ] 持久化主题设置，并完成 Android、Linux 的构建与运行验证。
+
+## 开发与验证
+
+在提交改动前执行：
+
+```sh
 dart format --output=none --set-exit-if-changed lib test
 flutter analyze
 flutter test
 ```
 
-## 目录
+当前仓库的测试覆盖 375×812、768×1024、1280×800 下的导航与设置布局，以及主题切换。账号连接、真实音乐文件和音频播放需要在相关功能接入后补充验证。
 
-```text
-lib/
-  app/                         应用入口、主题和自适应导航
-  core/auth/                   token 模型及安全存储接口
-  core/network/                OpenAPI 访问接口
-  features/library/domain/     曲目模型和音乐仓储接口
-  features/playback/domain/    临时播放源与播放引擎接口
-  features/playback/presentation/
-  features/settings/presentation/
-  shared/widgets/              共用空状态组件
-android/ windows/ linux/       Flutter 生成的平台工程
-assets/images/                原应用图标
-test/                         导航、主题及多视口验证
-tmp/
-  legacy-qt/                  旧 PySide6/QML 实现及未提交修改归档
-  reference-projects/openlist/ OpenList 官方参考源码
-  Tuneberth-OpenAPI技术选型.md   技术评估和后续迁移方案
-```
+中文设计文档、迁移记录、旧版 PySide6/QML 归档和参考源码保存在本地 `tmp/` 目录，该目录不随仓库分发。115 OpenAPI 的实现参考 [OpenList](https://github.com/OpenListTeam/OpenList)，本地参考路径为 `tmp/reference-projects/openlist/drivers/115_open/`，仅用于阅读，不参与 Flutter 编译。
 
-`tmp/`、构建缓存、IDE 文件、签名文件和本地凭据均已忽略。Flutter 平台源码、`pubspec.lock` 和应用资源属于需要追踪的项目文件。
+## 问题反馈
 
-## 本次验证
-
-- Dart 格式检查和 `flutter analyze` 通过。
-- 375×812、768×1024、1280×800 下的导航和设置布局检查通过，主题切换检查通过；另生成四张 Flutter 渲染截图，共 8 项测试通过。
-- Windows Debug 编译和启动检查通过；测试进程已关闭，无监听端口残留。
-- Android/Linux 平台工程已生成，尚未在对应平台编译或运行。
-
-实际截图和验证说明保存在 `tmp/flutter-qa/`。独立视觉评审服务返回错误，本次进行了截图自查，未完成独立视觉评审。
-
-## 参考源码
-
-OpenList 来源为 <https://github.com/OpenListTeam/OpenList>，保留 `main` 分支源码快照，迁移时已移除其 `.git` 历史。115 OpenAPI 驱动位于 `tmp/reference-projects/openlist/drivers/115_open/`；其调用还依赖独立的 115 SDK，参见参考项目 `go.mod`。该项目仅用于阅读参考，不参与 Flutter 编译。
-
-归档详情见 `tmp/legacy-qt/归档说明.md`；设计取舍见 `tmp/Flutter框架设计说明.md`。
-
-## 开发文档
-
-详细中文 Markdown 文档见 [文档索引](tmp/docs/README.md)，包含项目状态、架构与接口、运行构建、OpenAPI/OpenList 参考、旧版迁移和测试验收。文档保存在被 Git 忽略的 `tmp/` 下，可在本地 Obsidian 阅读。
-
-迁移结果、包名调整和新路径验证见 [项目迁移记录](tmp/migration-tuneberth/迁移说明.md)。新仓库没有继承旧 Git 历史；`origin` 已配置为上述 GitHub 仓库。
+欢迎通过 [GitHub Issues](https://github.com/yzfh-ty/Tuneberth/issues) 提交问题或功能建议。反馈运行问题时，请附上操作系统、Flutter 版本、复现步骤与相关日志，便于定位。
