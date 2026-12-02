@@ -1,8 +1,10 @@
 import 'package:flutter/widgets.dart';
 
 import 'app/app.dart';
+import 'app/app_dependencies.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const TuneberthApp());
+  final dependencies = await AppDependencies.createLive();
+  runApp(TuneberthApp(dependencies: dependencies));
 }

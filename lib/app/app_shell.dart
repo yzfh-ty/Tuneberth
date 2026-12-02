@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
 
+import '../core/auth/auth_session.dart';
+import '../features/library/presentation/favorites_page.dart';
+import '../features/library/presentation/library_page.dart';
+import '../features/library/presentation/playlists_page.dart';
 import '../features/playback/presentation/player_bar.dart';
 import '../features/settings/presentation/settings_page.dart';
-import '../shared/widgets/empty_state.dart';
+import 'app_dependencies.dart';
 import 'app_theme.dart';
 
 enum AppSection {
@@ -22,10 +26,12 @@ class AppShell extends StatefulWidget {
     super.key,
     required this.themeMode,
     required this.onThemeModeChanged,
+    required this.dependencies,
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final AppDependencies dependencies;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -43,6 +49,7 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext context) {
+    final deps = widget.dependencies;
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxWidth < AppTheme.compactBreakpoint;
@@ -55,6 +62,7 @@ class _AppShellState extends State<AppShell> {
                 if (!compact)
                   _Sidebar(
                     selected: _section,
+                    authSession: deps.authSession,
                     onNavigate: _navigate,
                     onToggleTheme: _toggleTheme,
                   ),
@@ -67,7 +75,7 @@ class _AppShellState extends State<AppShell> {
                         onToggleTheme: _toggleTheme,
                         onSources: () => _navigate(AppSection.settings),
                       ),
-                      Expanded(child: _content()),
+                      Expanded(child: _content(compact)),
                     ],
                   ),
                 ),
@@ -77,7 +85,11 @@ class _AppShellState extends State<AppShell> {
           bottomNavigationBar: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              PlayerBar(compact: compact),
+              PlayerBar(
+                compact: compact,
+                coordinator: deps.playbackCoordinator,
+                libraryController: deps.libraryController,
+              ),
               if (compact)
                 NavigationBar(
                   selectedIndex: _section.index,
@@ -100,32 +112,35 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Widget _content() {
+  Widget _content(bool compact) {
+    final deps = widget.dependencies;
     return switch (_section) {
-      AppSection.library => EmptyState(
-        icon: Icons.library_music_outlined,
-        title: '你的音乐库还没有歌曲',
-        message: '连接 115 账号或添加本地音乐文件夹。',
-        actionLabel: '管理音乐来源',
-        onAction: () => _navigate(AppSection.settings),
+      AppSection.library => LibraryPage(
+        libraryController: deps.libraryController,
+        playbackCoordinator: deps.playbackCoordinator,
+        onManageSources: () => _navigate(AppSection.settings),
+        compact: compact,
       ),
-      AppSection.favorites => EmptyState(
-        icon: Icons.favorite_border,
-        title: '还没有收藏的歌曲',
-        message: '收藏喜欢的音乐，它们会出现在这里。',
-        actionLabel: '查看音乐库',
-        onAction: () => _navigate(AppSection.library),
+      AppSection.favorites => FavoritesPage(
+        libraryController: deps.libraryController,
+        playbackCoordinator: deps.playbackCoordinator,
+        onBrowseLibrary: () => _navigate(AppSection.library),
+        compact: compact,
       ),
-      AppSection.playlists => EmptyState(
-        icon: Icons.queue_music_outlined,
-        title: '你的歌单会出现在这里',
-        message: '用歌单整理不同场景下想听的音乐。',
-        actionLabel: '查看音乐库',
-        onAction: () => _navigate(AppSection.library),
+      AppSection.playlists => PlaylistsPage(
+        libraryController: deps.libraryController,
+        playbackCoordinator: deps.playbackCoordinator,
+        onBrowseLibrary: () => _navigate(AppSection.library),
+        compact: compact,
       ),
       AppSection.settings => SettingsPage(
         themeMode: widget.themeMode,
         onThemeModeChanged: widget.onThemeModeChanged,
+        authSession: deps.authSession,
+        open115Gateway: deps.open115Gateway,
+        libraryController: deps.libraryController,
+        playbackCoordinator: deps.playbackCoordinator,
+        preferences: deps.preferences,
       ),
     };
   }
@@ -185,11 +200,13 @@ class _Header extends StatelessWidget {
 class _Sidebar extends StatelessWidget {
   const _Sidebar({
     required this.selected,
+    required this.authSession,
     required this.onNavigate,
     required this.onToggleTheme,
   });
 
   final AppSection selected;
+  final AuthSession authSession;
   final ValueChanged<AppSection> onNavigate;
   final VoidCallback onToggleTheme;
 
@@ -267,23 +284,50 @@ class _Sidebar extends StatelessWidget {
                   ),
                 ),
               const Spacer(),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '未连接 115',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+              AnimatedBuilder(
+                animation: authSession,
+                builder: (context, _) {
+                  final statusLabel = switch (authSession.status) {
+                    AuthStatus.connected =>
+                      authSession.user?.userName.isNotEmpty == true
+                          ? '115 · ${authSession.user!.userName}'
+                          : '已连接 115',
+                    AuthStatus.restoring => '正在恢复 115…',
+                    AuthStatus.authorizing => '等待 115 授权…',
+                    AuthStatus.error => '115 连接异常',
+                    AuthStatus.disconnected => '未连接 115',
+                  };
+                  return Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => onNavigate(AppSection.settings),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 6,
+                            ),
+                            child: Text(
+                              statusLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  IconButton(
-                    key: const ValueKey('theme-toggle'),
-                    onPressed: onToggleTheme,
-                    tooltip: '切换深浅主题',
-                    icon: const Icon(Icons.brightness_6_outlined),
-                  ),
-                ],
+                      IconButton(
+                        key: const ValueKey('theme-toggle'),
+                        onPressed: onToggleTheme,
+                        tooltip: '切换深浅主题',
+                        icon: const Icon(Icons.brightness_6_outlined),
+                      ),
+                    ],
+                  );
+                },
               ),
             ],
           ),

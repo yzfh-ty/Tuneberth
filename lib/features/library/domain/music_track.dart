@@ -11,14 +11,152 @@ final class MusicTrack {
     this.album = '',
     this.duration,
     this.artwork,
+    this.albumArtist = '',
+    this.genre = '',
+    this.year = 0,
+    this.trackNumber = 0,
+    this.discNumber = 0,
+    this.fileName = '',
+    this.extension = '',
+    this.fileSize = 0,
+    this.sha1 = '',
+    this.pickCode = '',
+    this.parentId = '',
+    this.filePath = '',
+    this.modifiedAt = 0,
+    this.bitrate = 0,
+    this.sampleRate = 0,
+    this.channels = 0,
+    this.lyrics = '',
+    this.coverPath = '',
+    this.metadataLoaded = false,
   });
 
   final String id;
   final String sourceId;
-  final MusicSourceType sourceType;
   final String title;
+  final MusicSourceType sourceType;
   final String artist;
   final String album;
   final Duration? duration;
   final Uri? artwork;
+  final String albumArtist;
+  final String genre;
+  final int year;
+  final int trackNumber;
+  final int discNumber;
+  final String fileName;
+  final String extension;
+  final int fileSize;
+  final String sha1;
+  final String pickCode;
+  final String parentId;
+  final String filePath;
+  final int modifiedAt;
+  final int bitrate;
+  final int sampleRate;
+  final int channels;
+  final String lyrics;
+  final String coverPath;
+  final bool metadataLoaded;
+
+  String get displayTitle {
+    final trimmed = title.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    final name = fileName.trim();
+    if (name.isEmpty) return id;
+    final dot = name.lastIndexOf('.');
+    return dot > 0 ? name.substring(0, dot) : name;
+  }
+
+  String get displayArtist => artist.trim().isEmpty ? '未知艺术家' : artist.trim();
+
+  String get displayAlbum => album.trim().isEmpty ? '未知专辑' : album.trim();
+
+  bool get isLocal => sourceType == MusicSourceType.local;
+
+  bool get isCloud => sourceType == MusicSourceType.cloud115;
+
+  bool get isLossless {
+    final ext = extension.trim().toLowerCase();
+    return const {
+      'flac',
+      'wav',
+      'alac',
+      'ape',
+      'aiff',
+      'aif',
+      'wv',
+      'dsf',
+      'dff',
+    }.contains(ext);
+  }
+
+  String get formatBadge {
+    final ext = extension.trim().toUpperCase();
+    if (ext.isEmpty) return isCloud ? '115' : 'LOCAL';
+    return ext;
+  }
+
+  MusicTrack copyWith({
+    String? id,
+    String? sourceId,
+    MusicSourceType? sourceType,
+    String? title,
+    String? artist,
+    String? album,
+    Duration? duration,
+    bool clearDuration = false,
+    Uri? artwork,
+    bool clearArtwork = false,
+    String? albumArtist,
+    String? genre,
+    int? year,
+    int? trackNumber,
+    int? discNumber,
+    String? fileName,
+    String? extension,
+    int? fileSize,
+    String? sha1,
+    String? pickCode,
+    String? parentId,
+    String? filePath,
+    int? modifiedAt,
+    int? bitrate,
+    int? sampleRate,
+    int? channels,
+    String? lyrics,
+    String? coverPath,
+    bool? metadataLoaded,
+  }) {
+    return MusicTrack(
+      id: id ?? this.id,
+      sourceId: sourceId ?? this.sourceId,
+      sourceType: sourceType ?? this.sourceType,
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      album: album ?? this.album,
+      duration: clearDuration ? null : (duration ?? this.duration),
+      artwork: clearArtwork ? null : (artwork ?? this.artwork),
+      albumArtist: albumArtist ?? this.albumArtist,
+      genre: genre ?? this.genre,
+      year: year ?? this.year,
+      trackNumber: trackNumber ?? this.trackNumber,
+      discNumber: discNumber ?? this.discNumber,
+      fileName: fileName ?? this.fileName,
+      extension: extension ?? this.extension,
+      fileSize: fileSize ?? this.fileSize,
+      sha1: sha1 ?? this.sha1,
+      pickCode: pickCode ?? this.pickCode,
+      parentId: parentId ?? this.parentId,
+      filePath: filePath ?? this.filePath,
+      modifiedAt: modifiedAt ?? this.modifiedAt,
+      bitrate: bitrate ?? this.bitrate,
+      sampleRate: sampleRate ?? this.sampleRate,
+      channels: channels ?? this.channels,
+      lyrics: lyrics ?? this.lyrics,
+      coverPath: coverPath ?? this.coverPath,
+      metadataLoaded: metadataLoaded ?? this.metadataLoaded,
+    );
+  }
 }
