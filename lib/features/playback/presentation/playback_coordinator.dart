@@ -167,6 +167,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> _pendingCrossfadeSettings = Future.value();
   int _crossfadeSettingsChanges = 0;
   final _activeSelectionCommands = <Future<void>>{};
+  final _activeOperations = <Future<void>>{};
   final _deferredRelocationCommands = <Future<void> Function()>[];
   final _retiredRelocationOccurrences = <Object>[];
   final _relocatedLocalTracks = <String, MusicTrack>{};
@@ -174,6 +175,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   bool _relocationPersistenceSuspended = false;
   bool _relocationSourceFrozen = false;
   bool _closeRequested = false;
+  int _notificationDepth = 0;
 
   /// Reserves the selection synchronously while a short library transaction
   /// changes local paths. Accepted controls run in order after the new sources
@@ -370,7 +372,54 @@ class PlaybackCoordinator extends ChangeNotifier {
     return _executeSelectionCommand(command);
   }
 
-  Future<void> _executeSelectionCommand(FutureOr<void> Function() command) {
+  /// Registers before invoking external code, including synchronous engine and
+  /// listener callbacks. Return the original future: coalesced native setters
+  /// deliberately share their acknowledgement with every accepted caller.
+  Future<T> _trackOperation<T>(Future<T> Function() command) {
+    final completion = Completer<void>();
+    final lease = completion.future;
+    _activeOperations.add(lease);
+    void release() {
+      _activeOperations.remove(lease);
+      completion.complete();
+    }
+
+    try {
+      final operation = command();
+      unawaited(
+        operation.then<void>(
+          (_) => release(),
+          onError: (Object _, StackTrace _) => release(),
+        ),
+      );
+      return operation;
+    } catch (_) {
+      release();
+      rethrow;
+    }
+  }
+
+  Future<T> _acceptOperation<T>(Future<T> Function() command) {
+    if (_disposed || _closeRequested) {
+      return Future<T>.error(StateError('播放器已关闭'));
+    }
+    return _trackOperation(command);
+  }
+
+  Future<void> _drainOperations() async {
+    // An accepted operation may start background cleanup after an await. Its
+    // lease owns that handoff, so drain to quiescence instead of one snapshot.
+    while (_activeOperations.isNotEmpty) {
+      await Future.wait(_activeOperations.toList());
+    }
+  }
+
+  Future<void> _executeSelectionCommand(FutureOr<void> Function() command) =>
+      _trackOperation(() => _executeTrackedSelectionCommand(command));
+
+  Future<void> _executeTrackedSelectionCommand(
+    FutureOr<void> Function() command,
+  ) {
     final completion = Completer<void>();
     final operation = completion.future;
     // Register before invoking the command: synchronous listener callbacks may
@@ -463,7 +512,12 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   SystemMediaHealth? get systemMediaHealth => _mediaDiagnostics?.health;
 
-  Future<void> reconnectSystemMedia() async {
+  Future<void> reconnectSystemMedia() {
+    if (_disposed || _closeRequested) return Future.value();
+    return _acceptOperation(_reconnectSystemMedia);
+  }
+
+  Future<void> _reconnectSystemMedia() async {
     if (_disposed || _mediaDiagnostics?.health.canReconnect != true) return;
     try {
       await _mediaDiagnostics!.reconnect();
@@ -472,7 +526,12 @@ class PlaybackCoordinator extends ChangeNotifier {
     }
   }
 
-  Future<void> republishSystemMedia() async {
+  Future<void> republishSystemMedia() {
+    if (_disposed || _closeRequested) return Future.value();
+    return _acceptOperation(_republishSystemMedia);
+  }
+
+  Future<void> _republishSystemMedia() async {
     if (_disposed || _mediaDiagnostics?.health.canRepublish != true) return;
     try {
       await _mediaDiagnostics!.republishLatest();
@@ -535,8 +594,11 @@ class PlaybackCoordinator extends ChangeNotifier {
     if (!_disposed) await refreshAudioDevices();
   }
 
+  Future<List<({MusicTrack track, PlayHistoryEntry entry})>> recentHistory() =>
+      _acceptOperation(_recentHistory);
+
   Future<List<({MusicTrack track, PlayHistoryEntry entry})>>
-  recentHistory() async {
+  _recentHistory() async {
     await _pendingHistory;
     final repo = _repository;
     if (repo == null) return [];
@@ -552,11 +614,12 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   /// Removes this track's history without stopping or changing its queue item.
   /// Later events from this occurrence cannot recreate the removed history.
-  Future<void> removeHistory(String trackId) => _removeHistory(trackId);
+  Future<void> removeHistory(String trackId) =>
+      _acceptOperation(() => _removeHistory(trackId));
 
   /// Clears all stored history, including entries outside the recent 100.
   /// Current and outgoing occurrences cannot repopulate it with later flushes.
-  Future<void> clearHistory() => _removeHistory(null);
+  Future<void> clearHistory() => _acceptOperation(() => _removeHistory(null));
 
   Future<void> _removeHistory(String? trackId) {
     final repo = _repository;
@@ -684,7 +747,11 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> seekLyric(Duration timestamp) => seek(timestamp + _lyricOffset);
 
   Future<void> refreshAudioDevices() {
-    if (_disposed) return Future.value();
+    if (_disposed || _closeRequested) return Future.value();
+    return _trackOperation(_refreshAudioDevicesCommand);
+  }
+
+  Future<void> _refreshAudioDevicesCommand() {
     final pending = _audioDeviceRefreshOperation;
     if (pending != null) return pending;
     final completion = Completer<void>();
@@ -1497,7 +1564,10 @@ class PlaybackCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setVolume(double value) async {
+  Future<void> setVolume(double value) =>
+      _acceptOperation(() => _setVolumeCommand(value));
+
+  Future<void> _setVolumeCommand(double value) async {
     if (!value.isFinite) throw ArgumentError.value(value, 'value');
     final target = value.clamp(0.0, 1.0);
     final unmute = target > 0 && _muted;
@@ -1538,10 +1608,9 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   /// Saving again must not replay toggleMute or alter the audible state.
   Future<void> retryAudioSettingsSave() {
-    if (_disposed || _closeRequested) {
-      return Future.error(StateError('播放器已关闭'));
-    }
-    return _saveAudioLevels(volume: _volume, muted: _muted);
+    return _acceptOperation(
+      () => _saveAudioLevels(volume: _volume, muted: _muted),
+    );
   }
 
   /// Serializes native mutations and folds rapid selections into the latest.
@@ -1550,7 +1619,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     if (_localSourceRelocation != null) {
       return _runSelectionCommand(() => _setPlaybackRateCommand(value));
     }
-    return _setPlaybackRateCommand(value);
+    return _acceptOperation(() => _setPlaybackRateCommand(value));
   }
 
   Future<void> _setPlaybackRateCommand(double value) {
@@ -1616,7 +1685,9 @@ class PlaybackCoordinator extends ChangeNotifier {
     }
   }
 
-  Future<void> toggleMute() async {
+  Future<void> toggleMute() => _acceptOperation(_toggleMuteCommand);
+
+  Future<void> _toggleMuteCommand() async {
     final target = !_muted;
     await _engine.setMuted(target);
     _muted = target;
@@ -1651,10 +1722,13 @@ class PlaybackCoordinator extends ChangeNotifier {
         () => _setAudioDevice(deviceId, persist: true),
       );
     }
-    return _setAudioDevice(deviceId, persist: true);
+    return _acceptOperation(() => _setAudioDevice(deviceId, persist: true));
   }
 
   Future<void> retryAudioDevice() {
+    if (_disposed || _closeRequested) {
+      return Future.error(StateError('播放器已关闭'));
+    }
     final requested = _lastRequestedAudioDevice;
     if (requested == null) return Future.value();
     return setAudioDevice(requested);
@@ -1748,7 +1822,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     if (_localSourceRelocation != null) {
       return _runSelectionCommand(() => _setCrossfadeSettingsCommand(settings));
     }
-    return _setCrossfadeSettingsCommand(settings);
+    return _acceptOperation(() => _setCrossfadeSettingsCommand(settings));
   }
 
   Future<void> _setCrossfadeSettingsCommand(CrossfadeSettings settings) {
@@ -1929,6 +2003,18 @@ class PlaybackCoordinator extends ChangeNotifier {
     bool queueChanged = false,
     bool resetSelection = false,
     bool throwOnFailure = false,
+  }) => _trackOperation(
+    () => _invalidateSuccessorCommand(
+      queueChanged: queueChanged,
+      resetSelection: resetSelection,
+      throwOnFailure: throwOnFailure,
+    ),
+  );
+
+  Future<void> _invalidateSuccessorCommand({
+    required bool queueChanged,
+    required bool resetSelection,
+    required bool throwOnFailure,
   }) {
     final control = _successorControl;
     final previous = _pendingSuccessorCleanup;
@@ -1983,7 +2069,7 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   /// A new account/session must never inherit a signed, prepared cloud source.
   void invalidateCloudSuccessor() {
-    if (_disposed) return;
+    if (_disposed || _closeRequested) return;
     unawaited(_invalidateSuccessor());
   }
 
@@ -2021,13 +2107,15 @@ class PlaybackCoordinator extends ChangeNotifier {
     _preparingSuccessor = generation;
     _attemptedSuccessor = generation;
     unawaited(
-      _prepareSuccessor(
-        control,
-        from,
-        selection,
-        generation,
-        _requestGeneration,
-        _queueRevision,
+      _trackOperation(
+        () => _prepareSuccessor(
+          control,
+          from,
+          selection,
+          generation,
+          _requestGeneration,
+          _queueRevision,
+        ),
       ),
     );
   }
@@ -2120,7 +2208,7 @@ class PlaybackCoordinator extends ChangeNotifier {
         _queue[selection.index].id != transition.toOccurrence.trackId ||
         _sleepAfterTrack) {
       // Never attach a new source's position/audio to the old queue metadata.
-      unawaited(_rejectUnexpectedTransition());
+      unawaited(_trackOperation(_rejectUnexpectedTransition));
       return;
     }
     final outgoing = currentTrack!;
@@ -2367,6 +2455,13 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> _publishMediaQueue({
     MusicTrack? track,
     bool clearMetadata = false,
+  }) => _trackOperation(
+    () => _publishMediaQueueCommand(track: track, clearMetadata: clearMetadata),
+  );
+
+  Future<void> _publishMediaQueueCommand({
+    MusicTrack? track,
+    required bool clearMetadata,
   }) async {
     if (_disposed) return;
     final generation = _requestGeneration;
@@ -2384,7 +2479,10 @@ class PlaybackCoordinator extends ChangeNotifier {
     }
   }
 
-  Future<void> _publishMediaState() async {
+  Future<void> _publishMediaState() =>
+      _trackOperation(_publishMediaStateCommand);
+
+  Future<void> _publishMediaStateCommand() async {
     if (_disposed) return;
     try {
       await _mediaSession.updatePlaybackState(
@@ -2408,19 +2506,36 @@ class PlaybackCoordinator extends ChangeNotifier {
   @override
   void notifyListeners() {
     if (_closeRequested) return;
-    super.notifyListeners();
+    _notificationDepth++;
+    try {
+      super.notifyListeners();
+    } finally {
+      _notificationDepth--;
+      if (_notificationDepth == 0 && _closeRequested) super.dispose();
+    }
   }
 
   @override
   void dispose() {
     if (_disposed || _closeRequested) return;
     _closeRequested = true;
-    super.dispose();
+    // Install the shared close result before native cancellation can reenter
+    // close synchronously through an engine callback.
+    final completion = Completer<void>();
+    _closing = completion.future;
+    // Flutter disallows disposing ChangeNotifier inside its notification loop.
+    // Admission closes immediately; release the notifier when that loop exits.
+    if (_notificationDepth == 0) super.dispose();
     _sleepTimer?.cancel();
     final relocation = _localSourceRelocation;
-    _closing = relocation == null
-        ? _disposeNow()
-        : _disposeAfterRelocation(relocation);
+    final operation = Future<void>.sync(
+      () => relocation == null
+          ? _disposeNow()
+          : _disposeAfterRelocation(relocation),
+    );
+    unawaited(
+      operation.then(completion.complete, onError: completion.completeError),
+    );
     // ChangeNotifier callers cannot await dispose, but an explicit close owner
     // must still receive an unconfirmed native-session release failure.
     unawaited(
@@ -2459,6 +2574,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     // An accepted native setter may still finish an outgoing tail. Keep its
     // listeners alive, and never dispose its engine before that setter drains.
     await _initialEngineConfig;
+    await _drainOperations();
     await _pendingCrossfadeSettings;
     await _audioDeviceOperation?.catchError((Object _) {});
     await _audioDeviceRefreshOperation;
@@ -2472,6 +2588,12 @@ class PlaybackCoordinator extends ChangeNotifier {
       if (_transitionSub != null) _transitionSub!.cancel(),
       if (_outgoingSub != null) _outgoingSub!.cancel(),
       if (_mediaHealthSub != null) _mediaHealthSub!.cancel(),
+    ]);
+    // Tail events remain subscribed until native finish acknowledges them.
+    // Only after their callbacks and every accepted operation stop producing
+    // work is it safe to capture the final persistence/history tails.
+    await _drainOperations();
+    await Future.wait([
       _pendingSuccessorCleanup,
       Future<void>.sync(_mediaSession.dispose),
       _pendingPersistence,

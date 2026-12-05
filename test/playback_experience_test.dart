@@ -211,18 +211,20 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       await p.seek(const Duration(seconds: 37));
       await p.pause();
-      var history = await p.recentHistory();
+      final history = await p.recentHistory();
       expect(history.single.entry.lastPositionMs, 37000);
       expect(history.single.entry.playCount, 1);
       await p.playQueue(tracks, startIndex: 1);
       await Future<void>.delayed(Duration.zero);
       await p.seek(const Duration(seconds: 12));
       await p.close();
-      history = await p.recentHistory();
-      expect(history.first.track.id, tracks[1].id);
-      expect(history.first.entry.lastPositionMs, 12000);
-      expect(history.first.entry.playCount, 1);
-      expect(history.last.entry.lastPositionMs, 37000);
+      // The coordinator's admission is closed. Verify its final durable write
+      // through the still-owned repository, before composition closes SQLite.
+      final savedHistory = await deps.libraryRepository!.getRecentHistory();
+      expect(savedHistory.first.trackId, tracks[1].id);
+      expect(savedHistory.first.lastPositionMs, 12000);
+      expect(savedHistory.first.playCount, 1);
+      expect(savedHistory.last.lastPositionMs, 37000);
     },
   );
 

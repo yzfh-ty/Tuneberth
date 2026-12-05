@@ -90,8 +90,8 @@ class LibraryController extends ChangeNotifier {
   bool _isEnrichingCloudMetadata = false;
   late int _observedSessionEpoch;
   int _cloudMetadataGeneration = 0;
-  final _cloudMetadataTasks = <Future<void>>{};
-  final _localTasks = <Future<void>>{};
+  final _acceptedOperations = <Future<void>>{};
+  Future<void>? _closing;
   Future<void>? _initialization;
   Future<void>? _localSourceRestoration;
   Future<void>? _localSync;
@@ -194,7 +194,12 @@ class LibraryController extends ChangeNotifier {
 
   /// Download snapshots live in a separate source. Reconcile them before the
   /// download becomes interactive, so favorites/history always have a DB row.
-  Future<void> syncOfflineTracks(List<MusicTrack> tracks) async {
+  Future<void> syncOfflineTracks(List<MusicTrack> tracks) {
+    if (_disposed) return Future.value();
+    return _trackAcceptedOperation(() => _syncOfflineTracks(tracks));
+  }
+
+  Future<void> _syncOfflineTracks(List<MusicTrack> tracks) async {
     if (_disposed) return;
     if (tracks.any((track) => !track.isOffline)) {
       throw ArgumentError('离线目录只能包含已下载的本机副本');
@@ -221,6 +226,9 @@ class LibraryController extends ChangeNotifier {
   Future<void> reloadCatalog({required int minimumRevision}) {
     if (minimumRevision < 0) {
       return Future.error(ArgumentError.value(minimumRevision));
+    }
+    if (_disposed) {
+      return Future.error(const LibraryCatalogUnavailableException());
     }
     return _trackLocalTask(() async {
       if (_disposed || _repository == null) {
@@ -264,10 +272,11 @@ class LibraryController extends ChangeNotifier {
   Future<void> initialize() {
     final existing = _initialization;
     if (existing != null) return existing;
+    if (_disposed) return Future.value();
     final completion = Completer<void>();
     _initialization = completion.future;
     unawaited(
-      Future<void>.sync(_initialize)
+      _trackAcceptedOperation(() => Future<void>.sync(_initialize))
           .then(completion.complete, onError: completion.completeError),
     );
     return completion.future;
@@ -294,8 +303,12 @@ class LibraryController extends ChangeNotifier {
 
   /// Hydrates DB-authoritative roots before session restore or the first scan.
   /// Old preferences are imported only once; afterward they are a mirror.
-  Future<void> restoreLocalSources() =>
-      _localSourceRestoration ??= _trackLocalTask(_restoreLocalSources);
+  Future<void> restoreLocalSources() {
+    final existing = _localSourceRestoration;
+    if (existing != null) return existing;
+    if (_disposed) return Future.value();
+    return _localSourceRestoration = _trackLocalTask(_restoreLocalSources);
+  }
 
   Future<void> _restoreLocalSources() async {
     final repo = _repository;
@@ -321,27 +334,28 @@ class LibraryController extends ChangeNotifier {
   }
 
   void setSearchQuery(String query) {
-    if (query == _searchQuery) return;
+    if (_disposed || query == _searchQuery) return;
     _searchQuery = query;
     _recomputeVisibleTracks();
     notifyListeners();
   }
 
   void setSourceFilter(LibrarySourceFilter filter) {
-    if (filter == _sourceFilter) return;
+    if (_disposed || filter == _sourceFilter) return;
     _sourceFilter = filter;
     _recomputeVisibleTracks();
     notifyListeners();
   }
 
   void setSortOrder(LibrarySortOrder order) {
-    if (order == _sortOrder) return;
+    if (_disposed || order == _sortOrder) return;
     _sortOrder = order;
     _recomputeVisibleTracks();
     notifyListeners();
   }
 
   void cancelScan() {
+    if (_disposed) return;
     if (_isScanningCloud) _cloudScanCancelled = true;
     if (_localSyncRunning) {
       _localScanCancelled = true;
@@ -352,7 +366,15 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setCloudRoot({required String cid, required String name}) async {
+  Future<void> setCloudRoot({required String cid, required String name}) {
+    if (_disposed) return Future.value();
+    return _trackAcceptedOperation(() => _setCloudRoot(cid: cid, name: name));
+  }
+
+  Future<void> _setCloudRoot({
+    required String cid,
+    required String name,
+  }) async {
     _cloudScanCancelled = true;
     _cancelCloudMetadata();
     _cloudRootCid = cid.trim().isEmpty ? '0' : cid.trim();
@@ -364,7 +386,12 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> syncCloud() async {
+  Future<void> syncCloud() {
+    if (_disposed) return Future.value();
+    return _trackAcceptedOperation(_syncCloud);
+  }
+
+  Future<void> _syncCloud() async {
     final repo = _repository;
     if (_disposed ||
         repo == null ||
@@ -418,7 +445,12 @@ class LibraryController extends ChangeNotifier {
     if (synchronized) unawaited(enrichCloudMetadata());
   }
 
-  Future<void> clearCloudData() async {
+  Future<void> clearCloudData() {
+    if (_disposed) return Future.value();
+    return _trackAcceptedOperation(_clearCloudData);
+  }
+
+  Future<void> _clearCloudData() async {
     _cloudScanCancelled = true;
     _cancelCloudMetadata();
     await _repository?.clearCloudTracks();
@@ -440,14 +472,9 @@ class LibraryController extends ChangeNotifier {
     _cancelCloudMetadata();
     final generation = _cloudMetadataGeneration;
     final sessionEpoch = _authSession.sessionEpoch;
-    final task = _enrichCloudMetadata(repo, generation, sessionEpoch);
-    _cloudMetadataTasks.add(task);
-    unawaited(
-      task.then((_) {
-        _cloudMetadataTasks.remove(task);
-      }),
+    return _trackAcceptedOperation(
+      () => _enrichCloudMetadata(repo, generation, sessionEpoch),
     );
-    return task;
   }
 
   Future<void> _enrichCloudMetadata(
@@ -500,6 +527,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void _onAuthChanged() {
+    if (_disposed) return;
     if (_observedSessionEpoch != _authSession.sessionEpoch) {
       _observedSessionEpoch = _authSession.sessionEpoch;
       _cloudScanCancelled = true;
@@ -537,21 +565,69 @@ class LibraryController extends ChangeNotifier {
     if (_notificationDepth == 0) super.dispose();
   }
 
-  /// Cancels outstanding tag work and waits before the database is closed.
-  Future<void> close() async {
+  /// Revokes new work synchronously, then drains every accepted operation
+  /// before its database/preferences dependencies can be closed or restored.
+  /// This is final shutdown, not a resumable maintenance or relocation gate.
+  Future<void> close() {
+    final existing = _closing;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _closing = completion.future;
     dispose();
-    await Future.wait([
-      ?_initialization,
-      ..._cloudMetadataTasks,
-      ..._localTasks,
-    ]);
-    await _pendingCollectionEdits;
+    unawaited(
+      _drainAcceptedOperations().then(
+        completion.complete,
+        onError: completion.completeError,
+      ),
+    );
+    return completion.future;
+  }
+
+  Future<void> _drainAcceptedOperations() async {
+    // An accepted operation can append work while its awaited callback is
+    // finishing. A single snapshot would miss that work, so drain to empty.
+    while (_acceptedOperations.isNotEmpty) {
+      await Future.wait(List<Future<void>>.of(_acceptedOperations));
+    }
+  }
+
+  Future<T> _trackAcceptedOperation<T>(Future<T> Function() operation) {
+    // Install a lease before invoking code that may synchronously notify a
+    // listener and reenter close(). Return the original command Future so
+    // shared initialization/scan commands retain their identity and errors.
+    final completion = Completer<void>();
+    _acceptedOperations.add(completion.future);
+    void release() {
+      _acceptedOperations.remove(completion.future);
+      completion.complete();
+    }
+
+    try {
+      final task = operation();
+      unawaited(
+        task.then<void>(
+          (_) => release(),
+          onError: (Object _, StackTrace _) {
+            release();
+          },
+        ),
+      );
+      return task;
+    } catch (error, stack) {
+      release();
+      return Future<T>.error(error, stack);
+    }
   }
 
   /// Imports and persists an explicit file selection before returning tracks
   /// for playback. Initialization only waits for cached SQLite state.
   Future<LocalAudioImportResult> importLocalFiles(List<String> paths) {
     final selected = List<String>.of(paths);
+    if (_disposed) {
+      return Future.value(
+        LocalAudioImportResult(cancelledCount: selected.length),
+      );
+    }
     return _trackLocalTask(
       () => _importLocal(
         selected.length,
@@ -567,6 +643,11 @@ class LibraryController extends ChangeNotifier {
     Iterable<MusicTrack> tracks,
   ) {
     final selected = List<MusicTrack>.of(tracks);
+    if (_disposed) {
+      return Future.value(
+        LocalAudioImportResult(cancelledCount: selected.length),
+      );
+    }
     if (selected.any(
       (track) => track.sourceType != MusicSourceType.local || track.isTemporary,
     )) {
@@ -586,6 +667,7 @@ class LibraryController extends ChangeNotifier {
   /// Removes only committed standalone imports from the library index.
   /// Physical files and platform document permissions remain untouched.
   Future<Set<String>> removeImportedLocalTracks(Iterable<String> ids) {
+    if (_disposed) return Future.value(const <String>{});
     final selected = Set<String>.of(ids);
     return _trackLocalTask(() => _removeImportedLocalTracks(selected));
   }
@@ -685,16 +767,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<T> _trackLocalTask<T>(Future<T> Function() operation) {
-    // Register before starting: close() called by a listener must also await
-    // the operation whose first status notification triggered that listener.
-    final task = Future<T>.microtask(operation);
-    final completion = task.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
-    _localTasks.add(completion);
-    unawaited(completion.then((_) => _localTasks.remove(completion)));
-    return task;
+    return _trackAcceptedOperation(() => Future<T>.microtask(operation));
   }
 
   /// Rebinds an existing root without moving files or replacing song IDs.
@@ -1013,7 +1086,12 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Future<void> syncAll() async {
+  Future<void> syncAll() {
+    if (_disposed) return Future.value();
+    return _trackAcceptedOperation(_syncAll);
+  }
+
+  Future<void> _syncAll() async {
     if (_localFolders.isNotEmpty) {
       await syncLocal();
     }
@@ -1056,13 +1134,15 @@ class LibraryController extends ChangeNotifier {
     // Otherwise a read begun while the write is pending could overwrite the
     // successfully edited favorite or playlist with an older snapshot.
     _reloadGeneration++;
-    final result = _pendingCollectionEdits.then((_) async {
-      try {
-        return await operation();
-      } finally {
-        _reloadGeneration++;
-      }
-    });
+    final result = _trackAcceptedOperation(
+      () => _pendingCollectionEdits.then((_) async {
+        try {
+          return await operation();
+        } finally {
+          _reloadGeneration++;
+        }
+      }),
+    );
     // Keep the queue usable after an operation fails; return the real error to
     // its caller so a failed write is never published as a successful edit.
     _pendingCollectionEdits = result.then<void>((_) {}, onError: (Object _) {});
@@ -1330,6 +1410,7 @@ class LibraryController extends ChangeNotifier {
 
   /// Replaces in-memory tracks directly (useful for widget tests).
   void seedTracksForTesting(List<MusicTrack> tracks) {
+    if (_disposed) return;
     _rawTracks = List<MusicTrack>.from(tracks);
     _tracksRevision++;
     _recomputeVisibleTracks();
