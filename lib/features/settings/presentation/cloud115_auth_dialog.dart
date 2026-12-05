@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
-import '../../../core/auth/auth_session.dart';
+import '../../../core/auth/cloud115_account.dart';
 import '../../../core/network/open115_config.dart';
 import '../../../core/network/open115_models.dart';
 
@@ -11,7 +11,7 @@ import '../../../core/network/open115_models.dart';
 /// OpenList's AppID `100197303`) and direct Refresh/Access Token import.
 Future<bool> showCloud115AuthDialog(
   BuildContext context, {
-  required AuthSession authSession,
+  required Cloud115Account authSession,
   required Future<void> Function(String appId) onSaveAppId,
 }) async {
   final result = await showDialog<bool>(
@@ -29,7 +29,7 @@ class _Cloud115AuthDialog extends StatefulWidget {
     required this.onSaveAppId,
   });
 
-  final AuthSession authSession;
+  final Cloud115Account authSession;
   final Future<void> Function(String appId) onSaveAppId;
 
   @override

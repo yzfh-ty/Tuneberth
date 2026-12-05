@@ -2,13 +2,34 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../../../core/auth/auth_session.dart';
+import '../../../core/auth/cloud115_account.dart';
 import '../../../core/network/open115_exception.dart';
 import '../../../core/storage/app_preferences.dart';
+import '../data/local_audio_file_import.dart';
+import '../data/local_library_scanner.dart';
+import '../data/local_path_identity.dart';
 import '../data/tuneberth_library_repository.dart';
 import '../domain/library_merge.dart';
+import '../domain/library_catalog_snapshot.dart';
+import '../domain/local_folder_relocation.dart';
 import '../domain/music_playlist.dart';
 import '../domain/music_track.dart';
+
+typedef LocalSourceRelocationPlayback = Future<void> Function(
+  Set<String> affectedTrackIds,
+  Future<List<MusicTrack>> Function() commit,
+);
+
+/// A durable relocation remains successful when a later mirror or playback
+/// refresh needs attention. Callers must not describe that outcome as rollback.
+final class LocalFolderRelocationOutcome {
+  const LocalFolderRelocationOutcome(this.result, {this.warning});
+
+  final LocalFolderRelocationResult result;
+  final String? warning;
+  String get message =>
+      warning ?? '已重新定位 ${result.affectedTrackIds.length} 首歌曲，收藏、歌单和播放记录已保留。';
+}
 
 /// Application state controller for the music library, favorites, playlists,
 /// and cloud/local source synchronization.
@@ -19,15 +40,19 @@ class LibraryController extends ChangeNotifier {
     this._preferences,
   }) {
     _localFolders = List<String>.from(_preferences?.localFolders ?? const []);
+    _initialLocalFolders = List<String>.unmodifiable(_localFolders);
     _cloudRootCid = _preferences?.open115RootCid ?? '0';
     _cloudRootName = _preferences?.open115RootName ?? '根目录';
+    _observedSessionEpoch = _authSession.sessionEpoch;
+    _authSession.addListener(_onAuthChanged);
   }
 
-  final AuthSession _authSession;
+  final Cloud115Account _authSession;
   final TuneberthLibraryRepository? _repository;
   final AppPreferences? _preferences;
 
   List<MusicTrack> _rawTracks = const [];
+  int _tracksRevision = 0;
   List<MusicTrack> _visibleTracks = const [];
   LibraryMergeStats _mergeStats = const LibraryMergeStats(
     sourceCount: 0,
@@ -38,8 +63,16 @@ class LibraryController extends ChangeNotifier {
   );
 
   Set<String> _favoriteIds = {};
+  int _favoritesRevision = 0;
+  int _cachedFavoritesRevision = -1;
+  int _cachedFavoriteTracksRevision = -1;
+  List<MusicTrack> _cachedFavoriteTracks = const [];
+  int _playlistProjectionRevision = -1;
+  Map<String, MusicTrack> _tracksById = const {};
+  final _playlistProjections = <int, (List<String>, List<MusicTrack>)>{};
   List<MusicPlaylist> _playlists = const [];
   List<String> _localFolders = [];
+  late final List<String> _initialLocalFolders;
   String _cloudRootCid = '0';
   String _cloudRootName = '根目录';
 
@@ -50,16 +83,52 @@ class LibraryController extends ChangeNotifier {
   bool _isLoading = false;
   bool _isScanningCloud = false;
   bool _isScanningLocal = false;
-  bool _scanCancelled = false;
+  bool _cloudScanCancelled = false;
+  bool _localScanCancelled = false;
+  bool _disposed = false;
+  int _notificationDepth = 0;
+  bool _isEnrichingCloudMetadata = false;
+  late int _observedSessionEpoch;
+  int _cloudMetadataGeneration = 0;
+  final _cloudMetadataTasks = <Future<void>>{};
+  final _localTasks = <Future<void>>{};
+  Future<void>? _initialization;
+  Future<void>? _localSourceRestoration;
+  Future<void>? _localSync;
+  bool _localSyncRunning = false;
+  int _localSyncRequestedCancellationEpoch = 0;
+  int _localSourcesGeneration = 0;
+  int _localScanCancellationEpoch = 0;
+  Future<void> _localFolderWrites = Future<void>.value();
+  Future<void> _latestLocalFoldersWrite = Future<void>.value();
+  bool _localFoldersWriteFailed = false;
+  int _reloadGeneration = 0;
+  int _catalogRevision = -1;
+  int _localImportCancellationEpoch = 0;
+  int _activeLocalImports = 0;
+  int _activeLocalRemovals = 0;
+  bool _isRelocatingLocalFolder = false;
+  bool _localRelocationCommitStarted = false;
+  String? _localRelocationStatus;
+  Future<void> _pendingCollectionEdits = Future<void>.value();
   String? _scanStatus;
+  String? _localImportStatus;
+  String? _localRemovalStatus;
+  String? _cloudMetadataStatus;
   String? _errorMessage;
 
   List<MusicTrack> get rawTracks => List<MusicTrack>.unmodifiable(_rawTracks);
-  List<MusicTrack> get tracks => List<MusicTrack>.unmodifiable(_visibleTracks);
+  int get tracksRevision => _tracksRevision;
+
+  /// Last complete database snapshot accepted by this projection. Later local
+  /// edits may already be visible; this remains a confirmed lower bound.
+  int get catalogRevision => _catalogRevision;
+  List<MusicTrack> get tracks => _visibleTracks;
   LibraryMergeStats get mergeStats => _mergeStats;
   bool get hasAnyTracks => _rawTracks.isNotEmpty;
 
   Set<String> get favoriteIds => Set<String>.unmodifiable(_favoriteIds);
+  int get favoritesRevision => _favoritesRevision;
   List<MusicPlaylist> get playlists =>
       List<MusicPlaylist>.unmodifiable(_playlists);
   List<String> get localFolders => List<String>.unmodifiable(_localFolders);
@@ -73,42 +142,180 @@ class LibraryController extends ChangeNotifier {
   bool get isLoading => _isLoading;
   bool get isScanningCloud => _isScanningCloud;
   bool get isScanningLocal => _isScanningLocal;
-  bool get isScanning => _isScanningCloud || _isScanningLocal;
-  String? get scanStatus => _scanStatus;
+  bool get isImportingLocal => _activeLocalImports > 0;
+  bool get isRemovingImportedLocalTracks => _activeLocalRemovals > 0;
+  bool get isRelocatingLocalFolder => _isRelocatingLocalFolder;
+  bool get canCancelLocalFolderRelocation =>
+      _isRelocatingLocalFolder && !_localRelocationCommitStarted;
+  bool get isBusyWithLocalFiles =>
+      _localSyncRunning ||
+      isImportingLocal ||
+      isRemovingImportedLocalTracks ||
+      isRelocatingLocalFolder;
+
+  /// Composite local operations recheck this between async stages to observe
+  /// an explicit [cancelScan] or [close], even after a file import has finished.
+  int get localOperationEpoch => _localImportCancellationEpoch;
+
+  bool get isEnrichingCloudMetadata => _isEnrichingCloudMetadata;
+  bool get isScanning =>
+      _isScanningCloud ||
+      _isScanningLocal ||
+      isImportingLocal ||
+      isRemovingImportedLocalTracks ||
+      isRelocatingLocalFolder ||
+      _isEnrichingCloudMetadata;
+  String? get scanStatus =>
+      _localRelocationStatus ??
+      _scanStatus ??
+      _localImportStatus ??
+      _localRemovalStatus ??
+      _cloudMetadataStatus;
   String? get errorMessage => _errorMessage;
 
   List<MusicTrack> get favoriteTracks {
-    if (_favoriteIds.isEmpty) return const [];
-    final mergedAll = LibraryMerge.merge(_rawTracks).tracks;
-    return [
-      for (final track in mergedAll)
+    if (_cachedFavoriteTracksRevision == _tracksRevision &&
+        _cachedFavoritesRevision == _favoritesRevision) {
+      return _cachedFavoriteTracks;
+    }
+    final favorites = [
+      for (final track in _rawTracks)
         if (_favoriteIds.contains(track.id)) track,
     ];
+    _cachedFavoriteTracks = List.unmodifiable(
+      LibraryMerge.merge(favorites).tracks,
+    );
+    _cachedFavoriteTracksRevision = _tracksRevision;
+    _cachedFavoritesRevision = _favoritesRevision;
+    return _cachedFavoriteTracks;
   }
 
   bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
 
+  /// Download snapshots live in a separate source. Reconcile them before the
+  /// download becomes interactive, so favorites/history always have a DB row.
+  Future<void> syncOfflineTracks(List<MusicTrack> tracks) async {
+    if (_disposed) return;
+    if (tracks.any((track) => !track.isOffline)) {
+      throw ArgumentError('离线目录只能包含已下载的本机副本');
+    }
+    final repo = _repository;
+    if (repo != null) {
+      await repo.syncOfflineTracks(tracks);
+      if (_disposed) return;
+      await _reloadFromDatabase();
+    } else {
+      _rawTracks = [
+        for (final track in _rawTracks)
+          if (!track.isOffline) track,
+        ...tracks,
+      ];
+      _tracksRevision++;
+      _recomputeVisibleTracks();
+    }
+    notifyListeners();
+  }
+
+  /// The remote download owner has already committed the catalog. Only read
+  /// it here; replaying a UI download snapshot could delete real associations.
+  Future<void> reloadCatalog({required int minimumRevision}) {
+    if (minimumRevision < 0) {
+      return Future.error(ArgumentError.value(minimumRevision));
+    }
+    return _trackLocalTask(() async {
+      if (_disposed || _repository == null) {
+        throw const LibraryCatalogUnavailableException();
+      }
+      final published = await _reloadFromDatabase(
+        minimumRevision: minimumRevision,
+      );
+      if (_disposed || _catalogRevision < minimumRevision) {
+        // A superseding read may fail. Generation invalidation alone is never
+        // evidence that the acknowledged commit reached the UI.
+        throw const LibraryCatalogUnavailableException();
+      }
+      if (published) notifyListeners();
+    });
+  }
+
   List<MusicTrack> tracksForPlaylist(MusicPlaylist playlist) {
-    if (playlist.trackIds.isEmpty) return const [];
-    final byId = {for (final track in _rawTracks) track.id: track};
-    return [
+    if (_playlistProjectionRevision != _tracksRevision) {
+      _tracksById = {for (final track in _rawTracks) track.id: track};
+      _playlistProjectionRevision = _tracksRevision;
+      _playlistProjections.clear();
+    }
+    if (playlist.trackIds.isEmpty) {
+      _playlistProjections.remove(playlist.id);
+      return const [];
+    }
+    final cached = _playlistProjections[playlist.id];
+    if (cached != null && identical(cached.$1, playlist.trackIds)) {
+      return cached.$2;
+    }
+    final tracks = List<MusicTrack>.unmodifiable([
       for (final id in playlist.trackIds)
-        if (byId.containsKey(id)) byId[id]!,
-    ];
+        if (_tracksById.containsKey(id)) _tracksById[id]!,
+    ]);
+    _playlistProjections[playlist.id] = (playlist.trackIds, tracks);
+    return tracks;
   }
 
   /// Loads cached tracks, favorites, and playlists from SQLite.
-  Future<void> initialize() async {
+  Future<void> initialize() {
+    final existing = _initialization;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _initialization = completion.future;
+    unawaited(
+      Future<void>.sync(_initialize)
+          .then(completion.complete, onError: completion.completeError),
+    );
+    return completion.future;
+  }
+
+  Future<void> _initialize() async {
     final repo = _repository;
-    if (repo == null) return;
+    if (_disposed || repo == null) return;
     _isLoading = true;
     notifyListeners();
     try {
+      await restoreLocalSources();
       await _reloadFromDatabase();
     } catch (error) {
       _errorMessage = '读取本地曲库失败：$error';
     } finally {
       _isLoading = false;
+      notifyListeners();
+    }
+    if (!_disposed && _authSession.isConnected) {
+      unawaited(enrichCloudMetadata());
+    }
+  }
+
+  /// Hydrates DB-authoritative roots before session restore or the first scan.
+  /// Old preferences are imported only once; afterward they are a mirror.
+  Future<void> restoreLocalSources() =>
+      _localSourceRestoration ??= _trackLocalTask(_restoreLocalSources);
+
+  Future<void> _restoreLocalSources() async {
+    final repo = _repository;
+    if (_disposed || repo == null) return;
+    final roots = await repo.initializeLocalSources(_initialLocalFolders);
+    // An already accepted add/remove owns its desired snapshot. Its serialized
+    // writer awaits this bootstrap and will save that newer snapshot itself.
+    if (_disposed || _localSourcesGeneration != 0) return;
+    final changed = !listEquals(_localFolders, roots);
+    _localFolders = List<String>.of(roots);
+    if (!listEquals(_preferences?.localFolders, roots)) {
+      try {
+        await _preferences?.setLocalFolders(roots);
+      } catch (_) {
+        if (!_disposed && _localSourcesGeneration == 0) {
+          _errorMessage = '已恢复数据库中的音乐来源，但设置镜像未能保存；下次启动会再次修复。';
+        }
+      }
+    }
+    if (!_disposed && _localSourcesGeneration == 0 && changed) {
       notifyListeners();
     }
   }
@@ -135,10 +342,19 @@ class LibraryController extends ChangeNotifier {
   }
 
   void cancelScan() {
-    _scanCancelled = true;
+    if (_isScanningCloud) _cloudScanCancelled = true;
+    if (_localSyncRunning) {
+      _localScanCancelled = true;
+      _localScanCancellationEpoch++;
+    }
+    _localImportCancellationEpoch++;
+    _cancelCloudMetadata();
+    notifyListeners();
   }
 
   Future<void> setCloudRoot({required String cid, required String name}) async {
+    _cloudScanCancelled = true;
+    _cancelCloudMetadata();
     _cloudRootCid = cid.trim().isEmpty ? '0' : cid.trim();
     _cloudRootName = name.trim().isEmpty ? '根目录' : name.trim();
     await _preferences?.setOpen115Root(
@@ -150,10 +366,22 @@ class LibraryController extends ChangeNotifier {
 
   Future<void> syncCloud() async {
     final repo = _repository;
-    if (repo == null || !_authSession.isConnected || _isScanningCloud) return;
+    if (_disposed ||
+        repo == null ||
+        !_authSession.isConnected ||
+        _isScanningCloud) {
+      return;
+    }
 
+    _cancelCloudMetadata();
+    final sessionEpoch = _authSession.sessionEpoch;
+    bool cancelled() =>
+        _disposed ||
+        _cloudScanCancelled ||
+        sessionEpoch != _authSession.sessionEpoch;
+    var synchronized = false;
     _isScanningCloud = true;
-    _scanCancelled = false;
+    _cloudScanCancelled = false;
     _errorMessage = null;
     _scanStatus = '正在扫描 115 网盘（$_cloudRootName）…';
     notifyListeners();
@@ -162,12 +390,18 @@ class LibraryController extends ChangeNotifier {
       await repo.syncCloudDirectory(
         _cloudRootCid,
         onProgress: (folders, tracks) {
+          if (cancelled()) return;
           _scanStatus = '正在扫描 115 网盘：已扫描 $folders 个目录，发现 $tracks 首歌曲';
           notifyListeners();
         },
-        isCancelled: () => _scanCancelled,
+        isCancelled: cancelled,
       );
+      if (cancelled()) {
+        _scanStatus = null;
+        return;
+      }
       await _reloadFromDatabase();
+      synchronized = !cancelled();
       _scanStatus = null;
     } on Open115Exception catch (error) {
       if (error.kind != Open115ErrorKind.cancelled) {
@@ -181,58 +415,597 @@ class LibraryController extends ChangeNotifier {
       _isScanningCloud = false;
       notifyListeners();
     }
+    if (synchronized) unawaited(enrichCloudMetadata());
   }
 
   Future<void> clearCloudData() async {
+    _cloudScanCancelled = true;
+    _cancelCloudMetadata();
     await _repository?.clearCloudTracks();
     await _reloadFromDatabase();
     notifyListeners();
   }
 
-  Future<void> addLocalFolder(String folderPath) async {
-    final trimmed = folderPath.trim();
-    if (trimmed.isEmpty) return;
-    if (_localFolders.any((f) => f.toLowerCase() == trimmed.toLowerCase())) {
-      return;
-    }
-    _localFolders = [..._localFolders, trimmed];
-    await _preferences?.setLocalFolders(_localFolders);
-    notifyListeners();
-    await syncLocal();
-  }
-
-  Future<void> removeLocalFolder(String folderPath) async {
-    _localFolders = _localFolders
-        .where((f) => f.toLowerCase() != folderPath.toLowerCase())
-        .toList();
-    await _preferences?.setLocalFolders(_localFolders);
-    notifyListeners();
-    await syncLocal();
-  }
-
-  Future<void> syncLocal() async {
+  /// Optional background work; a completed directory snapshot remains visible
+  /// immediately. Calling this again replaces the previous enrichment task.
+  Future<void> enrichCloudMetadata() {
     final repo = _repository;
-    if (repo == null || _isScanningLocal) return;
+    if (_disposed ||
+        repo == null ||
+        !_authSession.isConnected ||
+        _isLoading ||
+        _isScanningCloud) {
+      return Future.value();
+    }
+    _cancelCloudMetadata();
+    final generation = _cloudMetadataGeneration;
+    final sessionEpoch = _authSession.sessionEpoch;
+    final task = _enrichCloudMetadata(repo, generation, sessionEpoch);
+    _cloudMetadataTasks.add(task);
+    unawaited(
+      task.then((_) {
+        _cloudMetadataTasks.remove(task);
+      }),
+    );
+    return task;
+  }
+
+  Future<void> _enrichCloudMetadata(
+    TuneberthLibraryRepository repo,
+    int generation,
+    int sessionEpoch,
+  ) async {
+    bool cancelled() =>
+        _disposed ||
+        generation != _cloudMetadataGeneration ||
+        sessionEpoch != _authSession.sessionEpoch ||
+        !_authSession.isConnected;
+    _isEnrichingCloudMetadata = true;
+    _cloudMetadataStatus = '正在读取云端歌曲标签…';
+    notifyListeners();
+    try {
+      await repo.enrichCloudMetadata(
+        isCancelled: cancelled,
+        onTrackUpdated: (updated) {
+          if (cancelled()) return;
+          _rawTracks = [
+            for (final track in _rawTracks)
+              track.id == updated.id ? updated : track,
+          ];
+          _tracksRevision++;
+          _recomputeVisibleTracks();
+        },
+        onProgress: (completed, total) {
+          if (cancelled()) return;
+          _cloudMetadataStatus = '正在读取云端歌曲标签：$completed / $total';
+          notifyListeners();
+        },
+      );
+    } catch (_) {
+      // Metadata is optional; raw exceptions may contain a signed source URL.
+    } finally {
+      if (generation == _cloudMetadataGeneration) {
+        _isEnrichingCloudMetadata = false;
+        _cloudMetadataStatus = null;
+        notifyListeners();
+      }
+    }
+  }
+
+  void _cancelCloudMetadata() {
+    _cloudMetadataGeneration++;
+    _repository?.cancelCloudMetadata();
+    _isEnrichingCloudMetadata = false;
+    _cloudMetadataStatus = null;
+  }
+
+  void _onAuthChanged() {
+    if (_observedSessionEpoch != _authSession.sessionEpoch) {
+      _observedSessionEpoch = _authSession.sessionEpoch;
+      _cloudScanCancelled = true;
+      _cancelCloudMetadata();
+      notifyListeners();
+    }
+    if (_authSession.isConnected && !_isEnrichingCloudMetadata) {
+      unawaited(enrichCloudMetadata());
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    _notificationDepth++;
+    try {
+      super.notifyListeners();
+    } finally {
+      _notificationDepth--;
+      if (_disposed && _notificationDepth == 0) super.dispose();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _cloudScanCancelled = true;
+    _localScanCancelled = true;
+    _localImportCancellationEpoch++;
+    _cancelCloudMetadata();
+    _authSession.removeListener(_onAuthChanged);
+    // Revoke work synchronously, but ChangeNotifier cannot be disposed while
+    // its (possibly nested) notification stack is still visiting listeners.
+    if (_notificationDepth == 0) super.dispose();
+  }
+
+  /// Cancels outstanding tag work and waits before the database is closed.
+  Future<void> close() async {
+    dispose();
+    await Future.wait([
+      ?_initialization,
+      ..._cloudMetadataTasks,
+      ..._localTasks,
+    ]);
+    await _pendingCollectionEdits;
+  }
+
+  /// Imports and persists an explicit file selection before returning tracks
+  /// for playback. Initialization only waits for cached SQLite state.
+  Future<LocalAudioImportResult> importLocalFiles(List<String> paths) {
+    final selected = List<String>.of(paths);
+    return _trackLocalTask(
+      () => _importLocal(
+        selected.length,
+        (repo, cancelled) =>
+            repo.importLocalFiles(selected, isCancelled: cancelled),
+      ),
+    );
+  }
+
+  /// Use only for platform documents with verified persistent read access.
+  /// Temporary documents can be played directly, but are not durable imports.
+  Future<LocalAudioImportResult> importLocalTracks(
+    Iterable<MusicTrack> tracks,
+  ) {
+    final selected = List<MusicTrack>.of(tracks);
+    if (selected.any(
+      (track) => track.sourceType != MusicSourceType.local || track.isTemporary,
+    )) {
+      return Future<LocalAudioImportResult>.error(
+        ArgumentError('单文件导入只能包含有持久读取权限的本地音频'),
+      );
+    }
+    return _trackLocalTask(
+      () => _importLocal(
+        selected.length,
+        (repo, cancelled) =>
+            repo.importLocalTracks(selected, isCancelled: cancelled),
+      ),
+    );
+  }
+
+  /// Removes only committed standalone imports from the library index.
+  /// Physical files and platform document permissions remain untouched.
+  Future<Set<String>> removeImportedLocalTracks(Iterable<String> ids) {
+    final selected = Set<String>.of(ids);
+    return _trackLocalTask(() => _removeImportedLocalTracks(selected));
+  }
+
+  Future<Set<String>> _removeImportedLocalTracks(Set<String> selected) async {
+    if (_disposed || selected.isEmpty) return const <String>{};
+    final repo = _repository;
+    if (repo == null) {
+      _errorMessage = '此会话无法移除本地导入，请重新打开曲库后重试';
+      notifyListeners();
+      throw StateError('此会话无法移除本地导入，请重新打开曲库后重试');
+    }
+    final epoch = _localImportCancellationEpoch;
+    bool cancelled() => _disposed || epoch != _localImportCancellationEpoch;
+    _activeLocalRemovals++;
+    _errorMessage = null;
+    _localRemovalStatus = '正在移除本地导入…';
+    notifyListeners();
+    Set<String>? removed;
+    try {
+      await initialize();
+      if (cancelled()) return const <String>{};
+      _errorMessage = null;
+      removed = Set<String>.unmodifiable(
+        await repo.removeImportedLocalTracks(selected, isCancelled: cancelled),
+      );
+      if (!_disposed && removed.isNotEmpty) await _reloadFromDatabase();
+      return removed;
+    } catch (_) {
+      if (removed != null) {
+        // A committed removal must still be reported if its projection fails
+        // or cancellation arrives after the transaction's commit boundary.
+        if (!_disposed) {
+          _errorMessage = '本地导入已移除，但曲库刷新失败，请重新打开曲库';
+        }
+        return removed;
+      }
+      if (!_disposed) _errorMessage = '移除本地导入失败，请重试';
+      throw StateError('移除本地导入失败，请重试');
+    } finally {
+      _activeLocalRemovals--;
+      if (_activeLocalRemovals == 0) _localRemovalStatus = null;
+      notifyListeners();
+    }
+  }
+
+  Future<LocalAudioImportResult> _importLocal(
+    int selectedCount,
+    Future<LocalAudioImportResult> Function(
+      TuneberthLibraryRepository,
+      bool Function(),
+    )
+    import,
+  ) async {
+    if (_disposed) {
+      return LocalAudioImportResult(cancelledCount: selectedCount);
+    }
+    final repo = _repository;
+    if (repo == null) return LocalAudioImportResult(errorCount: selectedCount);
+    final epoch = _localImportCancellationEpoch;
+    bool cancelled() => _disposed || epoch != _localImportCancellationEpoch;
+    _activeLocalImports++;
+    _errorMessage = null;
+    _localImportStatus = '正在导入选中的本地音频…';
+    notifyListeners();
+    LocalAudioImportResult? imported;
+    try {
+      // createLive may already be initializing in the background. Reuse that
+      // same read so an older startup snapshot cannot replace imported rows.
+      await initialize();
+      if (cancelled()) {
+        return LocalAudioImportResult(cancelledCount: selectedCount);
+      }
+      _errorMessage = null;
+      final result = await import(repo, cancelled);
+      imported = result;
+      if (!_disposed && result.tracks.isNotEmpty) {
+        await _reloadFromDatabase();
+      }
+      if (!_disposed && result.failedCount > 0) _errorMessage = result.message;
+      return result;
+    } catch (_) {
+      // A projection read can fail after the import committed. Preserve the
+      // truthful persisted result, so callers can still play its saved tracks.
+      if (imported != null) {
+        if (!_disposed) _errorMessage = '音频已保存，但曲库刷新失败，请重新打开曲库';
+        return imported;
+      }
+      final result = LocalAudioImportResult(errorCount: selectedCount);
+      if (!_disposed) _errorMessage = result.message;
+      return result;
+    } finally {
+      _activeLocalImports--;
+      if (_activeLocalImports == 0) _localImportStatus = null;
+      notifyListeners();
+    }
+  }
+
+  Future<T> _trackLocalTask<T>(Future<T> Function() operation) {
+    // Register before starting: close() called by a listener must also await
+    // the operation whose first status notification triggered that listener.
+    final task = Future<T>.microtask(operation);
+    final completion = task.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    _localTasks.add(completion);
+    unawaited(completion.then((_) => _localTasks.remove(completion)));
+    return task;
+  }
+
+  /// Rebinds an existing root without moving files or replacing song IDs.
+  /// Expensive verification precedes the short playback transaction barrier.
+  Future<LocalFolderRelocationOutcome?> relocateLocalFolder(
+    String oldRoot,
+    String newRoot, {
+    required LocalSourceRelocationPlayback runWithPlayback,
+  }) {
+    if (_disposed) return Future.value();
+    if (_repository == null) {
+      return Future.error(
+        const LocalFolderRelocationException('此会话无法重新定位音乐文件夹'),
+      );
+    }
+    if (isBusyWithLocalFiles) {
+      return Future.error(
+        const LocalFolderRelocationException('本地文件操作尚未完成，请稍后重试'),
+      );
+    }
+    final cancellationEpoch = _localImportCancellationEpoch;
+    final sourceGeneration = _localSourcesGeneration;
+    _isRelocatingLocalFolder = true;
+    return _trackLocalTask(() async {
+      final repo = _repository;
+      bool cancelled() =>
+          _disposed ||
+          cancellationEpoch != _localImportCancellationEpoch ||
+          sourceGeneration != _localSourcesGeneration;
+      LocalFolderRelocationResult? committed;
+      final warnings = <String>[];
+      _errorMessage = null;
+      _localRelocationStatus = '正在核对音乐文件夹的新位置…';
+      notifyListeners();
+      try {
+        await initialize();
+        await _latestLocalFoldersWrite;
+        if (cancelled()) return null;
+        final plan = await repo.prepareLocalFolderRelocation(
+          oldRoot,
+          newRoot,
+          isCancelled: cancelled,
+          onProgress: (checked, total) {
+            if (cancelled()) return;
+            _localRelocationStatus = '正在核对音乐文件夹：$checked / $total 首';
+            notifyListeners();
+          },
+        );
+        if (cancelled()) return null;
+        _localRelocationStatus = '正在复核音乐文件夹的新位置…';
+        notifyListeners();
+        try {
+          committed = await repo.commitLocalFolderRelocation(
+            plan,
+            isCancelled: cancelled,
+            runWithCommit: (write) async {
+              if (cancelled()) {
+                throw const LocalFolderRelocationException(
+                  '已取消重新定位，原有音乐来源已保留',
+                  isCancelled: true,
+                );
+              }
+              _localRelocationCommitStarted = true;
+              _localRelocationStatus = '正在更新音乐文件夹位置…';
+              notifyListeners();
+              LocalFolderRelocationResult? durable;
+              try {
+                await runWithPlayback(plan.affectedTrackIds, () async {
+                  durable = await write();
+                  committed = durable;
+                  return durable!.tracks;
+                });
+              } catch (_) {
+                if (durable == null) rethrow;
+                warnings.add('当前播放恢复未完成，请重新选择歌曲或重试播放。');
+              }
+              return durable ??
+                  (throw const LocalFolderRelocationException('音乐文件夹未能更新，请重试'));
+            },
+          );
+        } catch (_) {
+          if (committed == null) rethrow;
+          warnings.add('更新后的状态确认未完成，请重新打开曲库。');
+        }
+        final result = committed;
+        if (result == null) {
+          throw const LocalFolderRelocationException('音乐文件夹未能更新，请重试');
+        }
+        // The DB now owns this result even if cancellation/close arrived after
+        // its commit boundary. Do not claim rollback or restore old roots.
+        _localFolders = List<String>.of(result.roots);
+        _localSourcesGeneration++;
+        _reloadGeneration++;
+        try {
+          await _preferences?.setLocalFolders(result.roots);
+          _localFoldersWriteFailed = false;
+        } catch (_) {
+          // Retrying a source write would scan a possibly stale snapshot.
+          // Startup instead reads the authoritative DB and repairs the mirror.
+          warnings.add('设置镜像未能保存，下次启动会按数据库中的新位置修复。');
+        }
+        if (!_disposed) {
+          try {
+            await _reloadFromDatabase();
+          } catch (_) {
+            warnings.add('曲库刷新未完成，请重新打开曲库。');
+          }
+        }
+        final warning = warnings.isEmpty ? null : '目录已更新，${warnings.join()}';
+        if (!_disposed) _errorMessage = warning;
+        return LocalFolderRelocationOutcome(result, warning: warning);
+      } on LocalFolderRelocationException catch (error) {
+        if (error.isCancelled || cancelled()) return null;
+        if (!_disposed) _errorMessage = error.message;
+        rethrow;
+      } catch (_) {
+        if (committed == null && cancelled()) return null;
+        const message = '未能重新定位音乐文件夹，原有来源和关联已保留，请检查文件后重试。';
+        if (!_disposed) _errorMessage = message;
+        throw const LocalFolderRelocationException(message);
+      } finally {
+        _isRelocatingLocalFolder = false;
+        _localRelocationCommitStarted = false;
+        _localRelocationStatus = null;
+        notifyListeners();
+      }
+    });
+  }
+
+  Future<void> addLocalFolder(String folderPath) {
+    if (_disposed) return Future<void>.value();
+    if (_isRelocatingLocalFolder) {
+      return Future.error(StateError('音乐文件夹正在重新定位，请稍后重试'));
+    }
+    final trimmed = folderPath.trim();
+    if (trimmed.isEmpty) return Future<void>.value();
+    if (_localFolders.any(
+      (folder) => LocalPathIdentity.samePath(folder, trimmed),
+    )) {
+      if (_localFoldersWriteFailed) return _changeLocalFolders(_localFolders);
+      return Future<void>.value();
+    }
+    return _changeLocalFolders([..._localFolders, trimmed]);
+  }
+
+  Future<void> removeLocalFolder(String folderPath) {
+    if (_disposed) return Future<void>.value();
+    if (_isRelocatingLocalFolder) {
+      return Future.error(StateError('音乐文件夹正在重新定位，请稍后重试'));
+    }
+    return _changeLocalFolders([
+      for (final folder in _localFolders)
+        if (!LocalPathIdentity.samePath(folder, folderPath.trim())) folder,
+    ]);
+  }
+
+  Future<void> _changeLocalFolders(List<String> folders) {
+    final snapshot = List<String>.unmodifiable(folders);
+    _localFolders = snapshot;
+    final generation = ++_localSourcesGeneration;
+    // Revoke both an old scan's commit permission and any projection read it
+    // already started before publishing the changed source configuration.
+    _reloadGeneration++;
+    final writing = _queueLocalFoldersWrite(snapshot, generation);
+    final scanning = syncLocal();
+    return _trackLocalTask(() async {
+      notifyListeners();
+      try {
+        await writing;
+      } catch (_) {
+        if (!_disposed && generation == _localSourcesGeneration) {
+          _errorMessage = '本地文件夹设置未能保存，请重试';
+          notifyListeners();
+        }
+        throw StateError('本地文件夹设置未能保存，请重试');
+      }
+      await scanning;
+    });
+  }
+
+  Future<void> _queueLocalFoldersWrite(List<String> snapshot, int generation) {
+    _localFoldersWriteFailed = false;
+    final previous = _localFolderWrites;
+    final writing = _trackLocalTask(() async {
+      await previous;
+      try {
+        await restoreLocalSources();
+        await _preferences?.setLocalFolders(snapshot);
+        await _repository?.setLocalSources(snapshot);
+      } catch (_) {
+        if (generation == _localSourcesGeneration) {
+          _localFoldersWriteFailed = true;
+        }
+        rethrow;
+      }
+    });
+    _latestLocalFoldersWrite = writing;
+    _localFolderWrites = writing.then<void>((_) {}, onError: (Object _) {});
+    return writing;
+  }
+
+  Future<void> syncLocal() {
+    if (_disposed || _isRelocatingLocalFolder) return Future<void>.value();
+    if (_localFoldersWriteFailed) {
+      // Retry only on an explicit call. The worker stops after a failed write
+      // rather than repeatedly saving/scanning an unacknowledged snapshot.
+      final generation = ++_localSourcesGeneration;
+      _reloadGeneration++;
+      _queueLocalFoldersWrite(
+        List<String>.unmodifiable(_localFolders),
+        generation,
+      );
+    }
+    // Capture permission before the worker's first microtask so an immediate
+    // cancel revokes this request too. A later explicit request may renew it.
+    _localSyncRequestedCancellationEpoch = _localScanCancellationEpoch;
+    final existing = _localSync;
+    if (_localSyncRunning && existing != null) return existing;
+    _localSyncRunning = true;
+    final task = _trackLocalTask(_syncLocalUntilStable);
+    _localSync = task;
+    void release() {
+      if (identical(_localSync, task)) _localSync = null;
+    }
+
+    unawaited(
+      task.then<void>((_) => release(), onError: (Object _) => release()),
+    );
+    return task;
+  }
+
+  Future<void> _syncLocalUntilStable() async {
+    try {
+      while (!_disposed) {
+        final generation = _localSourcesGeneration;
+        final cancellationEpoch = _localSyncRequestedCancellationEpoch;
+        try {
+          await _latestLocalFoldersWrite;
+        } catch (_) {
+          if (!_disposed && generation == _localSourcesGeneration) {
+            _errorMessage = '本地文件夹设置未能保存，请重试';
+            notifyListeners();
+          }
+          if (generation != _localSourcesGeneration) continue;
+          return;
+        }
+        if (generation != _localSourcesGeneration ||
+            cancellationEpoch != _localSyncRequestedCancellationEpoch) {
+          continue;
+        }
+        if (_disposed || cancellationEpoch != _localScanCancellationEpoch) {
+          return;
+        }
+        await _syncLocal(
+          List<String>.of(_localFolders),
+          generation,
+          cancellationEpoch,
+        );
+        if (generation == _localSourcesGeneration &&
+            cancellationEpoch == _localSyncRequestedCancellationEpoch) {
+          return;
+        }
+      }
+    } finally {
+      _localSyncRunning = false;
+    }
+  }
+
+  Future<void> _syncLocal(
+    List<String> folders,
+    int generation,
+    int cancellationEpoch,
+  ) async {
+    final repo = _repository;
+    if (_disposed || repo == null) return;
+
+    bool cancelled() =>
+        _disposed ||
+        _localScanCancelled ||
+        generation != _localSourcesGeneration ||
+        cancellationEpoch != _localScanCancellationEpoch;
 
     _isScanningLocal = true;
-    _scanCancelled = false;
+    _localScanCancelled = false;
     _errorMessage = null;
     _scanStatus = '正在扫描本地音乐文件夹…';
     notifyListeners();
 
     try {
       await repo.syncLocalFolders(
-        _localFolders,
+        folders,
         onProgress: (files, tracks) {
+          if (cancelled()) return;
           _scanStatus = '正在扫描本地文件夹：已检查 $files 个音频文件，索引 $tracks 首';
           notifyListeners();
         },
-        isCancelled: () => _scanCancelled,
+        isCancelled: cancelled,
       );
+      if (cancelled()) {
+        _scanStatus = null;
+        return;
+      }
       await _reloadFromDatabase();
       _scanStatus = null;
+    } on LocalLibraryScanException catch (error) {
+      if (!error.isCancelled && !cancelled()) {
+        _errorMessage = '本地文件夹扫描失败：${error.message}';
+      }
+      _scanStatus = null;
     } catch (error) {
-      _errorMessage = '本地文件夹扫描失败：$error';
+      if (!cancelled()) _errorMessage = '本地文件夹扫描失败：$error';
       _scanStatus = null;
     } finally {
       _isScanningLocal = false;
@@ -249,20 +1022,64 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
-  Future<void> toggleFavorite(String trackId) async {
-    final next = !_favoriteIds.contains(trackId);
-    final updated = Set<String>.from(_favoriteIds);
-    if (next) {
-      updated.add(trackId);
-    } else {
-      updated.remove(trackId);
-    }
-    _favoriteIds = updated;
-    notifyListeners();
-    await _repository?.setFavorite(trackId, next);
+  Future<void> toggleFavorite(String trackId) => _editCollection(
+    () => _setFavorites([trackId], !_favoriteIds.contains(trackId)),
+  );
+
+  Future<void> setFavorites(Iterable<String> trackIds, bool favorite) {
+    final ids = trackIds.toSet();
+    return _editCollection(() => _setFavorites(ids, favorite));
   }
 
-  Future<int?> createPlaylist(String name) async {
+  Future<void> _setFavorites(Iterable<String> trackIds, bool favorite) async {
+    final ids = trackIds.toSet();
+    if (ids.isEmpty) return;
+    // Removing stale favorite identities is safe; adding requires a DB track.
+    if (favorite) _requireKnownTracks(ids);
+    await _repository?.setFavorites(ids, favorite);
+    final updated = Set<String>.from(_favoriteIds);
+    if (favorite) {
+      updated.addAll(ids);
+    } else {
+      updated.removeAll(ids);
+    }
+    _favoriteIds = updated;
+    _favoritesRevision++;
+    notifyListeners();
+  }
+
+  Future<T> _editCollection<T>(Future<T> Function() operation) {
+    if (_disposed) {
+      return Future.error(const LibraryCatalogUnavailableException());
+    }
+    // Revoke reads both when accepting an edit and after its final DB await.
+    // Otherwise a read begun while the write is pending could overwrite the
+    // successfully edited favorite or playlist with an older snapshot.
+    _reloadGeneration++;
+    final result = _pendingCollectionEdits.then((_) async {
+      try {
+        return await operation();
+      } finally {
+        _reloadGeneration++;
+      }
+    });
+    // Keep the queue usable after an operation fails; return the real error to
+    // its caller so a failed write is never published as a successful edit.
+    _pendingCollectionEdits = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  void _requireKnownTracks(Iterable<String> trackIds) {
+    final knownIds = {for (final track in _rawTracks) track.id};
+    if (!knownIds.containsAll(trackIds)) {
+      throw ArgumentError('所选歌曲已不在曲库中，请刷新后重试');
+    }
+  }
+
+  Future<int?> createPlaylist(String name) =>
+      _editCollection(() => _createPlaylist(name));
+
+  Future<int?> _createPlaylist(String name) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return null;
     final repo = _repository;
@@ -290,7 +1107,10 @@ class LibraryController extends ChangeNotifier {
     return nextId;
   }
 
-  Future<void> renamePlaylist(int playlistId, String newName) async {
+  Future<void> renamePlaylist(int playlistId, String newName) =>
+      _editCollection(() => _renamePlaylist(playlistId, newName));
+
+  Future<void> _renamePlaylist(int playlistId, String newName) async {
     final trimmed = newName.trim();
     if (trimmed.isEmpty) return;
     final repo = _repository;
@@ -314,7 +1134,112 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deletePlaylist(int playlistId) async {
+  Future<int?> createPlaylistWithTracks(String name, List<String> trackIds) =>
+      _editCollection(() => _createPlaylistWithTracks(name, trackIds));
+
+  Future<int?> _createPlaylistWithTracks(
+    String name,
+    List<String> trackIds,
+  ) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return null;
+    final ids = trackIds.toSet().toList();
+    final knownIds = {for (final track in _rawTracks) track.id};
+    if (!knownIds.containsAll(ids)) throw ArgumentError('导入歌单包含尚未索引的曲目');
+    final repo = _repository;
+    if (repo != null) {
+      final id = await repo.createPlaylistWithTracks(trimmed, ids);
+      _playlists = await repo.getPlaylists();
+      notifyListeners();
+      return id;
+    }
+    final id = await _createPlaylist(trimmed);
+    if (id != null) {
+      _playlists = [
+        for (final playlist in _playlists)
+          if (playlist.id == id)
+            MusicPlaylist(
+              id: id,
+              name: playlist.name,
+              trackIds: List.unmodifiable(ids),
+              createdAt: playlist.createdAt,
+              updatedAt: playlist.updatedAt,
+            )
+          else
+            playlist,
+      ];
+      notifyListeners();
+    }
+    return id;
+  }
+
+  Future<void> setPlaylistTrackOrder(int playlistId, List<String> trackIds) =>
+      _editCollection(() => _setPlaylistTrackOrder(playlistId, trackIds));
+
+  Future<void> _setPlaylistTrackOrder(
+    int playlistId,
+    List<String> trackIds,
+  ) async {
+    final playlist = _playlists
+        .where((item) => item.id == playlistId)
+        .firstOrNull;
+    if (playlist == null) throw StateError('歌单不存在');
+    if (trackIds.length != playlist.trackIds.length ||
+        trackIds.toSet().length != trackIds.length ||
+        !playlist.trackIds.toSet().containsAll(trackIds)) {
+      throw ArgumentError('排序必须包含歌单中的全部曲目且不能重复');
+    }
+    final repo = _repository;
+    if (repo != null) {
+      await repo.setPlaylistTrackOrder(playlistId, trackIds);
+      _playlists = await repo.getPlaylists();
+    } else {
+      _playlists = [
+        for (final item in _playlists)
+          if (item.id == playlistId)
+            MusicPlaylist(
+              id: item.id,
+              name: item.name,
+              trackIds: List.unmodifiable(trackIds),
+              createdAt: item.createdAt,
+              updatedAt: DateTime.now(),
+            )
+          else
+            item,
+      ];
+    }
+    notifyListeners();
+  }
+
+  /// [newIndex] is the final index after removal, matching onReorderItem.
+  Future<void> movePlaylistTrack(int playlistId, int oldIndex, int newIndex) =>
+      _editCollection(() => _movePlaylistTrack(playlistId, oldIndex, newIndex));
+
+  Future<void> _movePlaylistTrack(
+    int playlistId,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    final playlist = _playlists
+        .where((item) => item.id == playlistId)
+        .firstOrNull;
+    if (playlist == null) throw StateError('歌单不存在');
+    if (oldIndex < 0 ||
+        oldIndex >= playlist.trackIds.length ||
+        newIndex < 0 ||
+        newIndex >= playlist.trackIds.length) {
+      return;
+    }
+    if (oldIndex == newIndex) return;
+    final ids = List<String>.from(playlist.trackIds);
+    ids.insert(newIndex, ids.removeAt(oldIndex));
+    await _setPlaylistTrackOrder(playlistId, ids);
+  }
+
+  Future<void> deletePlaylist(int playlistId) =>
+      _editCollection(() => _deletePlaylist(playlistId));
+
+  Future<void> _deletePlaylist(int playlistId) async {
     final repo = _repository;
     if (repo != null) {
       await repo.deletePlaylist(playlistId);
@@ -322,22 +1247,39 @@ class LibraryController extends ChangeNotifier {
     } else {
       _playlists = _playlists.where((p) => p.id != playlistId).toList();
     }
+    _playlistProjections.remove(playlistId);
     notifyListeners();
   }
 
-  Future<void> addTrackToPlaylist(int playlistId, String trackId) async {
+  Future<void> addTrackToPlaylist(int playlistId, String trackId) =>
+      addTracksToPlaylist(playlistId, [trackId]);
+
+  Future<void> addTracksToPlaylist(int playlistId, Iterable<String> trackIds) {
+    final ids = trackIds.toSet();
+    return _editCollection(() => _addTracksToPlaylist(playlistId, ids));
+  }
+
+  Future<void> _addTracksToPlaylist(
+    int playlistId,
+    Set<String> trackIds,
+  ) async {
+    if (trackIds.isEmpty) return;
+    _requireKnownTracks(trackIds);
+    if (!_playlists.any((playlist) => playlist.id == playlistId)) {
+      throw StateError('歌单不存在');
+    }
     final repo = _repository;
     if (repo != null) {
-      await repo.addTrackToPlaylist(playlistId, trackId);
+      await repo.addTracksToPlaylist(playlistId, trackIds);
       _playlists = await repo.getPlaylists();
     } else {
       _playlists = [
         for (final p in _playlists)
-          p.id == playlistId && !p.trackIds.contains(trackId)
+          p.id == playlistId
               ? MusicPlaylist(
                   id: p.id,
                   name: p.name,
-                  trackIds: [...p.trackIds, trackId],
+                  trackIds: List.unmodifiable({...p.trackIds, ...trackIds}),
                   createdAt: p.createdAt,
                   updatedAt: DateTime.now(),
                 )
@@ -347,10 +1289,25 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> removeTrackFromPlaylist(int playlistId, String trackId) async {
+  Future<void> removeTrackFromPlaylist(int playlistId, String trackId) =>
+      removeTracksFromPlaylist(playlistId, [trackId]);
+
+  Future<void> removeTracksFromPlaylist(
+    int playlistId,
+    Iterable<String> trackIds,
+  ) {
+    final ids = trackIds.toSet();
+    return _editCollection(() => _removeTracksFromPlaylist(playlistId, ids));
+  }
+
+  Future<void> _removeTracksFromPlaylist(
+    int playlistId,
+    Set<String> trackIds,
+  ) async {
+    if (trackIds.isEmpty) return;
     final repo = _repository;
     if (repo != null) {
-      await repo.removeTrackFromPlaylist(playlistId, trackId);
+      await repo.removeTracksFromPlaylist(playlistId, trackIds);
       _playlists = await repo.getPlaylists();
     } else {
       _playlists = [
@@ -359,7 +1316,9 @@ class LibraryController extends ChangeNotifier {
               ? MusicPlaylist(
                   id: p.id,
                   name: p.name,
-                  trackIds: p.trackIds.where((id) => id != trackId).toList(),
+                  trackIds: List.unmodifiable(
+                    p.trackIds.where((id) => !trackIds.contains(id)),
+                  ),
                   createdAt: p.createdAt,
                   updatedAt: DateTime.now(),
                 )
@@ -372,17 +1331,45 @@ class LibraryController extends ChangeNotifier {
   /// Replaces in-memory tracks directly (useful for widget tests).
   void seedTracksForTesting(List<MusicTrack> tracks) {
     _rawTracks = List<MusicTrack>.from(tracks);
+    _tracksRevision++;
     _recomputeVisibleTracks();
     notifyListeners();
   }
 
-  Future<void> _reloadFromDatabase() async {
+  Future<bool> _reloadFromDatabase({int minimumRevision = 0}) async {
     final repo = _repository;
-    if (repo == null) return;
-    _rawTracks = await repo.loadAllRawTracks();
-    _favoriteIds = await repo.getFavoriteIds();
-    _playlists = await repo.getPlaylists();
-    _recomputeVisibleTracks();
+    if (repo == null || _disposed) return false;
+    while (!_disposed) {
+      final edits = _pendingCollectionEdits;
+      await edits;
+      if (_disposed) return false;
+      if (!identical(edits, _pendingCollectionEdits)) continue;
+      final generation = ++_reloadGeneration;
+      final snapshot = await repo.loadCatalogSnapshot();
+      if (snapshot.revision < minimumRevision) {
+        throw const LibraryCatalogUnavailableException();
+      }
+      if (_disposed) return false;
+      if (!identical(edits, _pendingCollectionEdits)) {
+        // The edit revoked this read, but did not request a full reload of its
+        // own. Read again after its real completion so an unrelated newly
+        // downloaded row is not left invisible until the next manual refresh.
+        continue;
+      }
+      if (generation != _reloadGeneration ||
+          snapshot.revision < _catalogRevision) {
+        return false;
+      }
+      _rawTracks = snapshot.tracks;
+      _catalogRevision = snapshot.revision;
+      _tracksRevision++;
+      _favoriteIds = snapshot.favoriteIds;
+      _favoritesRevision++;
+      _playlists = snapshot.playlists;
+      _recomputeVisibleTracks();
+      return true;
+    }
+    return false;
   }
 
   void _recomputeVisibleTracks() {
@@ -392,7 +1379,7 @@ class LibraryController extends ChangeNotifier {
       sourceFilter: _sourceFilter,
       sortOrder: _sortOrder,
     );
-    _visibleTracks = result.tracks;
+    _visibleTracks = List.unmodifiable(result.tracks);
     _mergeStats = result.stats;
   }
 }

@@ -4,12 +4,16 @@ import '../../../app/app_theme.dart';
 import '../../../shared/widgets/track_artwork.dart';
 import '../../../shared/widgets/track_list_tile.dart';
 import '../../library/presentation/library_controller.dart';
+import '../domain/playback_engine.dart';
 import 'playback_coordinator.dart';
+import 'playback_failure_notice.dart';
+import 'synced_lyrics_view.dart';
 
 Future<void> showNowPlayingSheet(
   BuildContext context, {
   required PlaybackCoordinator coordinator,
   required LibraryController libraryController,
+  VoidCallback? onManageSources,
   int initialTab = 0,
 }) {
   return showModalBottomSheet<void>(
@@ -20,11 +24,17 @@ Future<void> showNowPlayingSheet(
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
-    builder: (_) => FractionallySizedBox(
+    builder: (sheetContext) => FractionallySizedBox(
       heightFactor: 0.88,
       child: NowPlayingSheet(
         coordinator: coordinator,
         libraryController: libraryController,
+        onManageSources: onManageSources == null
+            ? null
+            : () {
+                Navigator.of(sheetContext).pop();
+                onManageSources();
+              },
         initialTab: initialTab,
       ),
     ),
@@ -36,11 +46,13 @@ class NowPlayingSheet extends StatefulWidget {
     super.key,
     required this.coordinator,
     required this.libraryController,
+    this.onManageSources,
     this.initialTab = 0,
   });
 
   final PlaybackCoordinator coordinator;
   final LibraryController libraryController;
+  final VoidCallback? onManageSources;
   final int initialTab;
 
   @override
@@ -85,18 +97,20 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  SegmentedButton<int>(
-                    segments: const [
-                      ButtonSegment(value: 0, label: Text('正在播放')),
-                      ButtonSegment(value: 1, label: Text('歌词')),
-                      ButtonSegment(value: 2, label: Text('播放队列')),
-                    ],
-                    selected: {_tabIndex},
-                    onSelectionChanged: (set) {
-                      setState(() => _tabIndex = set.first);
-                    },
+                  Expanded(
+                    child: SegmentedButton<int>(
+                      showSelectedIcon: false,
+                      segments: const [
+                        ButtonSegment(value: 0, label: Text('正在播放')),
+                        ButtonSegment(value: 1, label: Text('歌词')),
+                        ButtonSegment(value: 2, label: Text('播放队列')),
+                      ],
+                      selected: {_tabIndex},
+                      onSelectionChanged: (set) {
+                        setState(() => _tabIndex = set.first);
+                      },
+                    ),
                   ),
-                  const Spacer(),
                   IconButton(
                     onPressed: () => Navigator.of(context).pop(),
                     tooltip: '关闭',
@@ -185,9 +199,15 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                     ),
                   ),
                   IconButton(
-                    onPressed: () =>
-                        widget.libraryController.toggleFavorite(track.id),
-                    tooltip: isFav ? '取消收藏' : '收藏',
+                    onPressed: track.isTemporary
+                        ? null
+                        : () =>
+                              widget.libraryController.toggleFavorite(track.id),
+                    tooltip: track.isTemporary
+                        ? '临时文件未加入曲库，无法收藏'
+                        : isFav
+                        ? '取消收藏'
+                        : '收藏',
                     icon: Icon(
                       isFav ? Icons.favorite : Icons.favorite_border,
                       color: isFav ? theme.colorScheme.error : null,
@@ -196,7 +216,17 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                 ],
               ),
               const SizedBox(height: 12),
-              if (playback.errorMessage != null)
+              if (playback.playbackFailure != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: PlaybackFailureNotice(
+                    failure: playback.playbackFailure!,
+                    onRetry: playback.play,
+                    onManageSources: widget.onManageSources,
+                    onSkip: playback.canGoNext ? playback.next : null,
+                  ),
+                )
+              else if (playback.errorMessage != null)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
                   child: Text(
@@ -231,7 +261,11 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                     ),
                   ),
                   Text(
-                    '${track.isCloud ? '115 网盘' : '本地'} · ${track.formatBadge}',
+                    '${track.isTemporary
+                        ? '临时文件'
+                        : track.isCloud
+                        ? '115 网盘'
+                        : '本地'} · ${track.formatBadge}',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
@@ -301,12 +335,125 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                   ),
                 ],
               ),
+              const SizedBox(height: 12),
+              if (playback.supportsPlaybackRate)
+                _buildPlaybackRateControl(context, playback),
+              PopupMenuButton<int>(
+                key: const ValueKey('sleep-timer-menu'),
+                tooltip: '睡眠定时',
+                onSelected: (minutes) => playback.setSleepTimer(
+                  after: minutes > 0 ? Duration(minutes: minutes) : null,
+                  afterCurrentTrack: minutes == -1,
+                ),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 15, child: Text('15 分钟后暂停')),
+                  PopupMenuItem(value: 30, child: Text('30 分钟后暂停')),
+                  PopupMenuItem(value: 60, child: Text('60 分钟后暂停')),
+                  PopupMenuItem(value: -1, child: Text('播完当前歌曲')),
+                  PopupMenuItem(value: 0, child: Text('取消定时')),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.bedtime_outlined, size: 18),
+                      const SizedBox(width: 8),
+                      Text(
+                        playback.sleepAfterCurrentTrack
+                            ? '播完当前歌曲后暂停'
+                            : playback.sleepDeadline == null
+                            ? '睡眠定时'
+                            : '${TimeOfDay.fromDateTime(playback.sleepDeadline!).format(context)} 暂停',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _buildPlaybackRateControl(
+    BuildContext context,
+    PlaybackCoordinator playback,
+  ) {
+    final theme = Theme.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        PopupMenuButton<double>(
+          key: const ValueKey('playback-rate-menu'),
+          tooltip: '播放倍速（保持音调）',
+          initialValue: playback.playbackRate,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppTheme.cornerRadius),
+          ),
+          onSelected: (rate) async {
+            try {
+              await playback.setPlaybackRate(rate);
+            } catch (_) {
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(playback.playbackRateError ?? '倍速设置失败')),
+              );
+            }
+          },
+          itemBuilder: (_) => [
+            for (final rate in PlaybackRates.options)
+              CheckedPopupMenuItem<double>(
+                value: rate,
+                checked: rate == playback.playbackRate,
+                child: Text(
+                  '${_formatRate(rate)}×${rate == 1 ? ' · 正常速度' : ''}',
+                ),
+              ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.speed_outlined, size: 18),
+                const SizedBox(width: 8),
+                AnimatedSwitcher(
+                  duration: AppTheme.transitionDuration,
+                  child: Text(
+                    '${_formatRate(playback.playbackRate)}× 播放速度',
+                    key: ValueKey(playback.playbackRate),
+                  ),
+                ),
+                if (playback.isUpdatingPlaybackRate) ...[
+                  const SizedBox(width: 8),
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (playback.playbackRateError != null)
+          Text(
+            playback.playbackRateError!,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+          ),
+      ],
+    );
+  }
+
+  static String _formatRate(double rate) =>
+      rate.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
 
   Widget _buildLyricsTab(BuildContext context, PlaybackCoordinator playback) {
     final theme = Theme.of(context);
@@ -335,36 +482,9 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(vertical: 16),
-      itemCount: lyrics.lines.length,
-      itemBuilder: (context, index) {
-        final line = lyrics.lines[index];
-        final active = lyrics.isSynced && index == playback.activeLyricIndex;
-        return InkWell(
-          onTap: line.timestamp == null
-              ? null
-              : () => playback.seek(line.timestamp!),
-          borderRadius: BorderRadius.circular(AppTheme.cornerRadius),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Text(
-              line.text,
-              textAlign: TextAlign.center,
-              style:
-                  (active
-                          ? theme.textTheme.titleMedium
-                          : theme.textTheme.bodyMedium)
-                      ?.copyWith(
-                        fontWeight: active ? FontWeight.w700 : FontWeight.w400,
-                        color: active
-                            ? theme.colorScheme.onSurface
-                            : theme.colorScheme.onSurfaceVariant,
-                      ),
-            ),
-          ),
-        );
-      },
+    return SyncedLyricsView(
+      key: ValueKey('lyrics-${playback.currentTrack?.id}'),
+      playback: playback,
     );
   }
 
@@ -392,28 +512,80 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
           ],
         ),
         Expanded(
-          child: ListView.builder(
+          child: ReorderableListView.builder(
+            buildDefaultDragHandles: false,
+            onReorderItem: (oldIndex, newIndex) => playback.reorderQueue(
+              oldIndex,
+              newIndex > oldIndex ? newIndex + 1 : newIndex,
+            ),
             itemCount: queue.length,
             itemBuilder: (context, index) {
               final track = queue[index];
               final isCurrent = index == playback.queueIndex;
               return ListTile(
+                key: ValueKey('queue-$index-${track.id}'),
                 selected: isCurrent,
+                selectedTileColor: Theme.of(context)
+                    .colorScheme
+                    .surfaceContainer,
                 leading: TrackArtwork(track: track, size: 40),
                 title: Text(
                   track.displayTitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                  style: isCurrent
+                      ? const TextStyle(fontWeight: FontWeight.w700)
+                      : null,
                 ),
                 subtitle: Text(
                   track.displayArtist,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                trailing: IconButton(
-                  tooltip: '移出队列',
-                  onPressed: () => playback.removeFromQueue(index),
-                  icon: const Icon(Icons.close, size: 18),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    PopupMenuButton<String>(
+                      tooltip: '队列操作',
+                      onSelected: (value) {
+                        switch (value) {
+                          case 'next':
+                            playback.playNext(track);
+                          case 'up':
+                            playback.reorderQueue(index, index - 1);
+                          case 'down':
+                            playback.reorderQueue(index, index + 2);
+                          case 'remove':
+                            playback.removeFromQueue(index);
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        if (!isCurrent)
+                          const PopupMenuItem(
+                            value: 'next',
+                            child: Text('下一首播放'),
+                          ),
+                        if (index > 0)
+                          const PopupMenuItem(value: 'up', child: Text('上移')),
+                        if (index < queue.length - 1)
+                          const PopupMenuItem(value: 'down', child: Text('下移')),
+                        const PopupMenuItem(
+                          value: 'remove',
+                          child: Text('移出队列'),
+                        ),
+                      ],
+                    ),
+                    ReorderableDragStartListener(
+                      index: index,
+                      child: const Tooltip(
+                        message: '拖动排序',
+                        child: Padding(
+                          padding: EdgeInsets.all(12),
+                          child: Icon(Icons.drag_handle, size: 20),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 onTap: () => playback.playQueueIndex(index),
               );
@@ -455,16 +627,19 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
         ),
         IconButton(
           onPressed: playback.canGoPrevious ? playback.previous : null,
+          tooltip: '上一首',
           icon: const Icon(Icons.skip_previous_rounded),
         ),
         IconButton(
           onPressed: playback.togglePlayPause,
+          tooltip: playback.isPlaying ? '暂停' : '播放',
           icon: Icon(
             playback.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
           ),
         ),
         IconButton(
           onPressed: playback.canGoNext ? playback.next : null,
+          tooltip: '下一首',
           icon: const Icon(Icons.skip_next_rounded),
         ),
       ],

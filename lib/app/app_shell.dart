@@ -1,10 +1,15 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
 
-import '../core/auth/auth_session.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/auth/cloud115_account.dart';
 import '../features/library/presentation/favorites_page.dart';
 import '../features/library/presentation/library_page.dart';
 import '../features/library/presentation/playlists_page.dart';
+import '../features/offline/presentation/offline_downloads_page.dart';
 import '../features/playback/presentation/player_bar.dart';
+import '../features/playback/presentation/playback_shortcuts.dart';
 import '../features/settings/presentation/settings_page.dart';
 import 'app_dependencies.dart';
 import 'app_theme.dart';
@@ -13,6 +18,7 @@ enum AppSection {
   library('音乐库', Icons.library_music_outlined),
   favorites('收藏', Icons.favorite_border),
   playlists('歌单', Icons.queue_music_outlined),
+  downloads('离线', Icons.offline_pin_outlined),
   settings('设置', Icons.settings_outlined);
 
   const AppSection(this.label, this.icon);
@@ -27,11 +33,13 @@ class AppShell extends StatefulWidget {
     required this.themeMode,
     required this.onThemeModeChanged,
     required this.dependencies,
+    this.initialAudioPaths = const [],
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final AppDependencies dependencies;
+  final List<String> initialAudioPaths;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -39,6 +47,43 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   AppSection _section = AppSection.library;
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
+  var _lastOpenNotice = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.dependencies.audioFiles.addListener(_onAudioFilesChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(
+          widget.dependencies.audioFiles.initialize(
+            initialPaths: widget.initialAudioPaths,
+          ),
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.dependencies.audioFiles.removeListener(_onAudioFilesChanged);
+    super.dispose();
+  }
+
+  void _onAudioFilesChanged() {
+    if (!mounted) return;
+    setState(() {});
+    final notice = widget.dependencies.audioFiles.notice;
+    if (notice == null || notice.sequence == _lastOpenNotice) return;
+    _lastOpenNotice = notice.sequence;
+    final context = _scaffoldKey.currentContext;
+    if (context != null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(notice.message)));
+    }
+  }
 
   void _navigate(AppSection section) => setState(() => _section = section);
 
@@ -50,65 +95,81 @@ class _AppShellState extends State<AppShell> {
   @override
   Widget build(BuildContext context) {
     final deps = widget.dependencies;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final compact = constraints.maxWidth < AppTheme.compactBreakpoint;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true): () =>
+            unawaited(deps.audioFiles.pickAndOpen()),
+      },
+      child: PlaybackShortcuts(
+        playback: deps.playbackCoordinator,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compact = constraints.maxWidth < AppTheme.compactBreakpoint;
 
-        return Scaffold(
-          body: SafeArea(
-            bottom: false,
-            child: Row(
-              children: [
-                if (!compact)
-                  _Sidebar(
-                    selected: _section,
-                    authSession: deps.authSession,
-                    onNavigate: _navigate,
-                    onToggleTheme: _toggleTheme,
-                  ),
-                Expanded(
-                  child: Column(
-                    children: [
-                      _Header(
-                        section: _section,
-                        compact: compact,
+            return Scaffold(
+              key: _scaffoldKey,
+              body: SafeArea(
+                bottom: false,
+                child: Row(
+                  children: [
+                    if (!compact)
+                      _Sidebar(
+                        selected: _section,
+                        authSession: deps.authSession,
+                        onNavigate: _navigate,
                         onToggleTheme: _toggleTheme,
-                        onSources: () => _navigate(AppSection.settings),
                       ),
-                      Expanded(child: _content(compact)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          bottomNavigationBar: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PlayerBar(
-                compact: compact,
-                coordinator: deps.playbackCoordinator,
-                libraryController: deps.libraryController,
-              ),
-              if (compact)
-                NavigationBar(
-                  selectedIndex: _section.index,
-                  onDestinationSelected: (index) {
-                    _navigate(AppSection.values[index]);
-                  },
-                  destinations: [
-                    for (final section in AppSection.values)
-                      NavigationDestination(
-                        key: ValueKey('navigation-${section.name}'),
-                        icon: Icon(section.icon),
-                        label: section.label,
+                    Expanded(
+                      child: Column(
+                        children: [
+                          _Header(
+                            section: _section,
+                            compact: compact,
+                            onToggleTheme: _toggleTheme,
+                            onSources: () => _navigate(AppSection.settings),
+                            openingAudio: deps.audioFiles.isOpening,
+                            onOpenAudio: deps.audioFiles.isOpening
+                                ? null
+                                : () =>
+                                      unawaited(deps.audioFiles.pickAndOpen()),
+                          ),
+                          Expanded(child: _content(compact)),
+                        ],
                       ),
+                    ),
                   ],
                 ),
-            ],
-          ),
-        );
-      },
+              ),
+              bottomNavigationBar: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  PlayerBar(
+                    compact: compact,
+                    coordinator: deps.playbackCoordinator,
+                    libraryController: deps.libraryController,
+                    onManageSources: () => _navigate(AppSection.settings),
+                  ),
+                  if (compact)
+                    NavigationBar(
+                      selectedIndex: _section.index,
+                      onDestinationSelected: (index) {
+                        _navigate(AppSection.values[index]);
+                      },
+                      destinations: [
+                        for (final section in AppSection.values)
+                          NavigationDestination(
+                            key: ValueKey('navigation-${section.name}'),
+                            icon: Icon(section.icon),
+                            label: section.label,
+                          ),
+                      ],
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -120,16 +181,28 @@ class _AppShellState extends State<AppShell> {
         playbackCoordinator: deps.playbackCoordinator,
         onManageSources: () => _navigate(AppSection.settings),
         compact: compact,
+        downloads: deps.offlineDownloads,
+        onOpenAudio: () => unawaited(deps.audioFiles.pickAndOpen()),
+        openingAudio: deps.audioFiles.isOpening,
       ),
       AppSection.favorites => FavoritesPage(
         libraryController: deps.libraryController,
         playbackCoordinator: deps.playbackCoordinator,
         onBrowseLibrary: () => _navigate(AppSection.library),
         compact: compact,
+        downloads: deps.offlineDownloads,
       ),
       AppSection.playlists => PlaylistsPage(
         libraryController: deps.libraryController,
         playbackCoordinator: deps.playbackCoordinator,
+        onBrowseLibrary: () => _navigate(AppSection.library),
+        compact: compact,
+        downloads: deps.offlineDownloads,
+      ),
+      AppSection.downloads => OfflineDownloadsPage(
+        downloads: deps.offlineDownloads,
+        playbackCoordinator: deps.playbackCoordinator,
+        libraryController: deps.libraryController,
         onBrowseLibrary: () => _navigate(AppSection.library),
         compact: compact,
       ),
@@ -141,6 +214,13 @@ class _AppShellState extends State<AppShell> {
         libraryController: deps.libraryController,
         playbackCoordinator: deps.playbackCoordinator,
         preferences: deps.preferences,
+        safLibrary: deps.safLibrary,
+        equalizer: deps.equalizer,
+        replayGain: deps.replayGain,
+        crossfade: deps.crossfade,
+        offlineDownloads: deps.offlineDownloads,
+        offlineDirectory: deps.offlineDirectory,
+        onRelocateLocalFolder: deps.relocateLocalFolder,
       ),
     };
   }
@@ -152,12 +232,16 @@ class _Header extends StatelessWidget {
     required this.compact,
     required this.onToggleTheme,
     required this.onSources,
+    required this.openingAudio,
+    required this.onOpenAudio,
   });
 
   final AppSection section;
   final bool compact;
   final VoidCallback onToggleTheme;
   final VoidCallback onSources;
+  final bool openingAudio;
+  final VoidCallback? onOpenAudio;
 
   @override
   Widget build(BuildContext context) {
@@ -177,13 +261,26 @@ class _Header extends StatelessWidget {
                   ?.copyWith(fontWeight: FontWeight.w700),
             ),
           ),
-          if (section == AppSection.library)
+          if (section == AppSection.library) ...[
+            IconButton(
+              key: const ValueKey('open-audio-files'),
+              onPressed: onOpenAudio,
+              tooltip: openingAudio ? '正在打开音频…' : '打开音频文件（Ctrl+O）',
+              icon: openingAudio
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.audio_file_outlined),
+            ),
             TextButton.icon(
               key: const ValueKey('manage-sources'),
               onPressed: onSources,
               icon: const Icon(Icons.add, size: 20),
               label: const Text('音乐来源'),
             ),
+          ],
           if (compact)
             IconButton(
               key: const ValueKey('theme-toggle'),
@@ -206,7 +303,7 @@ class _Sidebar extends StatelessWidget {
   });
 
   final AppSection selected;
-  final AuthSession authSession;
+  final Cloud115Account authSession;
   final ValueChanged<AppSection> onNavigate;
   final VoidCallback onToggleTheme;
 

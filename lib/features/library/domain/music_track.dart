@@ -1,4 +1,4 @@
-enum MusicSourceType { cloud115, local }
+enum MusicSourceType { cloud115, local, offline }
 
 /// Stable library identity is independent of expiring playback URLs.
 final class MusicTrack {
@@ -24,12 +24,15 @@ final class MusicTrack {
     this.parentId = '',
     this.filePath = '',
     this.modifiedAt = 0,
+    this.fileModifiedMicros = 0,
     this.bitrate = 0,
     this.sampleRate = 0,
     this.channels = 0,
     this.lyrics = '',
     this.coverPath = '',
     this.metadataLoaded = false,
+    this.isTemporary = false,
+    this.localIdentityPinned = false,
   });
 
   final String id;
@@ -53,12 +56,23 @@ final class MusicTrack {
   final String parentId;
   final String filePath;
   final int modifiedAt;
+
+  /// Local cache fingerprint; [modifiedAt] remains epoch seconds for sorting.
+  final int fileModifiedMicros;
   final int bitrate;
   final int sampleRate;
   final int channels;
   final String lyrics;
   final String coverPath;
   final bool metadataLoaded;
+
+  /// A one-time external grant can play in this queue, but cannot be promised
+  /// as a durable library, favorite, history or restored-session entry.
+  final bool isTemporary;
+
+  /// A relocated or collision-resolved filesystem row owns an opaque business
+  /// identity. Later scans must not replace it with a hash of its new path.
+  final bool localIdentityPinned;
 
   String get displayTitle {
     final trimmed = title.trim();
@@ -73,7 +87,11 @@ final class MusicTrack {
 
   String get displayAlbum => album.trim().isEmpty ? '未知专辑' : album.trim();
 
-  bool get isLocal => sourceType == MusicSourceType.local;
+  /// Offline copies are playable device files, but have their own source so
+  /// rescanning configured folders cannot replace or remove downloads.
+  bool get isLocal => sourceType != MusicSourceType.cloud115;
+
+  bool get isOffline => sourceType == MusicSourceType.offline;
 
   bool get isCloud => sourceType == MusicSourceType.cloud115;
 
@@ -122,12 +140,15 @@ final class MusicTrack {
     String? parentId,
     String? filePath,
     int? modifiedAt,
+    int? fileModifiedMicros,
     int? bitrate,
     int? sampleRate,
     int? channels,
     String? lyrics,
     String? coverPath,
     bool? metadataLoaded,
+    bool? isTemporary,
+    bool? localIdentityPinned,
   }) {
     return MusicTrack(
       id: id ?? this.id,
@@ -151,12 +172,15 @@ final class MusicTrack {
       parentId: parentId ?? this.parentId,
       filePath: filePath ?? this.filePath,
       modifiedAt: modifiedAt ?? this.modifiedAt,
+      fileModifiedMicros: fileModifiedMicros ?? this.fileModifiedMicros,
       bitrate: bitrate ?? this.bitrate,
       sampleRate: sampleRate ?? this.sampleRate,
       channels: channels ?? this.channels,
       lyrics: lyrics ?? this.lyrics,
       coverPath: coverPath ?? this.coverPath,
       metadataLoaded: metadataLoaded ?? this.metadataLoaded,
+      isTemporary: isTemporary ?? this.isTemporary,
+      localIdentityPinned: localIdentityPinned ?? this.localIdentityPinned,
     );
   }
 }

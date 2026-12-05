@@ -147,6 +147,86 @@ void main() {
   );
 
   test(
+    'track ID migration snapshots chained IDs and preserves all links',
+    () async {
+      final db = await MusicDatabase.openInMemory();
+      addTearDown(db.close);
+      const first = MusicTrack(
+        id: 'local:legacy-first',
+        sourceId: '/music',
+        sourceType: MusicSourceType.local,
+        title: 'First',
+        filePath: '/music/First.flac',
+      );
+      final second = first.copyWith(
+        id: 'local:legacy-second',
+        title: 'Second',
+        filePath: '/music/Second.flac',
+      );
+      await db.upsertTracks([first, second]);
+      final playlistId = await db.createPlaylist('Keep order');
+      await db.setFavorite(first.id, true);
+      for (final track in [first, second]) {
+        await db.addTrackToPlaylist(playlistId, track.id);
+        await db.recordPlayback(
+          track.id,
+          positionMs: track == first ? 1000 : 2000,
+          incrementPlayCount: true,
+        );
+      }
+      final nextFirst = first.copyWith(id: second.id);
+      final nextSecond = second.copyWith(id: 'local:new-second');
+
+      await db.syncTracksForSource(
+        MusicSourceType.local,
+        [nextFirst, nextSecond],
+        trackIdMigrations: {first.id: nextFirst.id, second.id: nextSecond.id},
+      );
+
+      expect(await db.getTrackById(first.id), isNull);
+      expect((await db.getTrackById(nextFirst.id))?.title, 'First');
+      expect((await db.getTrackById(nextSecond.id))?.title, 'Second');
+      expect(await db.getFavoriteIds(), {nextFirst.id});
+      expect((await db.getPlaylists()).single.trackIds, [
+        nextFirst.id,
+        nextSecond.id,
+      ]);
+      expect(await db.getLastPositionMs(nextFirst.id), 1000);
+      expect(await db.getLastPositionMs(nextSecond.id), 2000);
+      expect((await db.getRecentHistory()).map((entry) => entry.playCount), [
+        1,
+        1,
+      ]);
+    },
+  );
+
+  test('invalid ID migrations leave the existing source untouched', () async {
+    final db = await MusicDatabase.openInMemory();
+    addTearDown(db.close);
+    const existing = MusicTrack(
+      id: 'local:keep',
+      sourceId: '/music',
+      sourceType: MusicSourceType.local,
+      title: 'Keep',
+    );
+    await db.upsertTracks([existing]);
+    await db.setFavorite(existing.id, true);
+    final replacement = existing.copyWith(id: 'local:replacement');
+
+    await expectLater(
+      db.syncTracksForSource(
+        MusicSourceType.local,
+        [replacement],
+        trackIdMigrations: {'local:missing': replacement.id},
+      ),
+      throwsArgumentError,
+    );
+
+    expect((await db.getAllTracks()).single.id, existing.id);
+    expect(await db.getFavoriteIds(), {existing.id});
+  });
+
+  test(
     'LyricsParser parses LRC timestamps, multi-tags, offset, and plain text',
     () {
       const lrc = '''

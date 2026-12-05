@@ -90,7 +90,7 @@ abstract final class LyricsParser {
           2 => int.parse(fractionRaw) * 10,
           _ => int.parse(fractionRaw.substring(0, 3)),
         };
-        final totalMs = (minutes * 60 + seconds) * 1000 + millis + offsetMs;
+        final totalMs = (minutes * 60 + seconds) * 1000 + millis;
         syncedLines.add(
           LyricLine(
             text: text.isEmpty ? '···' : text,
@@ -101,12 +101,25 @@ abstract final class LyricsParser {
     }
 
     if (syncedLines.isNotEmpty) {
-      syncedLines.sort((a, b) {
+      // LRC offset is a document-wide tag, including when it follows lyrics.
+      final adjusted = [
+        for (final line in syncedLines)
+          LyricLine(
+            text: line.text,
+            timestamp: Duration(
+              milliseconds: (line.timestamp!.inMilliseconds + offsetMs).clamp(
+                0,
+                1 << 53,
+              ),
+            ),
+          ),
+      ];
+      adjusted.sort((a, b) {
         final aMs = a.timestamp?.inMilliseconds ?? 0;
         final bMs = b.timestamp?.inMilliseconds ?? 0;
         return aMs.compareTo(bMs);
       });
-      return ParsedLyrics(lines: syncedLines, isSynced: true);
+      return ParsedLyrics(lines: adjusted, isSynced: true);
     }
 
     return ParsedLyrics(lines: plainLines, isSynced: false);

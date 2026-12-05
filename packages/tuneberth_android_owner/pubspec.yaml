@@ -1,0 +1,24 @@
+name: tuneberth_android_owner
+description: A single headless account and download owner bridge for Tuneberth.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.13.4
+  flutter: '>=3.47.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_secure_storage: ^11.2.0
+  shared_preferences_android: ^2.5.5
+  sqflite_android: ^2.4.6
+  tuneberth_android_auth:
+    path: ../tuneberth_android_auth
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: de.tyverse.tuneberth.owner
+        pluginClass: AndroidOwnerPlugin

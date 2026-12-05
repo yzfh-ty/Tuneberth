@@ -1,8 +1,23 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// Signing material stays local and is excluded from version control. Without
+// it, release variants remain unsigned instead of silently using debug keys.
+val signingPropertiesFile = rootProject.file("key.properties")
+val releaseSigningProperties = Properties().apply {
+    if (signingPropertiesFile.isFile) {
+        signingPropertiesFile.inputStream().use(::load)
+    }
+}
+val hasReleaseSigning = signingPropertiesFile.isFile
+fun releaseSigningValue(key: String): String =
+    releaseSigningProperties.getProperty(key)?.takeIf { it.isNotBlank() }
+        ?: throw GradleException("Missing '$key' in android/key.properties")
 
 android {
     namespace = "de.tyverse.tuneberth"
@@ -28,11 +43,24 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                val keyStore = rootProject.file(releaseSigningValue("storeFile"))
+                if (!keyStore.isFile) {
+                    throw GradleException("Release keystore does not exist; check android/key.properties")
+                }
+                storeFile = keyStore
+                storePassword = releaseSigningValue("storePassword")
+                keyAlias = releaseSigningValue("keyAlias")
+                keyPassword = releaseSigningValue("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release") else null
         }
     }
 }
@@ -45,4 +73,9 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

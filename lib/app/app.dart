@@ -8,15 +8,21 @@ import 'app_shell.dart';
 import 'app_theme.dart';
 
 class TuneberthApp extends StatefulWidget {
-  const TuneberthApp({super.key, this.dependencies});
+  const TuneberthApp({
+    super.key,
+    this.dependencies,
+    this.initialAudioPaths = const [],
+  });
 
   final AppDependencies? dependencies;
+  final List<String> initialAudioPaths;
 
   @override
   State<TuneberthApp> createState() => _TuneberthAppState();
 }
 
-class _TuneberthAppState extends State<TuneberthApp> {
+class _TuneberthAppState extends State<TuneberthApp>
+    with WidgetsBindingObserver {
   late final AppDependencies _dependencies;
   late final bool _ownsDependencies;
   late ThemeMode _themeMode;
@@ -24,6 +30,7 @@ class _TuneberthAppState extends State<TuneberthApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ownsDependencies = widget.dependencies == null;
     _dependencies = widget.dependencies ?? AppDependencies.createInMemory();
     _themeMode = _dependencies.preferences?.themeMode ?? ThemeMode.dark;
@@ -31,10 +38,20 @@ class _TuneberthAppState extends State<TuneberthApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_ownsDependencies) {
       unawaited(_dependencies.dispose());
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_dependencies.audioFiles.refreshExternalRequests());
+    } else {
+      unawaited(_dependencies.playbackCoordinator.flushSession());
+    }
   }
 
   void _updateThemeMode(ThemeMode mode) {
@@ -66,6 +83,7 @@ class _TuneberthAppState extends State<TuneberthApp> {
         themeMode: _themeMode,
         onThemeModeChanged: _updateThemeMode,
         dependencies: _dependencies,
+        initialAudioPaths: widget.initialAudioPaths,
       ),
     );
   }

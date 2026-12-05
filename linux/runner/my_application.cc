@@ -1,6 +1,9 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <glib/gstdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
@@ -10,9 +13,88 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* desktop_channel;
+  GtkWindow* window;
+  gboolean closing;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void desktop_method_call(FlMethodChannel* channel, FlMethodCall* call,
+                                gpointer user_data) {
+  (void)channel;
+  MyApplication* self = MY_APPLICATION(user_data);
+  const gchar* method = fl_method_call_get_name(call);
+  FlValue* arguments = fl_method_call_get_args(call);
+  g_autoptr(FlMethodResponse) response = nullptr;
+  if (g_strcmp0(method, "activate") == 0) {
+    if (self->window) gtk_window_present(self->window);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  } else if (g_strcmp0(method, "allowForeground") == 0) {
+    // Window activation is mediated by the desktop compositor on Linux.
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  } else if (g_strcmp0(method, "prepareInstanceDirectory") == 0) {
+    const gchar* path = arguments && fl_value_get_type(arguments) == FL_VALUE_TYPE_STRING
+        ? fl_value_get_string(arguments) : nullptr;
+    GStatBuf status;
+    if (path && g_lstat(path, &status) == 0 && S_ISDIR(status.st_mode) &&
+        status.st_uid == geteuid() && g_chmod(path, 0700) == 0) {
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+    } else {
+      response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+          "private_directory_failed", "Cannot secure the instance directory.",
+          nullptr));
+    }
+  } else if (g_strcmp0(method, "showStartupError") == 0) {
+    const gchar* message = arguments && fl_value_get_type(arguments) == FL_VALUE_TYPE_STRING
+        ? fl_value_get_string(arguments) : "无法启动听泊。";
+    GtkWidget* dialog = gtk_message_dialog_new(
+        self->window, GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_OK,
+        "%s", message);
+    gtk_window_set_title(GTK_WINDOW(dialog), "听泊 · Tuneberth");
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+  fl_method_call_respond(call, response, nullptr);
+}
+
+static void desktop_close_finished(GObject* object, GAsyncResult* result,
+                                    gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  g_autoptr(GError) error = nullptr;
+  g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
+      FL_METHOD_CHANNEL(object), result, &error);
+  (void)response;
+  // Return from the Flutter method-reply callback before destroying its view.
+  // The weak pointer also permits an external window destroy while awaiting
+  // Dart's asynchronous close without dereferencing a released GtkWindow.
+  g_idle_add_full(
+      G_PRIORITY_DEFAULT_IDLE,
+      [](gpointer data) -> gboolean {
+        MyApplication* application = MY_APPLICATION(data);
+        if (application->window) {
+          gtk_widget_destroy(GTK_WIDGET(application->window));
+        }
+        return G_SOURCE_REMOVE;
+      },
+      self, g_object_unref);
+}
+
+static gboolean desktop_delete_event(GtkWidget* widget, GdkEvent* event,
+                                      gpointer user_data) {
+  (void)widget;
+  (void)event;
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->closing) return TRUE;
+  self->closing = TRUE;
+  fl_method_channel_invoke_method(self->desktop_channel, "requestClose", nullptr,
+                                  nullptr, desktop_close_finished,
+                                  g_object_ref(self));
+  return TRUE;
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -24,6 +106,9 @@ static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  self->window = window;
+  g_object_add_weak_pointer(G_OBJECT(window),
+                           reinterpret_cast<gpointer*>(&self->window));
 
   // Use a header bar when running in GNOME as this is the common style used
   // by applications and is the setup most users will be using (e.g. Ubuntu
@@ -74,6 +159,13 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->desktop_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "tuneberth/desktop_window", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(self->desktop_channel,
+                                             desktop_method_call, self, nullptr);
+  g_signal_connect(window, "delete-event", G_CALLBACK(desktop_delete_event), self);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -121,6 +213,12 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->desktop_channel);
+  if (self->window) {
+    g_object_remove_weak_pointer(G_OBJECT(self->window),
+                                reinterpret_cast<gpointer*>(&self->window));
+    self->window = nullptr;
+  }
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

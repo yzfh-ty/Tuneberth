@@ -12,11 +12,13 @@ class PlayerBar extends StatefulWidget {
     required this.compact,
     required this.coordinator,
     required this.libraryController,
+    this.onManageSources,
   });
 
   final bool compact;
   final PlaybackCoordinator coordinator;
   final LibraryController libraryController;
+  final VoidCallback? onManageSources;
 
   @override
   State<PlayerBar> createState() => _PlayerBarState();
@@ -106,6 +108,7 @@ class _PlayerBarState extends State<PlayerBar> {
                                   context,
                                   coordinator: playback,
                                   libraryController: widget.libraryController,
+                                  onManageSources: widget.onManageSources,
                                 )
                               : null,
                           borderRadius: BorderRadius.circular(10),
@@ -209,6 +212,7 @@ class _PlayerBarState extends State<PlayerBar> {
                                   context,
                                   coordinator: playback,
                                   libraryController: widget.libraryController,
+                                  onManageSources: widget.onManageSources,
                                   initialTab: 1,
                                 )
                               : null,
@@ -221,6 +225,7 @@ class _PlayerBarState extends State<PlayerBar> {
                                   context,
                                   coordinator: playback,
                                   libraryController: widget.libraryController,
+                                  onManageSources: widget.onManageSources,
                                   initialTab: 2,
                                 )
                               : null,

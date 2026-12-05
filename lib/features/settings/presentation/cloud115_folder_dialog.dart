@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
-import '../../../core/network/open115_gateway.dart';
+import '../../../core/network/cloud115_gateway.dart';
 import '../../../core/network/open115_models.dart';
 
 Future<({String cid, String name})?> showCloud115FolderPickerDialog(
   BuildContext context, {
-  required Open115Gateway gateway,
+  required Cloud115Gateway gateway,
   required String initialCid,
   required String initialName,
 }) {
@@ -26,7 +26,7 @@ class _Cloud115FolderPickerDialog extends StatefulWidget {
     required this.initialName,
   });
 
-  final Open115Gateway gateway;
+  final Cloud115Gateway gateway;
   final String initialCid;
   final String initialName;
 

@@ -1,0 +1,7 @@
+# Copy to key.properties locally. Never commit the real properties or keystore.
+# Relative storeFile paths resolve from the android directory.
+# Use forward slashes for absolute Windows paths in Java properties files.
+storeFile=app/upload-keystore.jks
+storePassword=replace-with-your-store-password
+keyAlias=upload
+keyPassword=replace-with-your-key-password

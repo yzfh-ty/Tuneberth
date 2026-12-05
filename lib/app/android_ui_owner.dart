@@ -1,0 +1,76 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../core/owner/owner_account.dart';
+import '../core/owner/owner_client.dart';
+import '../core/owner/owner_downloads.dart';
+import '../core/owner/owner_gateway.dart';
+import '../features/offline/data/offline_owner_downloads.dart';
+
+/// One UI lease shared by account, cloud playback and download projections.
+/// Releasing this graph never closes the headless owner or cancels its work.
+final class AndroidUiOwner {
+  factory AndroidUiOwner({
+    required String initialAppId,
+    required Future<void> Function(int minimumRevision) reloadCatalog,
+    OwnerTransport? transport,
+  }) {
+    final client = OwnerClient(
+      transport: transport ?? MethodChannelOwnerTransport(),
+    );
+    final account = OwnerAccountFacade(rpc: client, initialAppId: initialAppId);
+    final gateway = OwnerGatewayFacade(
+      rpc: client,
+      sessionEpoch: () => account.sessionEpoch,
+    );
+    final downloads = OfflineOwnerDownloads(
+      NativeOfflineOwnerConnection(client),
+      reloadCatalog: reloadCatalog,
+    );
+    return AndroidUiOwner._(client, account, gateway, downloads);
+  }
+
+  AndroidUiOwner._(this.client, this.account, this.gateway, this.downloads);
+
+  final OwnerClient client;
+  final OwnerAccountFacade account;
+  final OwnerGatewayFacade gateway;
+  final OfflineOwnerDownloads downloads;
+  Future<void>? _initialization;
+  Future<void>? _closing;
+
+  Future<void> initialize() => _initialization ??= _initialize();
+
+  Future<void> _initialize() async {
+    try {
+      await account.initialize();
+    } catch (_) {
+      debugPrint('115 账号连接暂不可用，可在设置中重试');
+    }
+    try {
+      await downloads.refresh();
+    } catch (_) {
+      // Authorization generation may still be restoring in the owner. Keep
+      // this subscribed facade so a later account/download event recovers it.
+      debugPrint('离线下载连接尚未就绪，将在账号恢复后刷新');
+    }
+  }
+
+  /// Called only after the library, player, HTTP and SAF consumers have drained.
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    try {
+      await downloads.detach();
+    } finally {
+      downloads.dispose();
+      gateway.dispose();
+      try {
+        await account.close();
+      } finally {
+        await client.close();
+      }
+    }
+  }
+}

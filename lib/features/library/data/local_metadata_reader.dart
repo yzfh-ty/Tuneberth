@@ -5,7 +5,7 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
-import '../../../core/network/open115_gateway.dart';
+import '../domain/audio_file_name.dart';
 import '../domain/music_track.dart';
 
 /// Reads audio tags, embedded covers, embedded lyrics, and companion `.lrc`
@@ -18,6 +18,34 @@ class LocalMetadataReader {
   static const _maxCoverBytes = 8 * 1024 * 1024;
   static const _maxLyricsChars = 512 * 1024;
 
+  /// A sidecar can change independently of the audio file. Reuse the existing
+  /// lightweight tag read for lyrics and album artist on cache hits, leaving
+  /// other tags and cached artwork intact. This also repairs album artists
+  /// omitted by older readers without a full scan or database migration.
+  Future<MusicTrack> refreshLyrics({
+    required File file,
+    required MusicTrack cached,
+  }) async {
+    final String embeddedLyrics;
+    final String albumArtist;
+    try {
+      final metadata = readMetadata(file, getImage: false);
+      embeddedLyrics = _boundedLyrics(metadata.lyrics ?? '');
+      albumArtist = (metadata.albumArtist ?? '').trim();
+    } on FileSystemException {
+      rethrow;
+    } catch (_) {
+      // Unreadable tags cannot establish whether a cached value was removed.
+      return cached;
+    }
+    final lyrics = embeddedLyrics.isNotEmpty
+        ? embeddedLyrics
+        : await _readCompanionLrc(file.path);
+    return lyrics == cached.lyrics && albumArtist == cached.albumArtist
+        ? cached
+        : cached.copyWith(lyrics: lyrics, albumArtist: albumArtist);
+  }
+
   Future<MusicTrack> readTrack({
     required File file,
     required String stableId,
@@ -28,11 +56,12 @@ class LocalMetadataReader {
   }) async {
     final fileName = p.basename(file.path);
     final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
-    final fallback = Open115Gateway.parseTitleAndArtistFromFileName(fileName);
+    final fallback = parseAudioFileName(fileName);
 
     String title = fallback.title;
     String artist = fallback.artist;
     String album = '';
+    String albumArtist = '';
     String genre = '';
     int year = 0;
     int trackNumber = 0;
@@ -59,6 +88,7 @@ class LocalMetadataReader {
       if ((metadata.album ?? '').trim().isNotEmpty) {
         album = metadata.album!.trim();
       }
+      albumArtist = (metadata.albumArtist ?? '').trim();
       if (metadata.genres.isNotEmpty) {
         genre = metadata.genres.first.trim();
       }
@@ -73,10 +103,7 @@ class LocalMetadataReader {
       bitrate = metadata.bitrate ?? 0;
       sampleRate = metadata.sampleRate ?? 0;
       if ((metadata.lyrics ?? '').trim().isNotEmpty) {
-        final rawLyrics = metadata.lyrics!.trim();
-        lyrics = rawLyrics.length > _maxLyricsChars
-            ? rawLyrics.substring(0, _maxLyricsChars)
-            : rawLyrics;
+        lyrics = _boundedLyrics(metadata.lyrics!);
       }
       if (coverCacheDirectory != null && metadata.pictures.isNotEmpty) {
         final picture = metadata.pictures.first;
@@ -89,6 +116,8 @@ class LocalMetadataReader {
           );
         }
       }
+    } on FileSystemException {
+      rethrow;
     } catch (_) {
       // Keep filename-derived fallback metadata when tags are unreadable.
     }
@@ -104,6 +133,7 @@ class LocalMetadataReader {
       title: title,
       artist: artist,
       album: album,
+      albumArtist: albumArtist,
       genre: genre,
       year: year,
       trackNumber: trackNumber,
@@ -150,12 +180,18 @@ class LocalMetadataReader {
     try {
       final bytes = await lrcFile.readAsBytes();
       if (bytes.isEmpty || bytes.length > _maxLyricsChars * 2) return '';
-      final text = utf8.decode(bytes, allowMalformed: true).trim();
-      return text.length > _maxLyricsChars
-          ? text.substring(0, _maxLyricsChars)
-          : text;
+      return _boundedLyrics(utf8.decode(bytes, allowMalformed: true));
+    } on FileSystemException {
+      rethrow;
     } catch (_) {
       return '';
     }
+  }
+
+  static String _boundedLyrics(String value) {
+    final text = value.trim();
+    return text.length > _maxLyricsChars
+        ? text.substring(0, _maxLyricsChars)
+        : text;
   }
 }

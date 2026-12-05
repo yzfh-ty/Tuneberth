@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuneberth/app/app.dart';
@@ -10,11 +12,42 @@ void main() {
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1280, 800);
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
       final deps = AppDependencies.createInMemory();
-      addTearDown(deps.dispose);
+      addTearDown(() async {
+        try {
+          // The injected dependencies are owned by this test, not TuneberthApp.
+          // Detach listeners before disposing their ChangeNotifiers, then keep
+          // pumping the FakeAsync zone that owns the engine stream/futures.
+          await tester.pumpWidget(const SizedBox.shrink());
+          var disposed = false;
+          Object? failure;
+          StackTrace? stackTrace;
+          unawaited(
+            deps.dispose().then(
+              (_) {
+                disposed = true;
+              },
+              onError: (Object error, StackTrace stack) {
+                failure = error;
+                stackTrace = stack;
+                disposed = true;
+              },
+            ),
+          );
+          for (var attempt = 0; attempt < 100 && !disposed; attempt++) {
+            await tester.pump();
+          }
+          expect(
+            disposed,
+            isTrue,
+            reason: 'AppDependencies.dispose did not drain',
+          );
+          if (failure != null) Error.throwWithStackTrace(failure!, stackTrace!);
+        } finally {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        }
+      });
 
       deps.libraryController.seedTracksForTesting(const [
         MusicTrack(

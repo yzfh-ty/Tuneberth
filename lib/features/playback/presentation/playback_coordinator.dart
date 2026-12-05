@@ -4,13 +4,22 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
-import '../../../core/network/open115_gateway.dart';
+import '../../../core/network/cloud115_gateway.dart';
 import '../../../core/storage/app_preferences.dart';
 import '../../library/data/tuneberth_library_repository.dart';
 import '../../library/domain/lyrics_parser.dart';
 import '../../library/domain/music_track.dart';
+import '../../library/domain/music_playlist.dart';
+import '../../offline/domain/offline_downloads.dart';
+import '../data/playback_failure_mapper.dart';
+import '../domain/crossfade_control.dart';
 import '../domain/playback_engine.dart';
+import '../domain/playback_failure.dart';
+import '../domain/playback_session_snapshot.dart';
 import '../domain/playback_source.dart';
+import '../domain/playback_successor_selection.dart';
+import '../domain/playback_transition.dart';
+import '../domain/system_media_health.dart';
 import '../domain/system_media_session.dart';
 
 enum PlaybackMode {
@@ -39,42 +48,370 @@ class PlaybackCoordinator extends ChangeNotifier {
     this._repository,
     this._preferences,
     this._mediaSession = const NoopSystemMediaSession(),
+    this._offlineDownloads,
     Random? random,
   }) : _random = random ?? Random() {
     _volume = _preferences?.volume ?? 0.7;
     _muted = _preferences?.muted ?? false;
     _mode = PlaybackMode.fromName(_preferences?.playbackMode ?? 'repeatAll');
-    _selectedAudioDevice = _preferences?.audioOutputDevice ?? '';
+    _mediaSession.bindControls(
+      SystemMediaControls(
+        play: play,
+        pause: pause,
+        stop: stop,
+        next: next,
+        previous: previous,
+        seek: seek,
+        skipToQueueItem: playQueueIndex,
+        setPlaybackRate: supportsPlaybackRate ? setPlaybackRate : null,
+      ),
+    );
+    _mediaHealthSub = _mediaDiagnostics?.healthChanges.listen((_) {
+      if (!_disposed) notifyListeners();
+    });
+    final successor = _successorControl;
+    if (successor != null) {
+      _transitionSub = successor.transitions.listen(_handleNativeTransition);
+    }
+    _outgoingSub = _crossfadeControl?.outgoingPlaybackEnded.listen(
+      _handleOutgoingPlaybackEnded,
+    );
     _engineSub = _engine.states.listen(_handleEngineState);
-    unawaited(_applyInitialEngineConfig());
+    _initialEngineConfig = _applyInitialEngineConfig();
   }
 
   final PlaybackEngine _engine;
-  final Open115Gateway _cloudGateway;
+  final Cloud115Gateway _cloudGateway;
   final TuneberthLibraryRepository? _repository;
   final AppPreferences? _preferences;
   final SystemMediaSession _mediaSession;
+  final OfflineDownloads? _offlineDownloads;
   final Random _random;
+  late final Future<void> _initialEngineConfig;
 
   StreamSubscription<PlaybackState>? _engineSub;
+  StreamSubscription<PlaybackTransition>? _transitionSub;
+  StreamSubscription<OutgoingPlaybackEnded>? _outgoingSub;
+  StreamSubscription<SystemMediaHealth>? _mediaHealthSub;
+  final _historyGenerations = <String, int>{};
+  final _historyWriteVersions = <String, int>{};
+  final _removedHistoryIds = <String>{};
+  final _historySuppressions = <int, Set<Object>>{};
+  final _confirmedHistoryRemoval = Object();
+  final _outgoingHistory =
+      Map<Object, ({MusicTrack track, int generation})>.identity();
 
   List<MusicTrack> _queue = const [];
   int _queueIndex = -1;
   PlaybackState _state = const PlaybackState(status: PlaybackStatus.idle);
+  PlaybackFailure? _playbackFailure;
   PlaybackMode _mode = PlaybackMode.repeatAll;
   double _volume = 0.7;
   bool _muted = false;
   List<AudioOutputDeviceInfo> _audioDevices = const [];
+  Future<void>? _audioDeviceRefreshOperation;
+  String? _audioDevicesError;
   String _selectedAudioDevice = '';
+  ({String id, bool persist})? _requestedAudioDevice;
+  String? _lastRequestedAudioDevice;
+  Future<void>? _audioDeviceOperation;
+  String? _audioDeviceError;
+  int _audioDeviceRequestVersion = 0;
+  double _playbackRate = 1;
+  double? _requestedPlaybackRate;
+  Future<void>? _playbackRateOperation;
+  String? _playbackRateError;
+  int _playbackRateRequestVersion = 0;
 
   ParsedLyrics _lyrics = ParsedLyrics.empty;
   int _activeLyricIndex = -1;
 
   int _requestGeneration = 0;
+  int? _loadingGeneration;
   bool _recoveredCurrentTrack = false;
   bool _wantPlaying = false;
   DateTime _lastHistorySave = DateTime.fromMillisecondsSinceEpoch(0);
   bool _disposed = false;
+  Future<void>? _closing;
+  Future<void> _pendingPersistence = Future.value();
+  Future<void> _pendingHistory = Future.value();
+  Future<void> _pendingSourcePause = Future.value();
+  int _historyCountedGeneration = -1;
+  bool _recoveringPlayback = false;
+  Duration _lyricOffset = Duration.zero;
+  DateTime _lastSessionSave = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _selectionNeedsLoad = false;
+  final List<String> _shuffleHistory = [];
+  final List<String> _shuffleRemaining = [];
+  final List<String> _nextUp = [];
+  int _shuffleCursor = -1;
+  Timer? _sleepTimer;
+  DateTime? _sleepDeadline;
+  bool _sleepAfterTrack = false;
+  int _queueRevision = 0;
+  int _successorGeneration = 0;
+  int? _preparingSuccessor;
+  int? _attemptedSuccessor;
+  PlaybackSuccessorSelection? _nextSelection;
+  SuccessorPlan? _successorPlan;
+  PlaybackSuccessorSelection? _successorSelection;
+  Future<void> _pendingSuccessorCleanup = Future.value();
+  Future<void> _pendingCrossfadeSettings = Future.value();
+  int _crossfadeSettingsChanges = 0;
+  final _activeSelectionCommands = <Future<void>>{};
+  final _deferredRelocationCommands = <Future<void> Function()>[];
+  final _retiredRelocationOccurrences = <Object>[];
+  final _relocatedLocalTracks = <String, MusicTrack>{};
+  Future<void>? _localSourceRelocation;
+  bool _relocationPersistenceSuspended = false;
+  bool _relocationSourceFrozen = false;
+  bool _closeRequested = false;
+
+  /// Reserves the selection synchronously while a short library transaction
+  /// changes local paths. Accepted controls run in order after the new sources
+  /// are installed. The callback must not call public playback controls.
+  Future<T> withLocalSourceRelocation<T>({
+    required Set<String> affectedTrackIds,
+    required Future<({T value, List<MusicTrack> tracks})> Function() commit,
+  }) {
+    if (_disposed || _closeRequested) {
+      return Future<T>.error(StateError('播放器已关闭'));
+    }
+    if (_localSourceRelocation != null) {
+      return Future<T>.error(StateError('已有音乐目录正在重新定位'));
+    }
+    final affected = Set<String>.of(affectedTrackIds);
+    final gate = Completer<void>();
+    _localSourceRelocation = gate.future;
+    final operation = _relocateLocalSources(affected, commit);
+    return operation.whenComplete(() async {
+      // Keep the gate installed while replaying: a command received while an
+      // earlier accepted control awaits native I/O belongs after that control.
+      try {
+        while (_deferredRelocationCommands.isNotEmpty) {
+          await _deferredRelocationCommands.removeAt(0)();
+        }
+      } finally {
+        _localSourceRelocation = null;
+        gate.complete();
+        if (!_disposed && !_closeRequested) _maybePrepareSuccessor();
+      }
+    });
+  }
+
+  Future<T> _relocateLocalSources<T>(
+    Set<String> affected,
+    Future<({T value, List<MusicTrack> tracks})> Function() commit,
+  ) async {
+    await Future.wait([
+      _initialEngineConfig,
+      for (final operation in _activeSelectionCommands.toList())
+        operation.catchError((Object _) {}),
+      _pendingCrossfadeSettings,
+      if (_audioDeviceOperation != null)
+        _audioDeviceOperation!.catchError((Object _) {}),
+      if (_playbackRateOperation != null)
+        _playbackRateOperation!.catchError((Object _) {}),
+    ]);
+    // Native cancellation can synchronously reconcile a boundary which already
+    // crossed. Snapshot the actual selection only after that reconciliation.
+    await _invalidateSuccessor(throwOnFailure: true);
+    await _crossfadeControl?.finishOutgoingPlayback();
+    await _pendingSourcePause;
+    final selected = currentTrack;
+    final savedIndex = _queueIndex;
+    var savedPosition = position;
+    final savedWantPlaying = _wantPlaying;
+    final savedStatus = status;
+    final savedNeedsLoad = _selectionNeedsLoad;
+    final counted = _historyCountedGeneration == _requestGeneration;
+    final savedNextUp = List<String>.of(_nextUp);
+    final savedShuffleHistory = List<String>.of(_shuffleHistory);
+    final savedShuffleRemaining = List<String>.of(_shuffleRemaining);
+    final savedShuffleCursor = _shuffleCursor;
+    final savedNextSelection = _nextSelection;
+    final reloadCurrent =
+        selected != null &&
+        selected.isLocal &&
+        affected.contains(selected.id) &&
+        !savedNeedsLoad &&
+        savedStatus != PlaybackStatus.idle &&
+        savedStatus != PlaybackStatus.completed;
+    var paused = false;
+    var committed = false;
+    try {
+      if (reloadCurrent) {
+        await _engine.pause();
+        paused = true;
+        // Deliver the acknowledged pause's queued timeline before freezing it.
+        await Future<void>.value();
+        savedPosition = position;
+      }
+      _saveCurrentHistory();
+      await Future.wait([_persistSession(), _pendingHistory]);
+      _relocationPersistenceSuspended = true;
+      _relocationSourceFrozen = reloadCurrent;
+      final result = await commit();
+      committed = true;
+      final byId = {for (final track in result.tracks) track.id: track};
+      if (_queue.any(
+        (track) =>
+            track.isLocal &&
+            affected.contains(track.id) &&
+            (!byId.containsKey(track.id) || !byId[track.id]!.isLocal),
+      )) {
+        throw StateError('目录已更新，但播放列表无法恢复，请重新选择音频');
+      }
+      _queue = [
+        for (final track in _queue)
+          track.isLocal && !track.isTemporary ? byId[track.id] ?? track : track,
+      ];
+      for (final id in affected) {
+        final replacement = byId[id];
+        if (replacement != null) _relocatedLocalTracks[id] = replacement;
+      }
+      _relocationPersistenceSuspended = false;
+      if (reloadCurrent) {
+        final oldOccurrence = _successorControl?.currentOccurrence?.token;
+        if (oldOccurrence != null) {
+          _retiredRelocationOccurrences.add(oldOccurrence);
+          if (_retiredRelocationOccurrences.length > 64) {
+            _retiredRelocationOccurrences.removeAt(0);
+          }
+        }
+        _relocationSourceFrozen = false;
+        await _playIndex(
+          savedIndex,
+          explicitPosition: savedPosition,
+          autoplay: savedWantPlaying,
+          rememberShuffle: false,
+          recovering: counted,
+          preserveHistorySuppression: true,
+        );
+        if (counted) {
+          // A failed transport reopen still belongs to the already-counted
+          // logical play. A later explicit retry must not count it again.
+          _historyCountedGeneration = _requestGeneration;
+        }
+        if (status == PlaybackStatus.error) {
+          throw StateError('目录已更新，但当前音频恢复失败，请重试');
+        }
+      } else {
+        final track = currentTrack;
+        if (track != null) {
+          _loadLyricsForTrack(track);
+          _updateActiveLyric(position);
+        }
+        await _publishMediaQueue();
+        if (!_disposed) notifyListeners();
+      }
+      return result.value;
+    } catch (_) {
+      // After commit succeeds the old paths are no longer authoritative. Only
+      // a rejected transaction may resume the original native source.
+      if (!committed && paused) {
+        _relocationSourceFrozen = false;
+        _wantPlaying = savedWantPlaying;
+        if (savedWantPlaying) {
+          try {
+            await _engine.play();
+          } catch (error) {
+            _playbackFailure = _classifyFailure(error);
+            _state = _state.copyWith(
+              status: PlaybackStatus.error,
+              errorMessage: _playbackFailure!.message,
+            );
+          }
+        }
+      }
+      rethrow;
+    } finally {
+      _relocationPersistenceSuspended = false;
+      _relocationSourceFrozen = false;
+      // A source reload is not a queue edit or a new shuffle draw.
+      _nextUp
+        ..clear()
+        ..addAll(savedNextUp);
+      _shuffleHistory
+        ..clear()
+        ..addAll(savedShuffleHistory);
+      _shuffleRemaining
+        ..clear()
+        ..addAll(savedShuffleRemaining);
+      _shuffleCursor = savedShuffleCursor;
+      _nextSelection = savedNextSelection;
+      _saveCurrentHistory();
+      await Future.wait([_persistSession(), _pendingHistory]);
+    }
+  }
+
+  Future<void> _runSelectionCommand(FutureOr<void> Function() command) {
+    if (_disposed || _closeRequested) return Future<void>.value();
+    if (_localSourceRelocation != null) {
+      final completion = Completer<void>();
+      _deferredRelocationCommands.add(() async {
+        try {
+          await _executeSelectionCommand(command);
+          completion.complete();
+        } catch (error, stack) {
+          completion.completeError(error, stack);
+        }
+      });
+      return completion.future;
+    }
+    return _executeSelectionCommand(command);
+  }
+
+  Future<void> _executeSelectionCommand(FutureOr<void> Function() command) {
+    final completion = Completer<void>();
+    final operation = completion.future;
+    // Register before invoking the command: synchronous listener callbacks may
+    // start relocation and must wait for this already accepted operation.
+    _activeSelectionCommands.add(operation);
+    unawaited(
+      operation.then<void>(
+        (_) {
+          _activeSelectionCommands.remove(operation);
+        },
+        onError: (Object _, StackTrace _) {
+          _activeSelectionCommands.remove(operation);
+        },
+      ),
+    );
+    Future<void>.sync(command)
+        .then(completion.complete, onError: completion.completeError);
+    return operation;
+  }
+
+  void _runSynchronousSelectionCommand(void Function() command) {
+    unawaited(
+      _runSelectionCommand(command).catchError((Object error) {
+        debugPrint('播放操作失败：${error.runtimeType}');
+      }),
+    );
+  }
+
+  MusicTrack _currentLocalSource(MusicTrack track) {
+    if (!track.isLocal || track.isTemporary) return track;
+    final replacement = _relocatedLocalTracks[track.id];
+    if (replacement == null) return track;
+    // Controls already accepted by the gate can hold a pre-commit UI object.
+    // Its logical identity is current, but its old location is not.
+    if (track.filePath != replacement.filePath ||
+        track.sourceId != replacement.sourceId) {
+      return replacement;
+    }
+    _relocatedLocalTracks[track.id] = track;
+    return track;
+  }
+
+  SuccessorPlaybackControl? get _successorControl =>
+      _engine is SuccessorPlaybackControl
+      ? _engine as SuccessorPlaybackControl
+      : null;
+
+  CrossfadeControl? get _crossfadeControl =>
+      _engine is CrossfadeControl ? _engine as CrossfadeControl : null;
 
   List<MusicTrack> get queue => List<MusicTrack>.unmodifiable(_queue);
   int get queueIndex => _queueIndex;
@@ -83,7 +420,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       ? _queue[_queueIndex]
       : null;
 
-  PlaybackState get state => _state;
+  PlaybackState get state => _state.copyWith(playbackRate: _playbackRate);
   PlaybackStatus get status => _state.status;
   bool get isPlaying => _state.status == PlaybackStatus.playing;
   bool get isLoading => _state.status == PlaybackStatus.loading;
@@ -92,22 +429,60 @@ class PlaybackCoordinator extends ChangeNotifier {
   Duration get duration =>
       _state.duration ?? currentTrack?.duration ?? Duration.zero;
   String? get errorMessage => _state.errorMessage;
+  PlaybackFailure? get playbackFailure => _playbackFailure;
 
   PlaybackMode get mode => _mode;
   double get volume => _volume;
   bool get muted => _muted;
   List<AudioOutputDeviceInfo> get audioDevices =>
       List<AudioOutputDeviceInfo>.unmodifiable(_audioDevices);
+  bool get isRefreshingAudioDevices => _audioDeviceRefreshOperation != null;
+  String? get audioDevicesError => _audioDevicesError;
   String get selectedAudioDevice => _selectedAudioDevice;
+  bool get isUpdatingAudioDevice => _audioDeviceOperation != null;
+  String? get audioDeviceError => _audioDeviceError;
+  bool get supportsPlaybackRate =>
+      _engine is PlaybackRateControl &&
+      (_engine as PlaybackRateControl).supportsPlaybackRate;
+  double get playbackRate => _playbackRate;
+  bool get isUpdatingPlaybackRate => _playbackRateOperation != null;
+  String? get playbackRateError => _playbackRateError;
+
+  SystemMediaDiagnostics? get _mediaDiagnostics =>
+      _mediaSession is SystemMediaDiagnostics
+      ? _mediaSession as SystemMediaDiagnostics
+      : null;
+
+  SystemMediaHealth? get systemMediaHealth => _mediaDiagnostics?.health;
+
+  Future<void> reconnectSystemMedia() async {
+    if (_disposed || _mediaDiagnostics?.health.canReconnect != true) return;
+    try {
+      await _mediaDiagnostics!.reconnect();
+    } catch (error) {
+      debugPrint('系统媒体控制重连失败：${error.runtimeType}');
+    }
+  }
+
+  Future<void> republishSystemMedia() async {
+    if (_disposed || _mediaDiagnostics?.health.canRepublish != true) return;
+    try {
+      await _mediaDiagnostics!.republishLatest();
+    } catch (error) {
+      debugPrint('系统媒体信息重发失败：${error.runtimeType}');
+    }
+  }
 
   ParsedLyrics get lyrics => _lyrics;
   int get activeLyricIndex => _activeLyricIndex;
+  Duration get lyricOffset => _lyricOffset;
+  DateTime? get sleepDeadline => _sleepDeadline;
+  bool get sleepAfterCurrentTrack => _sleepAfterTrack;
 
   bool get canGoPrevious =>
       _queue.isNotEmpty &&
-      (_queueIndex > 0 ||
+      ((_mode == PlaybackMode.shuffle ? _shuffleCursor > 0 : _queueIndex > 0) ||
           _mode == PlaybackMode.repeatAll ||
-          _mode == PlaybackMode.shuffle ||
           position.inSeconds > 3);
 
   bool get canGoNext =>
@@ -117,23 +492,480 @@ class PlaybackCoordinator extends ChangeNotifier {
           _mode == PlaybackMode.shuffle);
 
   Future<void> _applyInitialEngineConfig() async {
-    await _engine.setVolume(_volume);
-    await _engine.setMuted(_muted);
-    if (_selectedAudioDevice.isNotEmpty) {
-      await _engine.setAudioDevice(_selectedAudioDevice);
+    final rateVersion = _playbackRateRequestVersion;
+    final deviceVersion = _audioDeviceRequestVersion;
+    final savedDevice = _preferences?.audioOutputDevice ?? '';
+    try {
+      await _engine.setVolume(_volume);
+      if (_disposed) return;
+      await _engine.setMuted(_muted);
+    } catch (error) {
+      debugPrint('恢复音频设置失败：${error.runtimeType}');
     }
-    await refreshAudioDevices();
+    // A saved device is an intent until the engine accepts it. A user choice
+    // made while volume/mute restoration was pending supersedes that intent.
+    if (!_disposed &&
+        savedDevice.isNotEmpty &&
+        deviceVersion == _audioDeviceRequestVersion) {
+      try {
+        await _setAudioDevice(savedDevice, persist: false);
+      } catch (_) {
+        // The settings screen exposes a safe error and an explicit retry.
+      }
+    }
+    // Keep volume/mute restoration first. A user selection made while those
+    // operations are pending supersedes the saved startup rate.
+    if (!_disposed &&
+        supportsPlaybackRate &&
+        rateVersion == _playbackRateRequestVersion) {
+      try {
+        await _setPlaybackRateCommand(_preferences?.playbackRate ?? 1);
+      } catch (error) {
+        debugPrint('恢复播放倍速失败：${error.runtimeType}');
+      }
+    }
+    if (!_disposed) await refreshAudioDevices();
   }
 
-  Future<void> refreshAudioDevices() async {
+  Future<List<({MusicTrack track, PlayHistoryEntry entry})>>
+  recentHistory() async {
+    await _pendingHistory;
+    final repo = _repository;
+    if (repo == null) return [];
+    final entries = await repo.getRecentHistory(limit: 100);
+    final tracks = await repo.loadAllRawTracks();
+    final byId = {for (final track in tracks) track.id: track};
+    return [
+      for (final entry in entries)
+        if (byId.containsKey(entry.trackId))
+          (track: byId[entry.trackId]!, entry: entry),
+    ];
+  }
+
+  /// Removes this track's history without stopping or changing its queue item.
+  /// Later events from this occurrence cannot recreate the removed history.
+  Future<void> removeHistory(String trackId) => _removeHistory(trackId);
+
+  /// Clears all stored history, including entries outside the recent 100.
+  /// Current and outgoing occurrences cannot repopulate it with later flushes.
+  Future<void> clearHistory() => _removeHistory(null);
+
+  Future<void> _removeHistory(String? trackId) {
+    final repo = _repository;
+    if (_disposed || repo == null) {
+      return Future<void>.error(StateError('播放历史暂不可用，请重试'));
+    }
+    _pruneHistorySuppressions();
+    final removal = Object();
+    final current = currentTrack;
+    final generations = <int>{
+      if (current != null && (trackId == null || current.id == trackId))
+        _requestGeneration,
+      for (final outgoing in _outgoingHistory.values)
+        if (trackId == null || outgoing.track.id == trackId)
+          outgoing.generation,
+    };
+    for (final generation in generations) {
+      (_historySuppressions[generation] ??= {}).add(removal);
+    }
+    // Older queued/in-flight writes finish before DELETE. Future events for
+    // the suppressed occurrences cannot enqueue writes behind this barrier.
+    // Keeping those older writes also preserves their play count if DELETE fails.
+    final deleting = _pendingHistory.then((_) async {
+      try {
+        if (trackId == null) {
+          await repo.clearHistory();
+        } else {
+          await repo.removeHistory(trackId);
+        }
+        _finishHistoryRemoval(removal, committed: true);
+      } catch (_) {
+        _finishHistoryRemoval(removal, committed: false);
+        throw StateError(trackId == null ? '清空播放历史失败，请重试' : '删除播放历史失败，请重试');
+      }
+    });
+    // Callers receive the mutation error; later reads/writes and close still
+    // drain a usable tail rather than inheriting a rejected deletion future.
+    _pendingHistory = deleting.then<void>((_) {}, onError: (Object _) {});
+    return deleting;
+  }
+
+  void _finishHistoryRemoval(Object removal, {required bool committed}) {
+    _historySuppressions.removeWhere((_, removals) {
+      if (removals.remove(removal) && committed) {
+        removals.add(_confirmedHistoryRemoval);
+      }
+      return removals.isEmpty;
+    });
+  }
+
+  void _pruneHistorySuppressions() {
+    final active = <int>{
+      _requestGeneration,
+      for (final outgoing in _outgoingHistory.values) outgoing.generation,
+    };
+    _historySuppressions.removeWhere(
+      (generation, _) => !active.contains(generation),
+    );
+  }
+
+  void _recordHistory(
+    MusicTrack track,
+    Duration position, {
+    bool increment = false,
+    int? expectedGeneration,
+  }) {
+    final repo = _repository;
+    final generation = expectedGeneration ?? _requestGeneration;
+    if (repo == null ||
+        track.isTemporary ||
+        _removedHistoryIds.contains(track.id) ||
+        (_historySuppressions[generation]?.isNotEmpty ?? false)) {
+      return;
+    }
+    final writeVersion = _historyWriteVersions[track.id] ?? 0;
+    _pendingHistory = _pendingHistory
+        .then((_) async {
+          if (_removedHistoryIds.contains(track.id) ||
+              writeVersion != (_historyWriteVersions[track.id] ?? 0)) {
+            return;
+          }
+          // An old repeat-one tail must not replace a newer occurrence's
+          // progress, even when this write waited behind earlier SQLite IO.
+          if (expectedGeneration != null &&
+              _historyGenerations[track.id] != expectedGeneration) {
+            return;
+          }
+          await repo.recordPlayback(
+            track.id,
+            positionMs: position.inMilliseconds.clamp(0, 31536000000),
+            incrementPlayCount: increment,
+          );
+        })
+        .catchError((Object error) {
+          debugPrint('播放历史保存失败：${error.runtimeType}');
+        });
+  }
+
+  void _saveCurrentHistory() {
+    final track = currentTrack;
+    if (track != null &&
+        track.id == _state.trackId &&
+        _historyCountedGeneration == _requestGeneration) {
+      _recordHistory(
+        track,
+        status == PlaybackStatus.completed ? Duration.zero : position,
+      );
+    }
+  }
+
+  Future<void> setLyricOffset(Duration offset) =>
+      _runSelectionCommand(() => _setLyricOffsetCommand(offset));
+
+  Future<void> _setLyricOffsetCommand(Duration offset) async {
+    final id = currentTrack?.id;
+    if (id == null) return;
+    _lyricOffset = Duration(
+      milliseconds: offset.inMilliseconds.clamp(-30000, 30000),
+    );
+    _updateActiveLyric(position);
+    notifyListeners();
+    await _preferences?.setLyricOffset(id, _lyricOffset);
+  }
+
+  Future<void> seekLyric(Duration timestamp) => seek(timestamp + _lyricOffset);
+
+  Future<void> refreshAudioDevices() {
+    if (_disposed) return Future.value();
+    final pending = _audioDeviceRefreshOperation;
+    if (pending != null) return pending;
+    final completion = Completer<void>();
+    _audioDeviceRefreshOperation = completion.future;
+    notifyListeners();
+    unawaited(_refreshAudioDevices(completion));
+    return completion.future;
+  }
+
+  Future<void> _refreshAudioDevices(Completer<void> completion) async {
     try {
       final devices = await _engine.listAudioDevices();
-      if (_disposed) return;
-      _audioDevices = devices;
-      notifyListeners();
+      if (!_disposed) {
+        if (devices.isEmpty) {
+          _audioDevicesError = '未检测到可用音频输出设备，请连接设备后刷新';
+        } else {
+          _audioDevices = devices;
+          _audioDevicesError = null;
+        }
+      }
     } catch (_) {
-      // Ignore device listing failures on platforms without device selection.
+      if (!_disposed) {
+        _audioDevicesError = '无法读取音频输出设备，请重试刷新';
+      }
+    } finally {
+      _audioDeviceRefreshOperation = null;
+      if (!_disposed) notifyListeners();
+      completion.complete();
     }
+  }
+
+  /// Restores a paused selection without opening a file, networking or autoplay.
+  Future<void> restoreSession({List<MusicTrack>? availableTracks}) {
+    final snapshot = availableTracks == null
+        ? null
+        : List<MusicTrack>.of(availableTracks);
+    return _runSelectionCommand(
+      () => _restoreSessionCommand(availableTracks: snapshot),
+    );
+  }
+
+  Future<void> _restoreSessionCommand({
+    List<MusicTrack>? availableTracks,
+  }) async {
+    final snapshot = _preferences?.playbackSession;
+    if (snapshot == null || _disposed || _queue.isNotEmpty) return;
+    final generation = _requestGeneration;
+    final tracks = availableTracks ?? await _repository?.loadAllRawTracks();
+    if (tracks == null || _disposed || generation != _requestGeneration) return;
+    final byId = {
+      for (final track in tracks)
+        if (!track.isTemporary) track.id: track,
+    };
+    final retainedIndices = [
+      for (var index = 0; index < snapshot.queueIds.length; index++)
+        if (byId.containsKey(snapshot.queueIds[index])) index,
+    ];
+    _queue = [
+      for (final index in retainedIndices) byId[snapshot.queueIds[index]]!,
+    ];
+    if (_queue.isEmpty) {
+      await _persistSession();
+      return;
+    }
+    // A queue can contain the same library ID more than once. Map the saved
+    // occurrence through pruning instead of selecting its first matching ID.
+    final restoredIndex = retainedIndices.indexOf(snapshot.currentIndex);
+    _queueIndex = restoredIndex < 0 ? 0 : restoredIndex;
+    final track = currentTrack!;
+    var position = restoredIndex < 0 ? Duration.zero : snapshot.position;
+    if (track.duration != null && position >= track.duration!) {
+      position = Duration.zero;
+    }
+    _selectionNeedsLoad = true;
+    _state = PlaybackState(
+      status: PlaybackStatus.paused,
+      trackId: track.id,
+      position: position,
+      duration: track.duration,
+    );
+    _loadLyricsForTrack(track);
+    _updateActiveLyric(position);
+    _resetShuffle();
+    final knownIds = _queue.map((item) => item.id).toSet();
+    _nextUp
+      ..clear()
+      ..addAll(
+        snapshot.nextUpIds.where(
+          (id) => knownIds.contains(id) && id != track.id,
+        ),
+      );
+    final shuffle = snapshot.shuffle;
+    if (_mode == PlaybackMode.shuffle &&
+        restoredIndex >= 0 &&
+        shuffle != null) {
+      _shuffleHistory.addAll(shuffle.historyIds.where(knownIds.contains));
+      _shuffleCursor =
+          shuffle.historyIds
+              .take(shuffle.cursor + 1)
+              .where(knownIds.contains)
+              .length -
+          1;
+      _shuffleRemaining
+        ..clear()
+        ..addAll(shuffle.remainingIds.where(knownIds.contains));
+    } else {
+      _rememberShuffle(track.id);
+    }
+    await _publishMediaQueue(track: track);
+    await _persistSession();
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _persistSession({bool throttled = false}) {
+    if (_relocationPersistenceSuspended) return _pendingPersistence;
+    final prefs = _preferences;
+    if (prefs == null) return Future.value();
+    final now = DateTime.now();
+    if (throttled && now.difference(_lastSessionSave).inSeconds < 5) {
+      return _pendingPersistence;
+    }
+    _lastSessionSave = now;
+    final durableIndices = [
+      for (var index = 0; index < _queue.length; index++)
+        if (!_queue[index].isTemporary) index,
+    ];
+    final durableQueue = [for (final index in durableIndices) _queue[index]];
+    final selectedIsDurable = currentTrack?.isTemporary == false;
+    final durableIndex = selectedIsDurable
+        ? durableIndices.indexOf(_queueIndex)
+        : 0;
+    final durableIds = durableQueue.map((track) => track.id).toSet();
+    final snapshot = currentTrack == null || durableQueue.isEmpty
+        ? null
+        : PlaybackSessionSnapshot(
+            queueIds: durableQueue.map((track) => track.id).toList(),
+            currentIndex: durableIndex < 0 ? 0 : durableIndex,
+            position: !selectedIsDurable || status == PlaybackStatus.completed
+                ? Duration.zero
+                : position,
+            nextUpIds: _nextUp.where(durableIds.contains).toList(),
+            shuffle: selectedIsDurable ? _sessionShuffle(durableIds) : null,
+          );
+    _pendingPersistence = _pendingPersistence
+        .then((_) => prefs.setPlaybackSession(snapshot))
+        .catchError((Object error) {
+          debugPrint('播放会话保存失败：${error.runtimeType}');
+        });
+    return _pendingPersistence;
+  }
+
+  PlaybackShuffleSnapshot? _sessionShuffle(Set<String> durableIds) {
+    if (_mode != PlaybackMode.shuffle ||
+        _shuffleCursor < 0 ||
+        _shuffleCursor >= _shuffleHistory.length ||
+        _shuffleHistory[_shuffleCursor] != currentTrack?.id) {
+      return null;
+    }
+    final retained = _shuffleHistory.where(durableIds.contains).toList();
+    final cursor =
+        _shuffleHistory
+            .take(_shuffleCursor + 1)
+            .where(durableIds.contains)
+            .length -
+        1;
+    // Retain the current point and its forward history, while bounding durable
+    // data during long shuffle sessions spanning many completed cycles.
+    final end = min(
+      retained.length,
+      max(PlaybackShuffleSnapshot.maxHistory, cursor + 1),
+    );
+    final start = max(0, end - PlaybackShuffleSnapshot.maxHistory);
+    return PlaybackShuffleSnapshot(
+      historyIds: retained.sublist(start, end),
+      cursor: cursor - start,
+      remainingIds: _shuffleRemaining
+          .where((id) => durableIds.contains(id) && id != currentTrack?.id)
+          .toSet()
+          .toList(),
+    );
+  }
+
+  Future<void> flushSession() => _runSelectionCommand(_flushSessionCommand);
+
+  Future<void> _flushSessionCommand() async {
+    _saveCurrentHistory();
+    await Future.wait([_persistSession(), _pendingHistory]);
+  }
+
+  /// Refresh library tags without reloading media or changing queue identities.
+  void updateLibraryTracks(List<MusicTrack> tracks) {
+    final snapshot = List<MusicTrack>.of(tracks);
+    _runSynchronousSelectionCommand(
+      () => _updateLibraryTracksCommand(snapshot),
+    );
+  }
+
+  void _updateLibraryTracksCommand(List<MusicTrack> tracks) {
+    if (_disposed || _queue.isEmpty) return;
+    final byId = {
+      for (final track in tracks) track.id: _currentLocalSource(track),
+    };
+    final sourceChanged = _queue.any((track) {
+      final replacement = byId[track.id];
+      return replacement != null && !_sameSourceVersion(track, replacement);
+    });
+    if (sourceChanged) {
+      // Stable IDs survive rescans and cloud synchronization. A prepared native
+      // entry still refers to its old file/version, so revoke it before
+      // publishing replacement metadata or accepting a late resolution.
+      unawaited(_invalidateSuccessor(queueChanged: true));
+    }
+    final old = currentTrack;
+    _queue = [
+      for (final track in _queue)
+        track.isTemporary ? track : byId[track.id] ?? track,
+    ];
+    final selected = currentTrack;
+    if (selected != null) {
+      if (selected.lyrics != old?.lyrics) {
+        _loadLyricsForTrack(selected);
+        _updateActiveLyric(position);
+      }
+      if ((_state.duration == null || _state.duration == Duration.zero) &&
+          selected.duration != null) {
+        _state = _state.copyWith(duration: selected.duration);
+      }
+    }
+    unawaited(_publishMediaQueue());
+    notifyListeners();
+    if (sourceChanged) _maybePrepareSuccessor();
+  }
+
+  static bool _sameSourceVersion(MusicTrack before, MusicTrack after) =>
+      before.sourceType == after.sourceType &&
+      before.sourceId == after.sourceId &&
+      before.filePath == after.filePath &&
+      before.pickCode == after.pickCode &&
+      before.sha1 == after.sha1 &&
+      before.fileSize == after.fileSize &&
+      before.modifiedAt == after.modifiedAt &&
+      before.fileModifiedMicros == after.fileModifiedMicros;
+
+  /// Pauses at a deadline or when the current track finishes; never quits app.
+  void setSleepTimer({Duration? after, bool afterCurrentTrack = false}) =>
+      _runSynchronousSelectionCommand(
+        () => _setSleepTimerCommand(
+          after: after,
+          afterCurrentTrack: afterCurrentTrack,
+        ),
+      );
+
+  void _setSleepTimerCommand({
+    Duration? after,
+    bool afterCurrentTrack = false,
+  }) {
+    unawaited(_invalidateSuccessor());
+    _sleepTimer?.cancel();
+    _sleepDeadline = null;
+    _sleepAfterTrack = afterCurrentTrack;
+    if (after != null && after > Duration.zero && !afterCurrentTrack) {
+      _sleepDeadline = DateTime.now().add(after);
+      _sleepTimer = Timer(after, () {
+        _sleepDeadline = null;
+        if (!_disposed) {
+          unawaited(pause());
+          notifyListeners();
+        }
+      });
+    }
+    if (!_disposed) notifyListeners();
+    _maybePrepareSuccessor();
+  }
+
+  void _resetShuffle() {
+    _shuffleHistory.clear();
+    _shuffleCursor = -1;
+    _shuffleRemaining
+      ..clear()
+      ..addAll(_queue.map((track) => track.id).toSet());
+  }
+
+  void _rememberShuffle(String id) {
+    if (_mode != PlaybackMode.shuffle) return;
+    if (_shuffleCursor >= 0 && _shuffleHistory[_shuffleCursor] == id) return;
+    _shuffleHistory.removeRange(_shuffleCursor + 1, _shuffleHistory.length);
+    _shuffleHistory.add(id);
+    _shuffleCursor = _shuffleHistory.length - 1;
+    _shuffleRemaining.remove(id);
   }
 
   /// Replaces the playback queue and begins playing [startIndex].
@@ -141,15 +973,44 @@ class PlaybackCoordinator extends ChangeNotifier {
     List<MusicTrack> tracks, {
     int startIndex = 0,
     bool resumeLastPosition = false,
+  }) {
+    final snapshot = List<MusicTrack>.of(tracks);
+    return _runSelectionCommand(
+      () => _playQueueCommand(
+        snapshot,
+        startIndex: startIndex,
+        resumeLastPosition: resumeLastPosition,
+      ),
+    );
+  }
+
+  Future<void> _playQueueCommand(
+    List<MusicTrack> tracks, {
+    int startIndex = 0,
+    bool resumeLastPosition = false,
   }) async {
     if (tracks.isEmpty) return;
-    _queue = List<MusicTrack>.from(tracks);
+    if (_disposed) return;
+    _saveCurrentHistory();
+    unawaited(_invalidateSuccessor(queueChanged: true));
+    _queue = tracks.map(_currentLocalSource).toList();
+    _nextUp.clear();
+    _resetShuffle();
     final safeIndex = startIndex.clamp(0, _queue.length - 1);
     await _playIndex(safeIndex, resumeLastPosition: resumeLastPosition);
   }
 
   /// Plays [track], optionally within [contextQueue].
-  Future<void> playTrack(
+  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? contextQueue}) {
+    final snapshot = contextQueue == null
+        ? null
+        : List<MusicTrack>.of(contextQueue);
+    return _runSelectionCommand(
+      () => _playTrackCommand(track, contextQueue: snapshot),
+    );
+  }
+
+  Future<void> _playTrackCommand(
     MusicTrack track, {
     List<MusicTrack>? contextQueue,
   }) async {
@@ -161,128 +1022,438 @@ class PlaybackCoordinator extends ChangeNotifier {
       sourceQueue.insert(0, track);
       index = 0;
     }
-    await playQueue(sourceQueue, startIndex: index);
+    await _playQueueCommand(sourceQueue, startIndex: index);
   }
 
-  Future<void> playQueueIndex(int index) async {
+  Future<void> playQueueIndex(int index) =>
+      _runSelectionCommand(() => _playQueueIndexCommand(index));
+
+  Future<void> _playQueueIndexCommand(int index) async {
     if (index < 0 || index >= _queue.length) return;
     await _playIndex(index);
   }
 
   void addToQueue(MusicTrack track) {
-    if (_queue.any((t) => t.id == track.id)) return;
-    _queue = [..._queue, track];
+    addTracksToQueue([track]);
+  }
+
+  /// Append a selection once, preserving its order and publishing one snapshot.
+  void addTracksToQueue(Iterable<MusicTrack> tracks) {
+    final snapshot = List<MusicTrack>.of(tracks);
+    _runSynchronousSelectionCommand(() => _addTracksToQueueCommand(snapshot));
+  }
+
+  void _addTracksToQueueCommand(Iterable<MusicTrack> tracks) {
+    if (_disposed) return;
+    final knownIds = _queue.map((track) => track.id).toSet();
+    final added = [
+      for (final track in tracks)
+        if (knownIds.add(track.id)) _currentLocalSource(track),
+    ];
+    if (added.isEmpty) return;
+    unawaited(_invalidateSuccessor(queueChanged: true));
+    _queue = [..._queue, ...added];
+    _ensureQueueSelection();
+    final remainingIds = _shuffleRemaining.toSet();
+    for (final track in added) {
+      _removedHistoryIds.remove(track.id);
+      if (currentTrack?.id != track.id && remainingIds.add(track.id)) {
+        _shuffleRemaining.add(track.id);
+      }
+    }
+    unawaited(_persistSession());
+    unawaited(_publishMediaQueue());
     notifyListeners();
   }
 
-  Future<void> removeFromQueue(int index) async {
+  void _ensureQueueSelection() {
+    if (currentTrack != null || _queue.isEmpty) return;
+    _queueIndex = 0;
+    _selectionNeedsLoad = true;
+    _playbackFailure = null;
+    final track = currentTrack!;
+    _state = PlaybackState(
+      status: PlaybackStatus.paused,
+      trackId: track.id,
+      duration: track.duration,
+    );
+    _loadLyricsForTrack(track);
+    _rememberShuffle(track.id);
+  }
+
+  /// Moves an existing entry (or inserts a new track) immediately after current.
+  void playNext(MusicTrack track) =>
+      _runSynchronousSelectionCommand(() => _playNextCommand(track));
+
+  void _playNextCommand(MusicTrack track) {
+    if (_disposed || currentTrack?.id == track.id) return;
+    _removedHistoryIds.remove(track.id);
+    unawaited(_invalidateSuccessor(queueChanged: true));
+    final currentId = currentTrack?.id;
+    final updated = _queue.where((item) => item.id != track.id).toList();
+    _queueIndex = currentId == null
+        ? -1
+        : updated.indexWhere((item) => item.id == currentId);
+    updated.insert(
+      (_queueIndex + 1).clamp(0, updated.length),
+      _currentLocalSource(track),
+    );
+    _queue = updated;
+    _ensureQueueSelection();
+    _nextUp.remove(track.id);
+    _nextUp.insert(0, track.id);
+    _shuffleRemaining.remove(track.id);
+    _shuffleRemaining.insert(0, track.id);
+    unawaited(_publishMediaQueue());
+    unawaited(_persistSession());
+    notifyListeners();
+  }
+
+  /// Uses ReorderableListView's insertion-index convention.
+  void reorderQueue(int oldIndex, int newIndex) =>
+      _runSynchronousSelectionCommand(
+        () => _reorderQueueCommand(oldIndex, newIndex),
+      );
+
+  void _reorderQueueCommand(int oldIndex, int newIndex) {
+    if (_disposed ||
+        oldIndex < 0 ||
+        oldIndex >= _queue.length ||
+        newIndex < 0 ||
+        newIndex > _queue.length) {
+      return;
+    }
+    unawaited(_invalidateSuccessor(queueChanged: true));
+    final selected = currentTrack;
+    if (newIndex > oldIndex) newIndex--;
+    final updated = List<MusicTrack>.from(_queue);
+    updated.insert(newIndex, updated.removeAt(oldIndex));
+    _queue = updated;
+    if (selected != null) _queueIndex = updated.indexOf(selected);
+    unawaited(_publishMediaQueue());
+    unawaited(_persistSession());
+    notifyListeners();
+  }
+
+  Future<void> removeFromQueue(int index) =>
+      _runSelectionCommand(() => _removeFromQueueCommand(index));
+
+  Future<void> _removeFromQueueCommand(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    unawaited(_invalidateSuccessor(queueChanged: true));
     final removingCurrent = index == _queueIndex;
+    if (removingCurrent) _saveCurrentHistory();
+    final continuePlaying = _wantPlaying;
     final updated = List<MusicTrack>.from(_queue)..removeAt(index);
     _queue = updated;
-
+    _shuffleRemaining.removeWhere(
+      (id) => !_queue.any((track) => track.id == id),
+    );
     if (updated.isEmpty) {
       _queueIndex = -1;
-      await stop();
+      await _stopCommand();
       return;
     }
 
     if (removingCurrent) {
       final nextIndex = index.clamp(0, updated.length - 1);
-      await _playIndex(nextIndex);
+      await _playIndex(nextIndex, autoplay: continuePlaying);
     } else if (index < _queueIndex) {
       _queueIndex--;
+      await _publishMediaQueue();
+      if (_disposed) return;
       notifyListeners();
     } else {
+      await _publishMediaQueue();
+      if (_disposed) return;
       notifyListeners();
     }
+    await _persistSession();
   }
 
-  Future<void> clearQueue() async {
+  /// Removes a committed library selection in one synchronous queue edit.
+  /// Default history suppression is necessary when the caller already removed
+  /// the database rows; old queued writes/tail events must not revive them.
+  Future<void> removeTracksFromQueue(
+    Iterable<String> ids, {
+    bool recordHistory = false,
+  }) {
+    final snapshot = Set<String>.of(ids);
+    return _runSelectionCommand(
+      () =>
+          _removeTracksFromQueueCommand(snapshot, recordHistory: recordHistory),
+    );
+  }
+
+  Future<void> _removeTracksFromQueueCommand(
+    Iterable<String> ids, {
+    bool recordHistory = false,
+  }) async {
+    if (_disposed) return;
+    final removedIds = Set<String>.of(ids);
+    if (removedIds.isEmpty) return;
+    if (!recordHistory) {
+      for (final id in removedIds) {
+        _removedHistoryIds.add(id);
+        _historyWriteVersions.update(
+          id,
+          (value) => value + 1,
+          ifAbsent: () => 1,
+        );
+        _historyGenerations.remove(id);
+      }
+      _outgoingHistory.removeWhere(
+        (_, value) => removedIds.contains(value.track.id),
+      );
+    }
+    if (!_queue.any((track) => removedIds.contains(track.id))) {
+      if (!recordHistory) await _pendingHistory;
+      return;
+    }
+
+    // Native cancellation can synchronously reconcile a boundary already
+    // crossed by the engine. Capture the actual current selection afterwards.
+    final cancellation = _invalidateSuccessor(queueChanged: true);
+    final oldQueue = _queue;
+    final oldIndex = _queueIndex;
+    final removingCurrent =
+        currentTrack != null && removedIds.contains(currentTrack!.id);
+    final continuePlaying = _wantPlaying;
+    if (recordHistory && removingCurrent) _saveCurrentHistory();
+    final retainedIndices = <int>[
+      for (var index = 0; index < oldQueue.length; index++)
+        if (!removedIds.contains(oldQueue[index].id)) index,
+    ];
+    _queue = [for (final index in retainedIndices) oldQueue[index]];
+    final retainedIds = _queue.map((track) => track.id).toSet();
+    _nextUp.removeWhere((id) => !retainedIds.contains(id));
+    _shuffleRemaining.removeWhere((id) => !retainedIds.contains(id));
+    final retainedHistoryCursor = _shuffleHistory
+        .take(_shuffleCursor + 1)
+        .where(retainedIds.contains)
+        .length;
+    _shuffleHistory.removeWhere((id) => !retainedIds.contains(id));
+    _shuffleCursor = retainedHistoryCursor - 1;
+
+    if (_queue.isEmpty) {
+      _queueIndex = -1;
+      await _stopCommand();
+    } else if (removingCurrent) {
+      final following = retainedIndices.indexWhere((index) => index > oldIndex);
+      final nextIndex = following < 0 ? retainedIndices.length - 1 : following;
+      // _playIndex normally flushes the previous current history. The deleted
+      // selection has already been handled above; do not alias it to a survivor.
+      _queueIndex = -1;
+      await _playIndex(nextIndex, autoplay: continuePlaying);
+    } else {
+      _queueIndex = retainedIndices.indexOf(oldIndex);
+      _ensureQueueSelection();
+      final request = _requestGeneration;
+      final revision = _queueRevision;
+      await cancellation;
+      if (_disposed ||
+          request != _requestGeneration ||
+          revision != _queueRevision) {
+        return;
+      }
+      await _publishMediaQueue();
+      if (_disposed ||
+          request != _requestGeneration ||
+          revision != _queueRevision) {
+        return;
+      }
+      await _persistSession();
+      if (_disposed ||
+          request != _requestGeneration ||
+          revision != _queueRevision) {
+        return;
+      }
+      notifyListeners();
+      _maybePrepareSuccessor();
+    }
+    if (!recordHistory) await _pendingHistory;
+  }
+
+  Future<void> clearQueue() => _runSelectionCommand(_clearQueueCommand);
+
+  Future<void> _clearQueueCommand() async {
+    _saveCurrentHistory();
+    unawaited(_invalidateSuccessor(queueChanged: true));
     _queue = const [];
     _queueIndex = -1;
-    await stop();
+    _nextUp.clear();
+    _resetShuffle();
+    await _stopCommand();
   }
 
-  Future<void> togglePlayPause() async {
-    final track = currentTrack;
-    if (track == null) return;
-    if (_state.status == PlaybackStatus.playing) {
-      _wantPlaying = false;
-      await _engine.pause();
-    } else if (_state.status == PlaybackStatus.error ||
-        _state.status == PlaybackStatus.idle ||
-        _state.status == PlaybackStatus.completed) {
-      await _playIndex(_queueIndex, forceRefreshCloudUrl: true);
+  Future<void> togglePlayPause() =>
+      _runSelectionCommand(_togglePlayPauseCommand);
+
+  Future<void> _togglePlayPauseCommand() async {
+    if (isPlaying ||
+        (_state.status == PlaybackStatus.loading && _wantPlaying)) {
+      await _pauseCommand();
     } else {
-      _wantPlaying = true;
-      await _engine.play();
+      await _playCommand();
     }
   }
 
-  Future<void> pause() async {
-    _wantPlaying = false;
-    await _engine.pause();
+  /// Idempotent play command for system controls, which must never toggle pause.
+  Future<void> play() => _runSelectionCommand(_playCommand);
+
+  Future<void> _playCommand() async {
+    if (_disposed || currentTrack == null || isPlaying) return;
+    if (_loadingGeneration != null) {
+      _wantPlaying = true;
+      _state = _state.copyWith(status: PlaybackStatus.loading);
+      await _publishMediaState();
+      if (!_disposed) notifyListeners();
+      return;
+    }
+    if (_selectionNeedsLoad ||
+        _state.status == PlaybackStatus.error ||
+        _state.status == PlaybackStatus.idle ||
+        _state.status == PlaybackStatus.completed) {
+      await _playIndex(
+        _queueIndex,
+        // Ordinary reloads (including restored cloud queues) retain offline
+        // preference. Only retrying a failed source must bypass cached URLs.
+        forceRefreshCloudUrl:
+            _state.status == PlaybackStatus.error &&
+            (_playbackFailure?.refreshCloudSource ?? false),
+        explicitPosition:
+            _selectionNeedsLoad || _state.status == PlaybackStatus.error
+            ? position
+            : null,
+        recovering:
+            _state.status == PlaybackStatus.error &&
+            _historyCountedGeneration == _requestGeneration,
+      );
+    } else {
+      _wantPlaying = true;
+      // Source resolution/load may still be in flight after a loading pause.
+      if (_state.status != PlaybackStatus.loading) {
+        final generation = _requestGeneration;
+        try {
+          await _engine.play();
+        } catch (error) {
+          if (_disposed || generation != _requestGeneration) return;
+          _wantPlaying = false;
+          _playbackFailure = _classifyFailure(error);
+          // Resume errors (for example unconfirmed DSP or audio focus) do not
+          // invalidate an already opened source or its precise media position.
+          _state = _state.copyWith(
+            status: PlaybackStatus.paused,
+            errorMessage: _playbackFailure!.message,
+          );
+          await _publishMediaState();
+          if (!_disposed) notifyListeners();
+        }
+      }
+    }
   }
 
-  Future<void> seek(Duration position) async {
+  Future<void> pause() => _runSelectionCommand(_pauseCommand);
+
+  Future<void> _pauseCommand() async {
+    if (_disposed) return;
+    _wantPlaying = false;
+    final cancelSuccessor = _invalidateSuccessor();
+    final generation = _requestGeneration;
+    if (_selectionNeedsLoad) {
+      await _persistSession();
+      return;
+    }
+    // Track an issued pause just like source replacement does: a newer load
+    // must wait for it, while a pause still waiting to run must not touch the
+    // newer selection. Native cleanup may be delayed behind a pending append.
+    final sourcePause = _pendingSourcePause.then((_) async {
+      if (_disposed || generation != _requestGeneration || _wantPlaying) return;
+      await _engine.pause();
+    });
+    _pendingSourcePause = sourcePause.catchError((Object _) {});
+    await Future.wait([cancelSuccessor, sourcePause]);
+    if (_disposed || generation != _requestGeneration || _wantPlaying) return;
+    // Resolving a cloud URL can take time before the engine has a track to emit.
+    if (_state.status == PlaybackStatus.loading) {
+      _state = _state.copyWith(status: PlaybackStatus.paused);
+      await _publishMediaState();
+      if (!_disposed) notifyListeners();
+    }
+    _saveCurrentHistory();
+    await _persistSession();
+  }
+
+  Future<void> seek(Duration position) =>
+      _runSelectionCommand(() => _seekCommand(position));
+
+  Future<void> _seekCommand(Duration position) async {
     if (currentTrack == null) return;
+    final cancelSuccessor = _invalidateSuccessor();
     final maxDuration = duration;
     var target = position;
     if (target < Duration.zero) target = Duration.zero;
     if (maxDuration > Duration.zero && target > maxDuration) {
       target = maxDuration;
     }
-    await _engine.seek(target);
+    if (_selectionNeedsLoad) {
+      _state = _state.copyWith(position: target);
+    } else {
+      final generation = _requestGeneration;
+      await cancelSuccessor;
+      if (_disposed || generation != _requestGeneration) return;
+      await _engine.seek(target);
+      if (_disposed || generation != _requestGeneration) return;
+      _state = _state.copyWith(position: target);
+    }
     _updateActiveLyric(target);
+    _saveCurrentHistory();
+    await _persistSession();
+    await _publishMediaState();
+    if (!_disposed) notifyListeners();
+    _maybePrepareSuccessor();
   }
 
-  Future<void> next({bool autoAdvance = false}) async {
+  Future<void> next({bool autoAdvance = false}) =>
+      _runSelectionCommand(() => _nextCommand(autoAdvance: autoAdvance));
+
+  Future<void> _nextCommand({bool autoAdvance = false}) async {
     if (_queue.isEmpty) return;
-
-    if (autoAdvance && _mode == PlaybackMode.repeatOne) {
-      await _playIndex(_queueIndex);
-      return;
-    }
-
-    if (_mode == PlaybackMode.shuffle) {
-      if (_queue.length == 1) {
-        await _playIndex(0);
-        return;
-      }
-      var nextIdx = _random.nextInt(_queue.length);
-      if (nextIdx == _queueIndex) {
-        nextIdx = (_queueIndex + 1) % _queue.length;
-      }
-      await _playIndex(nextIdx);
-      return;
-    }
-
-    if (_queueIndex < _queue.length - 1) {
-      await _playIndex(_queueIndex + 1);
-      return;
-    }
-
-    if (_mode == PlaybackMode.repeatAll || !autoAdvance) {
-      await _playIndex(0);
-    } else {
+    final selection = autoAdvance
+        ? _nextSelection ?? _selectSuccessor(autoAdvance: true)
+        : _mode == PlaybackMode.repeatOne
+        ? _selectSuccessor(autoAdvance: false)
+        : _nextSelection ?? _selectSuccessor(autoAdvance: false);
+    if (selection == null) {
       _wantPlaying = false;
       notifyListeners();
+      return;
     }
+    _commitSuccessorSelection(selection);
+    await _playIndex(
+      selection.index,
+      rememberShuffle: selection.rememberShuffle,
+    );
   }
 
-  Future<void> previous() async {
+  Future<void> previous() => _runSelectionCommand(_previousCommand);
+
+  Future<void> _previousCommand() async {
     if (_queue.isEmpty) return;
     if (position.inSeconds > 3) {
-      await seek(Duration.zero);
+      await _seekCommand(Duration.zero);
       return;
     }
     if (_mode == PlaybackMode.shuffle && _queue.length > 1) {
-      var prevIdx = _random.nextInt(_queue.length);
-      if (prevIdx == _queueIndex) {
-        prevIdx = (_queueIndex - 1 + _queue.length) % _queue.length;
+      while (_shuffleCursor > 0) {
+        final id = _shuffleHistory[--_shuffleCursor];
+        final index = _queue.indexWhere((track) => track.id == id);
+        if (index >= 0) {
+          await _playIndex(index, rememberShuffle: false);
+          return;
+        }
       }
-      await _playIndex(prevIdx);
+      await _seekCommand(Duration.zero);
       return;
     }
     if (_queueIndex > 0) {
@@ -290,19 +1461,31 @@ class PlaybackCoordinator extends ChangeNotifier {
     } else if (_mode == PlaybackMode.repeatAll) {
       await _playIndex(_queue.length - 1);
     } else {
-      await seek(Duration.zero);
+      await _seekCommand(Duration.zero);
     }
   }
 
-  Future<void> stop() async {
-    _requestGeneration++;
+  Future<void> stop() => _runSelectionCommand(_stopCommand);
+
+  Future<void> _stopCommand() async {
+    if (_disposed) return;
+    _saveCurrentHistory();
+    final cancelSuccessor = _invalidateSuccessor(resetSelection: true);
+    final generation = ++_requestGeneration;
+    _loadingGeneration = null;
     _wantPlaying = false;
     _lyrics = ParsedLyrics.empty;
     _activeLyricIndex = -1;
+    _selectionNeedsLoad = false;
+    _playbackFailure = null;
+    await cancelSuccessor;
+    if (_disposed || generation != _requestGeneration) return;
     await _engine.stop();
+    if (_disposed || generation != _requestGeneration) return;
     _state = const PlaybackState(status: PlaybackStatus.idle);
-    await _mediaSession.updateMetadata(null);
-    await _mediaSession.updatePlaybackState(_state);
+    await _publishMediaQueue(clearMetadata: true);
+    if (_disposed || generation != _requestGeneration) return;
+    await _persistSession();
     notifyListeners();
   }
 
@@ -318,6 +1501,78 @@ class PlaybackCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Serializes native mutations and folds rapid selections into the latest.
+  /// The visible rate is always the engine-confirmed value, never the intent.
+  Future<void> setPlaybackRate(double value) {
+    if (_localSourceRelocation != null) {
+      return _runSelectionCommand(() => _setPlaybackRateCommand(value));
+    }
+    return _setPlaybackRateCommand(value);
+  }
+
+  Future<void> _setPlaybackRateCommand(double value) {
+    PlaybackRates.validate(value);
+    if (_disposed) return Future.error(StateError('播放器已关闭'));
+    if (!supportsPlaybackRate) {
+      return Future.error(UnsupportedError('当前播放引擎不支持倍速'));
+    }
+    _playbackRateRequestVersion++;
+    _requestedPlaybackRate = value;
+    final pending = _playbackRateOperation;
+    if (pending != null) return pending;
+    final completion = Completer<void>();
+    _playbackRateOperation = completion.future;
+    _playbackRateError = null;
+    notifyListeners();
+    unawaited(_drainPlaybackRate(completion));
+    return completion.future;
+  }
+
+  Future<void> _drainPlaybackRate(Completer<void> completion) async {
+    final control = _engine as PlaybackRateControl;
+    Object? failure;
+    StackTrace? failureStack;
+    while (_requestedPlaybackRate != null && !_disposed) {
+      final target = _requestedPlaybackRate!;
+      _requestedPlaybackRate = null;
+      try {
+        await control.setPlaybackRate(target);
+        _playbackRate = PlaybackRates.validate(control.playbackRate);
+        _state = _state.copyWith(playbackRate: _playbackRate);
+        if ((_playbackRate - target).abs() > 0.00001) {
+          throw StateError('播放引擎未确认倍速');
+        }
+        await _publishMediaState();
+        // A superseded intermediate value need not hit persistent storage.
+        if (_requestedPlaybackRate == null) {
+          await _preferences?.setPlaybackRate(_playbackRate);
+        }
+        failure = null;
+        _playbackRateError = null;
+      } catch (error, stack) {
+        final actual = control.playbackRate;
+        if (actual.isFinite &&
+            actual >= PlaybackRates.minimum &&
+            actual <= PlaybackRates.maximum) {
+          _playbackRate = actual;
+          _state = _state.copyWith(playbackRate: actual);
+          await _publishMediaState();
+        }
+        failure = error;
+        failureStack = stack;
+        _playbackRateError = '倍速设置或保存失败，请重试';
+      }
+      if (!_disposed) notifyListeners();
+    }
+    _playbackRateOperation = null;
+    if (!_disposed) notifyListeners();
+    if (failure == null) {
+      completion.complete();
+    } else {
+      completion.completeError(failure, failureStack);
+    }
+  }
+
   Future<void> toggleMute() async {
     _muted = !_muted;
     await _engine.setMuted(_muted);
@@ -325,18 +1580,155 @@ class PlaybackCoordinator extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> cyclePlaybackMode() async {
+  Future<void> cyclePlaybackMode() =>
+      _runSelectionCommand(_cyclePlaybackModeCommand);
+
+  Future<void> _cyclePlaybackModeCommand() async {
+    unawaited(_invalidateSuccessor(queueChanged: true));
     const values = PlaybackMode.values;
     _mode = values[(values.indexOf(_mode) + 1) % values.length];
+    _resetShuffle();
+    if (currentTrack != null) _rememberShuffle(currentTrack!.id);
     await _preferences?.setPlaybackMode(_mode.name);
+    await _persistSession();
+    await _publishMediaState();
     notifyListeners();
+    _maybePrepareSuccessor();
   }
 
-  Future<void> setAudioDevice(String deviceId) async {
-    _selectedAudioDevice = deviceId;
-    await _engine.setAudioDevice(deviceId);
-    await _preferences?.setAudioOutputDevice(deviceId);
+  Future<void> setAudioDevice(String deviceId) {
+    if (_localSourceRelocation != null) {
+      return _runSelectionCommand(
+        () => _setAudioDevice(deviceId, persist: true),
+      );
+    }
+    return _setAudioDevice(deviceId, persist: true);
+  }
+
+  Future<void> retryAudioDevice() {
+    final requested = _lastRequestedAudioDevice;
+    if (requested == null) return Future.value();
+    return setAudioDevice(requested);
+  }
+
+  /// Serializes native changes and replaces selections not yet started. The
+  /// selected ID is never an optimistic request or an unconfirmed saved value.
+  Future<void> _setAudioDevice(String deviceId, {required bool persist}) {
+    if (_disposed) return Future.error(StateError('播放器已关闭'));
+    final id = deviceId.trim();
+    _audioDeviceRequestVersion++;
+    _lastRequestedAudioDevice = id;
+    _requestedAudioDevice = (id: id, persist: persist);
+    final pending = _audioDeviceOperation;
+    if (pending != null) return pending;
+    final completion = Completer<void>();
+    _audioDeviceOperation = completion.future;
+    _audioDeviceError = null;
     notifyListeners();
+    unawaited(_drainAudioDevice(completion));
+    return completion.future;
+  }
+
+  Future<void> _drainAudioDevice(Completer<void> completion) async {
+    Object? failure;
+    StackTrace? failureStack;
+    while (_requestedAudioDevice != null && !_disposed) {
+      final request = _requestedAudioDevice!;
+      _requestedAudioDevice = null;
+      var applied = false;
+      try {
+        await _invalidateSuccessor(throwOnFailure: true);
+        if (_disposed) throw StateError('播放器已关闭');
+        final devices = await _engine.listAudioDevices();
+        if (_disposed) throw StateError('播放器已关闭');
+        if (devices.isNotEmpty) {
+          _audioDevices = devices;
+          _audioDevicesError = null;
+        }
+        // Native adapters use "auto"; legacy adapters can explicitly expose
+        // the empty ID as their system-default entry.
+        final id =
+            request.id.isEmpty && devices.any((device) => device.id == 'auto')
+            ? 'auto'
+            : request.id;
+        if (!devices.any((device) => device.id == id)) {
+          throw StateError('请求的音频输出设备不可用');
+        }
+        await _engine.setAudioDevice(id);
+        _selectedAudioDevice = id;
+        applied = true;
+        // A newer queued choice will own the durable setting. Do not persist
+        // a superseded intermediate device while the native queue catches up.
+        // During close, queued requests are cancelled, so save the device the
+        // accepted native mutation actually confirmed instead.
+        if (request.persist && (_requestedAudioDevice == null || _disposed)) {
+          await _preferences?.setAudioOutputDevice(id);
+        }
+        failure = null;
+        _audioDeviceError = null;
+      } catch (error, stack) {
+        failure = error;
+        failureStack = stack;
+        _audioDeviceError = applied
+            ? '音频输出已切换，但未能保存设置，请重试'
+            : '音频输出设备未能切换，请确认设备可用后重试';
+      }
+      if (!_disposed) notifyListeners();
+    }
+    if (_requestedAudioDevice != null) {
+      _requestedAudioDevice = null;
+      failure = StateError('播放器已关闭');
+      failureStack = StackTrace.current;
+    }
+    _audioDeviceOperation = null;
+    if (!_disposed) {
+      notifyListeners();
+      _maybePrepareSuccessor();
+    }
+    if (failure == null) {
+      completion.complete();
+    } else {
+      completion.completeError(failure, failureStack);
+    }
+  }
+
+  /// Keeps the next-up/shuffle choice while replacing its native permission.
+  /// Gate preparation synchronously, including while earlier settings changes
+  /// drain, so position events cannot prepare an intermediate strategy.
+  Future<void> setCrossfadeSettings(CrossfadeSettings settings) {
+    if (_localSourceRelocation != null) {
+      return _runSelectionCommand(() => _setCrossfadeSettingsCommand(settings));
+    }
+    return _setCrossfadeSettingsCommand(settings);
+  }
+
+  Future<void> _setCrossfadeSettingsCommand(CrossfadeSettings settings) {
+    settings.validate();
+    if (_disposed) return Future.error(StateError('播放器已关闭'));
+    final control = _crossfadeControl;
+    if (control == null) {
+      return Future.error(UnsupportedError('当前播放引擎不支持交叉淡化设置'));
+    }
+    _crossfadeSettingsChanges++;
+    final operation = _pendingCrossfadeSettings.then((_) async {
+      if (_disposed) throw StateError('播放器已关闭');
+      await _invalidateSuccessor(throwOnFailure: true);
+      if (_disposed) throw StateError('播放器已关闭');
+      await control.setCrossfadeSettings(settings);
+    });
+    final completed = operation.whenComplete(() {
+      _crossfadeSettingsChanges--;
+      if (!_disposed && _crossfadeSettingsChanges == 0) {
+        // A rejected setter can still leave an earlier confirmed setting
+        // usable. Select strategy from the backend's actual current value.
+        _maybePrepareSuccessor();
+      }
+    });
+    _pendingCrossfadeSettings = completed.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return completed;
   }
 
   Future<void> _playIndex(
@@ -344,37 +1736,82 @@ class PlaybackCoordinator extends ChangeNotifier {
     bool resumeLastPosition = false,
     bool forceRefreshCloudUrl = false,
     Duration? explicitPosition,
+    bool rememberShuffle = true,
+    bool autoplay = true,
+    bool recovering = false,
+    bool preserveHistorySuppression = false,
   }) async {
     if (index < 0 || index >= _queue.length) return;
+    final historySuppression =
+        (recovering || preserveHistorySuppression) &&
+            currentTrack?.id == _queue[index].id
+        ? _historySuppressions[_requestGeneration]
+        : null;
+    final pausePreviousSource = _state.status == PlaybackStatus.playing;
+    final cancelSuccessor = _invalidateSuccessor(resetSelection: true);
+    _saveCurrentHistory();
     final generation = ++_requestGeneration;
+    if (historySuppression != null) {
+      _historySuppressions[generation] = Set<Object>.of(historySuppression);
+    }
+    _pruneHistorySuppressions();
+    _loadingGeneration = generation;
     _queueIndex = index;
+    _selectionNeedsLoad = false;
+    _playbackFailure = null;
     _recoveredCurrentTrack = forceRefreshCloudUrl;
-    _wantPlaying = true;
+    _wantPlaying = autoplay;
+    _recoveringPlayback = recovering;
 
     final track = _queue[index];
+    _removedHistoryIds.remove(track.id);
+    _historyGenerations[track.id] = generation;
+    _nextUp.remove(track.id);
+    if (rememberShuffle) _rememberShuffle(track.id);
     _loadLyricsForTrack(track);
 
-    final startPosition =
+    var startPosition =
         explicitPosition ??
         (resumeLastPosition && _repository != null
             ? Duration(
                 milliseconds: await _repository.getLastPositionMs(track.id),
               )
             : Duration.zero);
+    if (startPosition < Duration.zero ||
+        (track.duration != null && startPosition >= track.duration!)) {
+      startPosition = Duration.zero;
+    }
 
     if (generation != _requestGeneration || _disposed) return;
 
     _state = PlaybackState(
-      status: PlaybackStatus.loading,
+      status: autoplay ? PlaybackStatus.loading : PlaybackStatus.paused,
       trackId: track.id,
       position: startPosition,
       duration: track.duration,
     );
-    await _mediaSession.updateMetadata(track);
-    await _mediaSession.updatePlaybackState(_state);
+    unawaited(_persistSession());
+    await _publishMediaQueue(track: track);
+    if (generation != _requestGeneration || _disposed) return;
     notifyListeners();
 
     try {
+      await cancelSuccessor;
+      if (generation != _requestGeneration || _disposed) return;
+      // A source that fails to resolve must not leave the previous song audible
+      // behind a new title/error. Successors also wait for an already issued
+      // pause, so its eventual completion cannot pause a newer loaded track.
+      var sourcePause = _pendingSourcePause;
+      if (pausePreviousSource) {
+        sourcePause = sourcePause.then((_) async {
+          if (!_disposed && generation == _requestGeneration) {
+            await _engine.pause();
+          }
+        });
+        _pendingSourcePause = sourcePause.catchError((Object _) {});
+      }
+      await sourcePause;
+      if (generation != _requestGeneration || _disposed) return;
       final source = await _resolveSource(
         track,
         forceRefresh: forceRefreshCloudUrl,
@@ -383,39 +1820,359 @@ class PlaybackCoordinator extends ChangeNotifier {
 
       await _engine.load(source, position: startPosition);
       if (generation != _requestGeneration || _disposed) return;
+      _loadingGeneration = null;
 
       if (_wantPlaying) {
         await _engine.play();
       }
       if (generation != _requestGeneration || _disposed) return;
-
-      unawaited(
-        _repository?.recordPlayback(
-          track.id,
-          positionMs: startPosition.inMilliseconds,
-          incrementPlayCount: !forceRefreshCloudUrl,
-        ),
-      );
+      _maybePrepareSuccessor();
     } catch (error) {
       if (generation != _requestGeneration || _disposed) return;
+      _playbackFailure = _classifyFailure(error);
       _state = PlaybackState(
         status: PlaybackStatus.error,
         trackId: track.id,
         position: startPosition,
         duration: track.duration,
-        errorMessage: error.toString(),
+        errorMessage: _playbackFailure!.message,
       );
-      await _mediaSession.updatePlaybackState(_state);
-      notifyListeners();
+      await _publishMediaState();
+      if (!_disposed && generation == _requestGeneration) notifyListeners();
+    } finally {
+      if (_loadingGeneration == generation) _loadingGeneration = null;
     }
+  }
+
+  PlaybackSuccessorSelection? _selectSuccessor({required bool autoAdvance}) =>
+      selectPlaybackSuccessor(
+        queueIds: _queue.map((track) => track.id).toList(),
+        currentIndex: _queueIndex,
+        repeatOne: _mode == PlaybackMode.repeatOne,
+        repeatAll: _mode == PlaybackMode.repeatAll,
+        shuffle: _mode == PlaybackMode.shuffle,
+        autoAdvance: autoAdvance,
+        nextUp: _nextUp,
+        shuffleHistory: _shuffleHistory,
+        shuffleCursor: _shuffleCursor,
+        shuffleRemaining: _shuffleRemaining,
+        choose: _random.nextInt,
+      );
+
+  void _commitSuccessorSelection(PlaybackSuccessorSelection selection) {
+    if (selection.nextUpConsumed > 0) {
+      _nextUp.removeRange(0, min(selection.nextUpConsumed, _nextUp.length));
+    }
+    if (selection.historyCursor != null) {
+      _shuffleCursor = selection.historyCursor!;
+    }
+    if (selection.reason == SuccessorSelectionReason.shuffleRemaining) {
+      _shuffleRemaining
+        ..clear()
+        ..addAll(selection.remainingAfter);
+    }
+    _nextSelection = null;
+  }
+
+  /// Revoke native permission immediately; cleanup may wait for native I/O.
+  /// Keep a shuffle draw across seeks/pauses, but never across queue edits.
+  Future<void> _invalidateSuccessor({
+    bool queueChanged = false,
+    bool resetSelection = false,
+    bool throwOnFailure = false,
+  }) {
+    final control = _successorControl;
+    final previous = _pendingSuccessorCleanup;
+    // The adapter reconciles already-loaded native identities and revokes an
+    // unstarted candidate in this synchronous call. Keep the existing plan
+    // valid until reconciliation finishes; otherwise a legitimate boundary
+    // observed during pause/seek/queue edits looks like an unexpected switch.
+    final cancellation = control == null
+        ? null
+        : Future<void>.sync(control.cancelPreparedNext);
+    _successorGeneration++;
+    if (queueChanged) _queueRevision++;
+    if (queueChanged || resetSelection) _nextSelection = null;
+    _preparingSuccessor = null;
+    _attemptedSuccessor = null;
+    _successorPlan = null;
+    _successorSelection = null;
+    final request = _requestGeneration;
+    final successorGeneration = _successorGeneration;
+    if (cancellation == null) return previous;
+    final cleanup = Future.wait<void>([previous, cancellation])
+        .then<void>((_) {});
+    final handled = cleanup.catchError((Object error) async {
+      if (_disposed ||
+          request != _requestGeneration ||
+          successorGeneration != _successorGeneration) {
+        return;
+      }
+      _wantPlaying = false;
+      try {
+        await _engine.pause();
+      } catch (_) {}
+      if (_disposed ||
+          request != _requestGeneration ||
+          successorGeneration != _successorGeneration) {
+        return;
+      }
+      _playbackFailure = _classifyFailure(StateError('无法确认下一首准备状态，请重试'));
+      _state = _state.copyWith(
+        status: PlaybackStatus.error,
+        errorMessage: _playbackFailure!.message,
+      );
+      unawaited(_publishMediaState());
+      notifyListeners();
+      debugPrint('下一首准备清理失败：${error.runtimeType}');
+    });
+    _pendingSuccessorCleanup = handled;
+    // Most playback operations use the existing safety handler. A settings
+    // setter must additionally reject rather than apply after failed cleanup.
+    return throwOnFailure ? handled.then<void>((_) => cleanup) : handled;
+  }
+
+  /// A new account/session must never inherit a signed, prepared cloud source.
+  void invalidateCloudSuccessor() {
+    if (_disposed) return;
+    unawaited(_invalidateSuccessor());
+  }
+
+  void _maybePrepareSuccessor() {
+    final control = _successorControl;
+    if (_disposed ||
+        _localSourceRelocation != null ||
+        _closeRequested ||
+        control == null ||
+        !control.successorCapability.nativeAvailable ||
+        !_wantPlaying ||
+        !isPlaying ||
+        _sleepAfterTrack ||
+        _selectionNeedsLoad ||
+        _loadingGeneration != null ||
+        _crossfadeSettingsChanges > 0 ||
+        _audioDeviceOperation != null ||
+        _successorPlan != null ||
+        _preparingSuccessor != null ||
+        _attemptedSuccessor == _successorGeneration) {
+      return;
+    }
+    final total = duration;
+    if (total <= Duration.zero) return;
+    final remainingWallTime = (total - position).inMicroseconds / _playbackRate;
+    final lead =
+        _crossfadeControl?.successorPreparationLeadTime ??
+        const Duration(seconds: 15);
+    if (remainingWallTime > lead.inMicroseconds) return;
+    final from = control.currentOccurrence;
+    if (from == null || from.trackId != currentTrack?.id) return;
+    final selection = _nextSelection ??= _selectSuccessor(autoAdvance: true);
+    if (selection == null) return;
+    final generation = _successorGeneration;
+    _preparingSuccessor = generation;
+    _attemptedSuccessor = generation;
+    unawaited(
+      _prepareSuccessor(
+        control,
+        from,
+        selection,
+        generation,
+        _requestGeneration,
+        _queueRevision,
+      ),
+    );
+  }
+
+  Future<void> _prepareSuccessor(
+    SuccessorPlaybackControl control,
+    PlaybackOccurrence from,
+    PlaybackSuccessorSelection selection,
+    int generation,
+    int playbackGeneration,
+    int queueRevision,
+  ) async {
+    final track = _queue[selection.index];
+    final epoch = _cloudGateway.sessionEpoch;
+    bool isCurrent() =>
+        !_disposed &&
+        generation == _successorGeneration &&
+        playbackGeneration == _requestGeneration &&
+        queueRevision == _queueRevision &&
+        (!track.isCloud || epoch == _cloudGateway.sessionEpoch) &&
+        identical(from.token, control.currentOccurrence?.token);
+    try {
+      await _pendingSuccessorCleanup;
+      if (!isCurrent()) return;
+      final source = await _resolveSource(track, forceRefresh: false);
+      if (!isCurrent() || !control.successorCapability.supportsSource(source)) {
+        return;
+      }
+      final plan = SuccessorPlan(
+        planToken: Object(),
+        fromOccurrence: from,
+        toOccurrence: PlaybackOccurrence(trackId: track.id),
+        source: source,
+        strategy:
+            _crossfadeControl?.crossfadeSettings.enabled == true &&
+                _crossfadeControl?.crossfadeCapability.available == true
+            ? SuccessorTransitionStrategy.crossfade
+            : SuccessorTransitionStrategy.nativeQueue,
+        crossfadeDuration: _crossfadeControl?.crossfadeSettings.enabled == true
+            ? _crossfadeControl!.crossfadeSettings.duration
+            : Duration.zero,
+      );
+      _successorPlan = plan;
+      _successorSelection = selection;
+      final prepared = await control.prepareNext(plan);
+      if (!identical(prepared.planToken, plan.planToken)) {
+        throw StateError('播放引擎返回了不匹配的下一首计划');
+      }
+      // A native identity commit can have happened while prepareNext awaited.
+      // Only clean the old token; never cancel a newer accepted candidate.
+      if (!isCurrent()) await control.cancelPreparedNext(plan.planToken);
+    } catch (error) {
+      if (isCurrent()) {
+        final plan = _successorPlan;
+        _successorPlan = null;
+        _successorSelection = null;
+        try {
+          if (plan != null) await control.cancelPreparedNext(plan.planToken);
+        } catch (_) {}
+        // Preparation is optional; a failed successor must not interrupt the
+        // current song. Its normal completed -> next path remains available.
+        debugPrint('下一首提前准备失败：${error.runtimeType}');
+      }
+    } finally {
+      if (_preparingSuccessor == generation) _preparingSuccessor = null;
+    }
+  }
+
+  void _handleNativeTransition(PlaybackTransition transition) {
+    if (_disposed) return;
+    if (_retiredRelocationOccurrences.any(
+      (token) =>
+          identical(token, transition.fromOccurrence.token) ||
+          identical(token, transition.toOccurrence.token),
+    )) {
+      return;
+    }
+    final plan = _successorPlan;
+    final selection = _successorSelection;
+    if (plan == null ||
+        selection == null ||
+        !identical(plan.planToken, transition.planToken) ||
+        !identical(
+          plan.fromOccurrence.token,
+          transition.fromOccurrence.token,
+        ) ||
+        !identical(plan.toOccurrence.token, transition.toOccurrence.token) ||
+        plan.fromOccurrence.trackId != currentTrack?.id ||
+        selection.index >= _queue.length ||
+        _queue[selection.index].id != transition.toOccurrence.trackId ||
+        _sleepAfterTrack) {
+      // Never attach a new source's position/audio to the old queue metadata.
+      unawaited(_rejectUnexpectedTransition());
+      return;
+    }
+    final outgoing = currentTrack!;
+    if (_historyCountedGeneration == _requestGeneration) {
+      if (transition.reason ==
+          PlaybackTransitionReason.crossfadeIdentityCommit) {
+        _outgoingHistory[transition.fromOccurrence.token] = (
+          track: outgoing,
+          generation: _requestGeneration,
+        );
+        _recordHistory(outgoing, transition.outgoingPositionAtCommit);
+      } else {
+        _recordHistory(outgoing, Duration.zero);
+      }
+    }
+    _commitSuccessorSelection(selection);
+    _queueIndex = selection.index;
+    _requestGeneration++;
+    _pruneHistorySuppressions();
+    _successorGeneration++;
+    _preparingSuccessor = null;
+    _attemptedSuccessor = null;
+    _successorPlan = null;
+    _successorSelection = null;
+    _loadingGeneration = null;
+    _selectionNeedsLoad = false;
+    _playbackFailure = null;
+    _recoveredCurrentTrack = false;
+    _recoveringPlayback = false;
+    final incoming = currentTrack!;
+    _historyGenerations[incoming.id] = _requestGeneration;
+    _nextUp.remove(incoming.id);
+    if (selection.rememberShuffle) _rememberShuffle(incoming.id);
+    _loadLyricsForTrack(incoming);
+    _state = PlaybackState(
+      status: _wantPlaying ? PlaybackStatus.loading : PlaybackStatus.paused,
+      trackId: incoming.id,
+      position: transition.incomingPosition,
+      duration: incoming.duration,
+      playbackRate: _playbackRate,
+    );
+    _updateActiveLyric(transition.incomingPosition);
+    unawaited(_persistSession());
+    unawaited(_publishMediaQueue(track: incoming));
+    notifyListeners();
+  }
+
+  void _handleOutgoingPlaybackEnded(OutgoingPlaybackEnded ended) {
+    final pending = _outgoingHistory.remove(ended.occurrence.token);
+    if (pending == null || pending.track.id != ended.occurrence.trackId) return;
+    _recordHistory(
+      pending.track,
+      ended.completed ? Duration.zero : ended.finalPosition,
+      expectedGeneration: pending.generation,
+    );
+  }
+
+  Future<void> _rejectUnexpectedTransition() async {
+    final generation = _requestGeneration;
+    _wantPlaying = false;
+    await _invalidateSuccessor();
+    if (_disposed || generation != _requestGeneration) return;
+    try {
+      await _engine.pause();
+    } catch (_) {}
+    if (_disposed || generation != _requestGeneration) return;
+    _playbackFailure = _classifyFailure(StateError('播放顺序已改变，请重试'));
+    _state = _state.copyWith(
+      status: PlaybackStatus.error,
+      errorMessage: _playbackFailure!.message,
+    );
+    await _publishMediaState();
+    if (!_disposed && generation == _requestGeneration) notifyListeners();
   }
 
   Future<PlaybackSource> _resolveSource(
     MusicTrack track, {
     required bool forceRefresh,
   }) async {
+    if (track.isOffline || (track.isCloud && !forceRefresh)) {
+      final downloads = _offlineDownloads;
+      if (track.isOffline &&
+          downloads != null &&
+          downloads.connectionState != OfflineConnectionState.ready) {
+        throw const OfflineDownloadsUnavailableException();
+      }
+      final cached = downloads?.connectionState == OfflineConnectionState.ready
+          ? await downloads!.resolveLocalSource(track)
+          : null;
+      if (cached != null) return cached;
+      if (track.isOffline) {
+        throw StateError('离线文件不存在或校验失败，请重新下载');
+      }
+    }
     if (track.isLocal) {
       final path = track.filePath.trim();
+      final uri = Uri.tryParse(path);
+      if (uri?.scheme == 'content') {
+        // The Android engine owns a native FD lease for the entire load lifetime.
+        return PlaybackSource(trackId: track.id, uri: uri!);
+      }
       if (path.isEmpty || !await File(path).exists()) {
         throw StateError('本地音频文件不存在或无法访问：$path');
       }
@@ -429,52 +2186,123 @@ class PlaybackCoordinator extends ChangeNotifier {
     );
   }
 
-  void _handleEngineState(PlaybackState incoming) {
-    if (_disposed) return;
+  PlaybackFailure _classifyFailure(Object error) {
     final track = currentTrack;
-    if (track != null &&
-        incoming.trackId != null &&
-        incoming.trackId != track.id) {
+    return classifyPlaybackFailure(
+      error,
+      isCloud: track?.isCloud ?? false,
+      isOffline: track?.isOffline ?? false,
+      isContentUri: track?.filePath.startsWith('content:') ?? false,
+    );
+  }
+
+  void _handleEngineState(PlaybackState incoming) {
+    if (_disposed || _relocationSourceFrozen) return;
+    final track = currentTrack;
+    if (_selectionNeedsLoad || track == null) return;
+    final occurrence = incoming.occurrenceToken;
+    if (occurrence != null &&
+        _retiredRelocationOccurrences.any(
+          (token) => identical(token, occurrence),
+        )) {
+      return;
+    }
+    if (occurrence != null &&
+        !identical(occurrence, _successorControl?.currentOccurrence?.token)) {
+      // Repeating the same track ID still starts a fresh occurrence. A state
+      // queued before its synchronous identity transition belongs to the old
+      // timeline, including old completed/playing notifications.
+      return;
+    }
+    // stop() publishes idle after its generation check. A delayed anonymous
+    // engine event cannot identify which track was stopped and must not clear
+    // a newer selection.
+    if (incoming.trackId == null && incoming.status == PlaybackStatus.idle) {
+      return;
+    }
+    if (incoming.trackId != null && incoming.trackId != track.id) {
       // Ignore stale events from a previously active track.
       return;
     }
 
+    if ((incoming.status == PlaybackStatus.paused ||
+            incoming.status == PlaybackStatus.error) &&
+        (_successorPlan != null || _preparingSuccessor != null)) {
+      // System focus/noisy pauses can enter through a platform wrapper without
+      // coordinator.pause(). A resumed occurrence needs a fresh native plan.
+      unawaited(_invalidateSuccessor());
+    }
+
+    if (incoming.status == PlaybackStatus.loading && !_wantPlaying) {
+      incoming = incoming.copyWith(status: PlaybackStatus.paused);
+    }
+
+    final failure = incoming.errorMessage != null
+        ? _classifyFailure(incoming.errorMessage!)
+        : incoming.status == PlaybackStatus.error
+        ? _classifyFailure(StateError('Playback failed'))
+        : null;
     if (incoming.status == PlaybackStatus.error &&
-        track != null &&
         track.isCloud &&
+        (failure?.refreshCloudSource ?? false) &&
         !_recoveredCurrentTrack) {
       // Short-lived 115 URL may have expired; refresh once and resume position.
       _recoveredCurrentTrack = true;
       _cloudGateway.invalidateDownloadCache(track.id);
+      final generation = _requestGeneration;
       unawaited(
-        _playIndex(
-          _queueIndex,
-          forceRefreshCloudUrl: true,
-          explicitPosition: _state.position,
-        ),
+        _runSelectionCommand(() async {
+          if (_disposed || generation != _requestGeneration) return;
+          await _playIndex(
+            _queueIndex,
+            forceRefreshCloudUrl: true,
+            explicitPosition: _state.position,
+            autoplay: _wantPlaying,
+            recovering: _historyCountedGeneration == _requestGeneration,
+            preserveHistorySuppression: true,
+          );
+        }),
       );
       return;
     }
 
-    _state = incoming;
+    _playbackFailure = failure;
+    _state = incoming.copyWith(
+      playbackRate: _playbackRate,
+      errorMessage: failure?.message,
+    );
+    unawaited(
+      _persistSession(throttled: incoming.status == PlaybackStatus.playing),
+    );
     _updateActiveLyric(incoming.position);
-    unawaited(_mediaSession.updatePlaybackState(incoming));
+    unawaited(_publishMediaState());
 
-    if (track != null && incoming.status == PlaybackStatus.playing) {
+    if (incoming.status == PlaybackStatus.playing) {
       final now = DateTime.now();
-      if (now.difference(_lastHistorySave) >= const Duration(seconds: 10)) {
+      final firstPlay = _historyCountedGeneration != _requestGeneration;
+      if (!(_historySuppressions[_requestGeneration]?.isNotEmpty ?? false) &&
+          (firstPlay ||
+              now.difference(_lastHistorySave) >=
+                  const Duration(seconds: 10))) {
+        _historyCountedGeneration = _requestGeneration;
         _lastHistorySave = now;
-        unawaited(
-          _repository?.recordPlayback(
-            track.id,
-            positionMs: incoming.position.inMilliseconds,
-          ),
+        _recordHistory(
+          track,
+          incoming.position,
+          increment: firstPlay && !_recoveringPlayback,
         );
       }
+      _maybePrepareSuccessor();
     }
 
     if (incoming.status == PlaybackStatus.completed) {
-      unawaited(next(autoAdvance: true));
+      _saveCurrentHistory();
+      if (_sleepAfterTrack) {
+        setSleepTimer();
+        _wantPlaying = false;
+      } else {
+        unawaited(next(autoAdvance: true));
+      }
     }
 
     notifyListeners();
@@ -482,22 +2310,125 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   void _loadLyricsForTrack(MusicTrack track) {
     _lyrics = LyricsParser.parse(track.lyrics);
-    _activeLyricIndex = _lyrics.activeLineIndexAt(Duration.zero);
+    _lyricOffset = _preferences?.lyricOffsetFor(track.id) ?? Duration.zero;
+    _activeLyricIndex = _lyrics.activeLineIndexAt(-_lyricOffset);
+  }
+
+  Future<void> _publishMediaQueue({
+    MusicTrack? track,
+    bool clearMetadata = false,
+  }) async {
+    if (_disposed) return;
+    final generation = _requestGeneration;
+    try {
+      await _mediaSession.updateQueueMetadata(_queue, _queueIndex);
+      if (_disposed || generation != _requestGeneration) return;
+      await _mediaSession.updateMetadata(
+        clearMetadata ? null : track ?? currentTrack,
+      );
+      if (_disposed || generation != _requestGeneration) return;
+      await _publishMediaState();
+    } catch (error) {
+      // A failed optional OS integration must not prevent audio playback.
+      debugPrint('系统媒体队列更新失败：$error');
+    }
+  }
+
+  Future<void> _publishMediaState() async {
+    if (_disposed) return;
+    try {
+      await _mediaSession.updatePlaybackState(
+        _state.copyWith(playbackRate: _playbackRate),
+        canGoNext: canGoNext,
+        canGoPrevious: canGoPrevious,
+      );
+    } catch (error) {
+      debugPrint('系统媒体状态更新失败：$error');
+    }
   }
 
   void _updateActiveLyric(Duration pos) {
     if (!_lyrics.isSynced) return;
-    final nextIdx = _lyrics.activeLineIndexAt(pos);
+    final nextIdx = _lyrics.activeLineIndexAt(pos - _lyricOffset);
     if (nextIdx != _activeLyricIndex) {
       _activeLyricIndex = nextIdx;
     }
   }
 
   @override
+  void notifyListeners() {
+    if (_closeRequested) return;
+    super.notifyListeners();
+  }
+
+  @override
   void dispose() {
-    _disposed = true;
-    unawaited(_engineSub?.cancel());
-    unawaited(_mediaSession.dispose());
+    if (_disposed || _closeRequested) return;
+    _closeRequested = true;
     super.dispose();
+    _sleepTimer?.cancel();
+    final relocation = _localSourceRelocation;
+    _closing = relocation == null
+        ? _disposeNow()
+        : _disposeAfterRelocation(relocation);
+    // ChangeNotifier callers cannot await dispose, but an explicit close owner
+    // must still receive an unconfirmed native-session release failure.
+    unawaited(
+      _closing!.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace _) {
+          debugPrint('系统媒体控制释放未确认：${error.runtimeType}');
+        },
+      ),
+    );
+  }
+
+  Future<void> _disposeAfterRelocation(Future<void> relocation) async {
+    // Do not close native sessions or their database owner underneath an
+    // accepted transaction, source reload, or already queued user control.
+    await relocation;
+    await _disposeNow();
+  }
+
+  Future<void> _disposeNow() {
+    _saveCurrentHistory();
+    unawaited(_persistSession());
+    unawaited(_invalidateSuccessor(resetSelection: true));
+    _disposed = true;
+    _requestGeneration++;
+    return _closeMediaSession();
+  }
+
+  /// Allows the application owner to await native session resource cleanup.
+  Future<void> close() {
+    dispose();
+    return _closing!;
+  }
+
+  Future<void> _closeMediaSession() async {
+    // An accepted native setter may still finish an outgoing tail. Keep its
+    // listeners alive, and never dispose its engine before that setter drains.
+    await _initialEngineConfig;
+    await _pendingCrossfadeSettings;
+    await _audioDeviceOperation?.catchError((Object _) {});
+    await _audioDeviceRefreshOperation;
+    try {
+      await _crossfadeControl?.finishOutgoingPlayback();
+    } catch (error) {
+      debugPrint('旧曲尾部收尾失败：${error.runtimeType}');
+    }
+    await Future.wait([
+      if (_engineSub != null) _engineSub!.cancel(),
+      if (_transitionSub != null) _transitionSub!.cancel(),
+      if (_outgoingSub != null) _outgoingSub!.cancel(),
+      if (_mediaHealthSub != null) _mediaHealthSub!.cancel(),
+      _pendingSuccessorCleanup,
+      Future<void>.sync(_mediaSession.dispose),
+      _pendingPersistence,
+      _pendingHistory,
+      _pendingSourcePause,
+      if (_playbackRateOperation != null)
+        _playbackRateOperation!.catchError((Object _) {}),
+    ]);
   }
 }

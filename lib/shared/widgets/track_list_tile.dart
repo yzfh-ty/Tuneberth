@@ -5,7 +5,7 @@ import '../../features/library/domain/music_track.dart';
 import 'track_artwork.dart';
 
 String formatDuration(Duration? duration) {
-  if (duration == null || duration <= Duration.zero) return '--:--';
+  if (duration == null || duration < Duration.zero) return '--:--';
   final totalSeconds = duration.inSeconds;
   final minutes = totalSeconds ~/ 60;
   final seconds = totalSeconds % 60;
@@ -24,6 +24,13 @@ class TrackListTile extends StatelessWidget {
     required this.onAddToQueue,
     required this.onAddToPlaylist,
     this.onRemoveFromPlaylist,
+    this.onRemoveFromLibrary,
+    this.onPlayNext,
+    this.onDownload,
+    this.downloadLabel,
+    this.onRemoveDownload,
+    this.selected,
+    this.onSelect,
   });
 
   final MusicTrack track;
@@ -35,6 +42,15 @@ class TrackListTile extends StatelessWidget {
   final VoidCallback onAddToQueue;
   final VoidCallback onAddToPlaylist;
   final VoidCallback? onRemoveFromPlaylist;
+  final VoidCallback? onRemoveFromLibrary;
+  final VoidCallback? onPlayNext;
+  final VoidCallback? onDownload;
+  final String? downloadLabel;
+  final VoidCallback? onRemoveDownload;
+
+  /// Non-null shows a checkbox and uses row taps to change selection.
+  final bool? selected;
+  final VoidCallback? onSelect;
 
   @override
   Widget build(BuildContext context) {
@@ -45,41 +61,49 @@ class TrackListTile extends StatelessWidget {
     ];
 
     return Material(
-      color: isCurrent
+      color: selected == true || isCurrent
           ? theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.7)
           : Colors.transparent,
       borderRadius: BorderRadius.circular(AppTheme.cornerRadius),
       child: InkWell(
-        onTap: onTap,
+        onTap: selected == null ? onTap : onSelect,
+        onLongPress: onSelect,
         borderRadius: BorderRadius.circular(AppTheme.cornerRadius),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           child: Row(
             children: [
-              Stack(
-                alignment: Alignment.center,
-                children: [
-                  TrackArtwork(track: track, size: 44),
-                  if (isCurrent)
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(
-                          AppTheme.cornerRadius,
+              if (selected != null)
+                Checkbox(
+                  value: selected,
+                  onChanged: onSelect == null ? null : (_) => onSelect!(),
+                  semanticLabel: '选择 ${track.displayTitle}',
+                )
+              else
+                Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    TrackArtwork(track: track, size: 44),
+                    if (isCurrent)
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(
+                            AppTheme.cornerRadius,
+                          ),
+                        ),
+                        child: Icon(
+                          isPlaying
+                              ? Icons.graphic_eq_rounded
+                              : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 22,
                         ),
                       ),
-                      child: Icon(
-                        isPlaying
-                            ? Icons.graphic_eq_rounded
-                            : Icons.play_arrow_rounded,
-                        color: Colors.white,
-                        size: 22,
-                      ),
-                    ),
-                ],
-              ),
+                  ],
+                ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -100,7 +124,11 @@ class TrackListTile extends StatelessWidget {
                     Row(
                       children: [
                         _SourceChip(
-                          label: track.isCloud ? '115' : '本地',
+                          label: track.isOffline
+                              ? '离线'
+                              : track.isCloud
+                              ? '115'
+                              : '本地',
                           accent: track.isLossless,
                         ),
                         if (track.extension.isNotEmpty) ...[
@@ -133,41 +161,75 @@ class TrackListTile extends StatelessWidget {
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-              IconButton(
-                onPressed: onToggleFavorite,
-                tooltip: isFavorite ? '取消收藏' : '收藏',
-                icon: Icon(
-                  isFavorite ? Icons.favorite : Icons.favorite_border,
-                  size: 20,
-                  color: isFavorite
-                      ? theme.colorScheme.error
-                      : theme.colorScheme.onSurfaceVariant,
+              if (selected == null)
+                IconButton(
+                  onPressed: onToggleFavorite,
+                  tooltip: isFavorite ? '取消收藏' : '收藏',
+                  icon: Icon(
+                    isFavorite ? Icons.favorite : Icons.favorite_border,
+                    size: 20,
+                    color: isFavorite
+                        ? theme.colorScheme.error
+                        : theme.colorScheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-              PopupMenuButton<String>(
-                tooltip: '更多操作',
-                icon: Icon(
-                  Icons.more_horiz,
-                  size: 20,
-                  color: theme.colorScheme.onSurfaceVariant,
+              if (selected == null)
+                PopupMenuButton<String>(
+                  tooltip: '更多操作',
+                  icon: Icon(
+                    Icons.more_horiz,
+                    size: 20,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'next':
+                        onPlayNext?.call();
+                      case 'queue':
+                        onAddToQueue();
+                      case 'playlist':
+                        onAddToPlaylist();
+                      case 'remove':
+                        onRemoveFromPlaylist?.call();
+                      case 'download':
+                        onDownload?.call();
+                      case 'removeDownload':
+                        onRemoveDownload?.call();
+                      case 'removeLibrary':
+                        onRemoveFromLibrary?.call();
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if (onPlayNext != null)
+                      const PopupMenuItem(value: 'next', child: Text('下一首播放')),
+                    const PopupMenuItem(value: 'queue', child: Text('添加到播放队列')),
+                    const PopupMenuItem(
+                      value: 'playlist',
+                      child: Text('添加到歌单'),
+                    ),
+                    if (downloadLabel != null)
+                      PopupMenuItem(
+                        value: 'download',
+                        enabled: onDownload != null,
+                        child: Text(downloadLabel!),
+                      ),
+                    if (onRemoveFromPlaylist != null)
+                      const PopupMenuItem(
+                        value: 'remove',
+                        child: Text('从歌单移除'),
+                      ),
+                    if (onRemoveDownload != null)
+                      const PopupMenuItem(
+                        value: 'removeDownload',
+                        child: Text('删除离线副本'),
+                      ),
+                    if (onRemoveFromLibrary != null)
+                      const PopupMenuItem(
+                        value: 'removeLibrary',
+                        child: Text('从曲库移除'),
+                      ),
+                  ],
                 ),
-                onSelected: (value) {
-                  switch (value) {
-                    case 'queue':
-                      onAddToQueue();
-                    case 'playlist':
-                      onAddToPlaylist();
-                    case 'remove':
-                      onRemoveFromPlaylist?.call();
-                  }
-                },
-                itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'queue', child: Text('添加到播放队列')),
-                  const PopupMenuItem(value: 'playlist', child: Text('添加到歌单')),
-                  if (onRemoveFromPlaylist != null)
-                    const PopupMenuItem(value: 'remove', child: Text('从歌单移除')),
-                ],
-              ),
             ],
           ),
         ),

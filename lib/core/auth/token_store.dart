@@ -9,6 +9,42 @@ abstract interface class TokenStore {
   Future<void> clear();
 }
 
+/// Explicit login/logout may replace a newer durable observation. Background
+/// refreshes must never use this to retry over another account's revision.
+abstract interface class TokenStoreReplacementObserver {
+  Future<void> observeForReplacement();
+}
+
+/// Persistent authorization identity, separate from token rotation revisions.
+///
+/// A confirmed explicit login first commits [beginReplacement], revoking the
+/// previous credentials even if exchange/refresh subsequently fails. Writes
+/// within that authorization preserve its generation; clear advances it.
+/// Only acknowledged observations may update [authorizationGeneration].
+abstract interface class AuthorizationTokenStore
+    implements TokenStore, TokenStoreReplacementObserver {
+  int? get authorizationGeneration;
+  Future<void> beginReplacement();
+}
+
+enum TokenStoreErrorKind { unavailable, revisionConflict, invalidData }
+
+/// A safe persistence failure, without platform exceptions or secret values.
+final class TokenStoreException implements Exception {
+  const TokenStoreException(this.kind);
+
+  final TokenStoreErrorKind kind;
+
+  String get message => switch (kind) {
+    TokenStoreErrorKind.unavailable => '无法保存 115 登录信息，请检查本机存储后重试',
+    TokenStoreErrorKind.revisionConflict => '115 登录信息已在其他会话中变更，请重新恢复或连接账号',
+    TokenStoreErrorKind.invalidData => '115 登录信息无法安全读取，请重新连接账号',
+  };
+
+  @override
+  String toString() => 'TokenStoreException: $message';
+}
+
 /// Persists OAuth tokens using platform keychain/credential manager.
 final class SecureTokenStore implements TokenStore {
   SecureTokenStore({FlutterSecureStorage? storage})
@@ -20,8 +56,14 @@ final class SecureTokenStore implements TokenStore {
   @override
   Future<AuthTokens?> read() async {
     final raw = await _storage.read(key: _storageKey);
-    if (raw == null || raw.isEmpty) return null;
-    return AuthTokens.fromJsonString(raw);
+    if (raw == null) return null;
+    final tokens = AuthTokens.fromJsonString(raw);
+    if (tokens == null) {
+      // Existing but unreadable bytes are not an absent account. A migration
+      // must preserve them instead of committing an empty account.
+      throw const TokenStoreException(TokenStoreErrorKind.invalidData);
+    }
+    return tokens;
   }
 
   @override

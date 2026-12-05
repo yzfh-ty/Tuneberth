@@ -1,0 +1,141 @@
+import 'dart:convert';
+
+/// Durable library identities only; never contains signed URLs or credentials.
+final class PlaybackSessionSnapshot {
+  PlaybackSessionSnapshot({
+    required List<String> queueIds,
+    required this.currentIndex,
+    required this.position,
+    List<String> nextUpIds = const [],
+    this.shuffle,
+  }) : queueIds = List.unmodifiable(queueIds),
+       nextUpIds = List.unmodifiable(nextUpIds);
+
+  final List<String> queueIds;
+  final int currentIndex;
+  final Duration position;
+  final List<String> nextUpIds;
+  final PlaybackShuffleSnapshot? shuffle;
+
+  String encode() => jsonEncode({
+    'version': 2,
+    'queue': queueIds,
+    'index': currentIndex,
+    'positionMs': position.inMilliseconds,
+    'nextUp': nextUpIds,
+    'shuffle': shuffle?.toJson(),
+  });
+
+  static PlaybackSessionSnapshot? tryDecode(String? value) {
+    if (value == null || value.isEmpty || value.length > 4000000) return null;
+    try {
+      final json = jsonDecode(value);
+      if (json is! Map || (json['version'] != 1 && json['version'] != 2)) {
+        return null;
+      }
+      final ids = json['queue'];
+      final index = json['index'];
+      final position = json['positionMs'];
+      if (ids is! List ||
+          ids.isEmpty ||
+          ids.length > 10000 ||
+          ids.any((id) => id is! String || id.isEmpty || id.length > 512) ||
+          index is! int ||
+          index < 0 ||
+          index >= ids.length ||
+          position is! int ||
+          position < 0 ||
+          position > 31536000000) {
+        return null;
+      }
+      final queueIds = ids.cast<String>();
+      if (json['version'] == 1) {
+        return PlaybackSessionSnapshot(
+          queueIds: queueIds,
+          currentIndex: index,
+          position: Duration(milliseconds: position),
+        );
+      }
+      final known = queueIds.toSet();
+      final nextUp = _readIds(json['nextUp'], known, unique: true);
+      if (nextUp == null) return null;
+      PlaybackShuffleSnapshot? shuffle;
+      final rawShuffle = json['shuffle'];
+      if (rawShuffle != null) {
+        if (rawShuffle is! Map) return null;
+        final history = _readIds(rawShuffle['history'], known);
+        final remaining = _readIds(
+          rawShuffle['remaining'],
+          known,
+          unique: true,
+        );
+        final cursor = rawShuffle['cursor'];
+        if (history == null ||
+            history.isEmpty ||
+            remaining == null ||
+            cursor is! int ||
+            cursor < 0 ||
+            cursor >= history.length ||
+            history[cursor] != queueIds[index] ||
+            remaining.contains(queueIds[index])) {
+          return null;
+        }
+        shuffle = PlaybackShuffleSnapshot(
+          historyIds: history,
+          cursor: cursor,
+          remainingIds: remaining,
+        );
+      }
+      return PlaybackSessionSnapshot(
+        queueIds: ids.cast<String>(),
+        currentIndex: index,
+        position: Duration(milliseconds: position),
+        nextUpIds: nextUp,
+        shuffle: shuffle,
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static List<String>? _readIds(
+    Object? value,
+    Set<String> known, {
+    bool unique = false,
+  }) {
+    if (value is! List || value.length > PlaybackShuffleSnapshot.maxHistory) {
+      return null;
+    }
+    final result = <String>[];
+    final seen = <String>{};
+    for (final id in value) {
+      if (id is! String || !known.contains(id) || (unique && !seen.add(id))) {
+        return null;
+      }
+      result.add(id);
+    }
+    return result;
+  }
+}
+
+/// Logical shuffle history only. Runtime occurrences, native candidates and
+/// random generators are deliberately absent from the durable session.
+final class PlaybackShuffleSnapshot {
+  PlaybackShuffleSnapshot({
+    required List<String> historyIds,
+    required this.cursor,
+    required List<String> remainingIds,
+  }) : historyIds = List.unmodifiable(historyIds),
+       remainingIds = List.unmodifiable(remainingIds);
+
+  static const maxHistory = 10000;
+  final List<String> historyIds;
+  final int cursor;
+  final List<String> remainingIds;
+
+  Map<String, Object> toJson() => {
+    'history': historyIds,
+    'cursor': cursor,
+    'remaining': remainingIds,
+  };
+}

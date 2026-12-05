@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -6,6 +7,9 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../features/library/domain/music_playlist.dart';
 import '../../features/library/domain/music_track.dart';
+import '../../features/library/domain/library_catalog_snapshot.dart';
+import '../../features/library/domain/local_folder_relocation.dart';
+import '../../features/library/data/local_path_identity.dart';
 
 /// SQLite storage for library tracks, favorites, playlists, and play history.
 ///
@@ -37,32 +41,103 @@ class MusicDatabase {
       dbPath = p.join(supportDir.path, 'tuneberth_library.db');
     }
 
-    final db = await databaseFactory.openDatabase(
-      dbPath,
-      options: OpenDatabaseOptions(
-        version: 1,
-        onConfigure: (db) async {
-          await db.execute('PRAGMA foreign_keys = ON');
-        },
-        onCreate: _onCreate,
-      ),
-    );
-    return MusicDatabase._(db);
+    return _open(databaseFactory, dbPath);
   }
 
   static Future<MusicDatabase> openInMemory() async {
     _ensureFactory();
-    final db = await databaseFactoryFfi.openDatabase(
-      inMemoryDatabasePath,
-      options: OpenDatabaseOptions(
-        version: 1,
-        onConfigure: (db) async {
-          await db.execute('PRAGMA foreign_keys = ON');
-        },
-        onCreate: _onCreate,
-      ),
-    );
-    return MusicDatabase._(db);
+    return _open(databaseFactoryFfi, inMemoryDatabasePath);
+  }
+
+  static Future<MusicDatabase> _open(
+    DatabaseFactory factory,
+    String path,
+  ) async {
+    final watch = Stopwatch()..start();
+    while (true) {
+      var migrationEntered = false;
+      try {
+        final db = await factory.openDatabase(
+          path,
+          options: OpenDatabaseOptions(
+            version: 4,
+            // Native sqflite shares database IDs across engines by default,
+            // but does not reference-count their closes. Each owner closes
+            // only its own connection after draining its operations.
+            singleInstance: false,
+            onConfigure: _configure,
+            onCreate: (db, version) {
+              migrationEntered = true;
+              return _onCreate(db, version);
+            },
+            onUpgrade: (db, oldVersion, newVersion) {
+              migrationEntered = true;
+              return _onUpgrade(db, oldVersion, newVersion);
+            },
+          ),
+        );
+        return MusicDatabase._(db);
+      } on DatabaseException catch (error) {
+        // A simultaneous cold engine may hold the schema-upgrade BEGIN. The
+        // factory closes failed opens. Retry only before a migration ran.
+        if (migrationEntered ||
+            !_isBusy(error) ||
+            watch.elapsedMilliseconds >= 5000) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+  }
+
+  static Future<void> _configure(Database db) async {
+    // sqflite's native/FFI worker can serve several independent connections on
+    // one thread. A native busy wait would block the holder's next COMMIT too.
+    // Yield in Dart before BEGIN instead; never replay an entered transaction.
+    await db.execute('PRAGMA busy_timeout = 0');
+    await db.execute('PRAGMA foreign_keys = ON');
+    // File connections keep a stable reader snapshot while another owner
+    // commits. SQLite returns "memory" for an in-memory database.
+    final watch = Stopwatch()..start();
+    while (true) {
+      try {
+        await db.rawQuery('PRAGMA journal_mode = WAL');
+        break;
+      } on DatabaseException catch (error) {
+        // This configuration query is idempotent and precedes all mutations.
+        if (!_isBusy(error) || watch.elapsedMilliseconds >= 5000) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+  }
+
+  static bool _isBusy(DatabaseException error) {
+    final code = error.getResultCode();
+    return code != null && (code & 0xff) == 5;
+  }
+
+  Future<T> _transaction<T>(
+    Future<T> Function(Transaction txn) action, {
+    bool? exclusive,
+  }) async {
+    final watch = Stopwatch()..start();
+    while (true) {
+      var entered = false;
+      try {
+        return await _db.transaction((txn) {
+          entered = true;
+          return action(txn);
+        }, exclusive: exclusive);
+      } on DatabaseException catch (error) {
+        // No SQL from the caller has run if BEGIN failed. Once the callback
+        // starts (including COMMIT/ACK failures), report the real error exactly
+        // once. A retry after an uncertain mutation is the caller's decision.
+        if (entered || !_isBusy(error) || watch.elapsedMilliseconds >= 5000) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
   }
 
   static Future<void> _onCreate(Database db, int version) async {
@@ -89,12 +164,14 @@ class MusicDatabase {
         parent_id TEXT NOT NULL DEFAULT '',
         file_path TEXT NOT NULL DEFAULT '',
         modified_at INTEGER NOT NULL DEFAULT 0,
+        file_modified_micros INTEGER NOT NULL DEFAULT 0,
         bitrate INTEGER NOT NULL DEFAULT 0,
         sample_rate INTEGER NOT NULL DEFAULT 0,
         channels INTEGER NOT NULL DEFAULT 0,
         lyrics TEXT NOT NULL DEFAULT '',
         cover_path TEXT NOT NULL DEFAULT '',
         metadata_loaded INTEGER NOT NULL DEFAULT 0,
+        local_identity_pinned INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       )
     ''');
@@ -134,21 +211,98 @@ class MusicDatabase {
         last_played_at INTEGER NOT NULL
       )
     ''');
+    await _createLocalIdentityState(db);
+    await _createCatalogState(db);
+  }
+
+  static Future<void> _createCatalogState(Database db) async {
+    await db.execute('''
+      CREATE TABLE library_catalog_state (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        revision INTEGER NOT NULL DEFAULT 0
+          CHECK(typeof(revision) = 'integer' AND revision >= 0)
+      )
+    ''');
+    await db.insert('library_catalog_state', {'singleton': 1, 'revision': 0});
+    // Row triggers cover bulk writes, foreign-key cascades, migrations and
+    // separate connections. The revision commits or rolls back with the data.
+    // It is a monotonic invalidation token, not an operation count; consumers
+    // reload on an explicit owner event/ACK, never poll after each row change.
+    for (final table in [
+      'music_track',
+      'favorite',
+      'playlist',
+      'playlist_item',
+      'play_history',
+    ]) {
+      for (final action in ['INSERT', 'UPDATE', 'DELETE']) {
+        await db.execute('''
+          CREATE TRIGGER catalog_${table}_${action.toLowerCase()}
+          AFTER $action ON $table
+          BEGIN
+            UPDATE library_catalog_state SET revision = revision + 1
+              WHERE singleton = 1;
+          END
+        ''');
+      }
+    }
+  }
+
+  static Future<void> _createLocalIdentityState(Database db) async {
+    await db.execute('''
+      CREATE TABLE local_library_state (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        revision INTEGER NOT NULL DEFAULT 0,
+        roots_json TEXT
+      )
+    ''');
+    await db.insert('local_library_state', {'singleton': 1, 'revision': 0});
+    // Deliberately no foreign key: reservations survive catalog deletion.
+    await db.execute('''
+      CREATE TABLE local_identity_reservation (
+        track_id TEXT PRIMARY KEY
+      )
+    ''');
+  }
+
+  static Future<void> _onUpgrade(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    if (oldVersion < 2) {
+      await db.execute('''
+        ALTER TABLE music_track
+        ADD COLUMN file_modified_micros INTEGER NOT NULL DEFAULT 0
+      ''');
+    }
+    if (oldVersion < 3) {
+      await db.execute('''
+        ALTER TABLE music_track
+        ADD COLUMN local_identity_pinned INTEGER NOT NULL DEFAULT 0
+      ''');
+      await _createLocalIdentityState(db);
+    }
+    if (oldVersion < 4) {
+      // Initial zero describes the complete migrated catalog. Existing rows
+      // and their associations are preserved; no source is re-synchronized.
+      await _createCatalogState(db);
+    }
   }
 
   static const _upsertTrackSql = '''
     INSERT INTO music_track (
       id, source_id, source_type, title, artist, album, album_artist, genre,
       year, track_number, disc_number, duration_ms, artwork_uri, file_name,
-      extension, file_size, sha1, pick_code, parent_id, file_path, modified_at,
+      extension, file_size, sha1, pick_code, parent_id, file_path, modified_at, file_modified_micros,
       bitrate, sample_rate, channels, lyrics, cover_path, metadata_loaded,
-      updated_at
+      local_identity_pinned, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
-      ?
+      ?, ?
     )
     ON CONFLICT(id) DO UPDATE SET
       source_id = excluded.source_id,
@@ -171,24 +325,218 @@ class MusicDatabase {
       parent_id = excluded.parent_id,
       file_path = excluded.file_path,
       modified_at = excluded.modified_at,
+      file_modified_micros = excluded.file_modified_micros,
       bitrate = excluded.bitrate,
       sample_rate = excluded.sample_rate,
       channels = excluded.channels,
       lyrics = excluded.lyrics,
       cover_path = excluded.cover_path,
       metadata_loaded = excluded.metadata_loaded,
+      local_identity_pinned = excluded.local_identity_pinned,
       updated_at = excluded.updated_at
   ''';
 
   Future<void> upsertTracks(List<MusicTrack> tracks) async {
     if (tracks.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    await _db.transaction((txn) async {
+    await _transaction((txn) async {
+      await _validatePinnedIdentities(txn, tracks);
       final batch = txn.batch();
       for (final track in tracks) {
         batch.rawInsert(_upsertTrackSql, _trackToArgs(track, now));
       }
       await batch.commit(noResult: true);
+      await _reservePinnedIdentities(txn, tracks);
+      if (tracks.any((track) => track.sourceType == MusicSourceType.local)) {
+        await _advanceLocalRevision(txn);
+      }
+    });
+  }
+
+  /// Imports legacy preference roots once. Thereafter even an empty DB list
+  /// wins over stale preference mirrors left by a failed write or crash.
+  Future<List<String>> initializeLocalSources(List<String> fallbackRoots) =>
+      _transaction((txn) async {
+        final state = (await txn.query('local_library_state')).single;
+        final initialized = _decodeLocalRoots(state['roots_json']);
+        if (initialized != null) return initialized;
+        final roots = _cleanLocalRoots(fallbackRoots);
+        await txn.update('local_library_state', {
+          'roots_json': jsonEncode(roots),
+          'revision': (state['revision'] as int) + 1,
+        }, where: 'singleton = 1');
+        return roots;
+      });
+
+  Future<void> setLocalSources(List<String> selectedRoots) async {
+    final roots = _cleanLocalRoots(selectedRoots);
+    await _transaction((txn) async {
+      final state = (await txn.query('local_library_state')).single;
+      if (state['roots_json'] == jsonEncode(roots)) return;
+      await txn.update('local_library_state', {
+        'roots_json': jsonEncode(roots),
+        'revision': (state['revision'] as int) + 1,
+      }, where: 'singleton = 1');
+    });
+  }
+
+  Future<LocalLibrarySnapshot> getLocalLibrarySnapshot() => _transaction((
+    txn,
+  ) async {
+    final state = (await txn.query('local_library_state')).single;
+    final rows = await txn.query(
+      'music_track',
+      where: 'source_type = ?',
+      whereArgs: [MusicSourceType.local.name],
+    );
+    final reservations = await txn.query('local_identity_reservation');
+    return LocalLibrarySnapshot(
+      revision: state['revision'] as int,
+      roots: _decodeLocalRoots(state['roots_json']),
+      tracks: rows.map(_trackFromRow),
+      reservedIdentityIds: reservations.map((row) => row['track_id'] as String),
+    );
+  });
+
+  static List<String> _cleanLocalRoots(Iterable<String> selected) {
+    final roots = <String>[];
+    final seen = <String>{};
+    for (final root in selected) {
+      final value = root.trim();
+      if (value.isEmpty) continue;
+      final key = LocalPathIdentity.normalize(
+        value.startsWith('content://') ? value : p.normalize(p.absolute(value)),
+      );
+      if (seen.add(key)) roots.add(value);
+    }
+    return List.unmodifiable(roots);
+  }
+
+  static List<String>? _decodeLocalRoots(Object? value) {
+    if (value == null) return null;
+    try {
+      final decoded = jsonDecode(value as String);
+      if (decoded is! List || decoded.any((root) => root is! String)) {
+        throw const FormatException();
+      }
+      return List.unmodifiable(decoded.cast<String>());
+    } catch (_) {
+      throw StateError('本地音乐来源设置损坏，请恢复数据库后重试');
+    }
+  }
+
+  static Future<void> _advanceLocalRevision(Transaction txn) => txn
+      .rawUpdate(
+        'UPDATE local_library_state SET revision = revision + 1 WHERE singleton = 1',
+      )
+      .then((_) {});
+
+  static Future<void> _validatePinnedIdentities(
+    Transaction txn,
+    List<MusicTrack> tracks, {
+    bool allowPathChanges = false,
+  }) async {
+    final reservations = {
+      for (final row in await txn.query('local_identity_reservation'))
+        row['track_id'] as String,
+    };
+    if (reservations.isEmpty) return;
+    final existing = {
+      for (final row in await txn.query(
+        'music_track',
+        columns: ['id', 'file_path', 'local_identity_pinned'],
+      ))
+        row['id'] as String: row,
+    };
+    for (final track in tracks) {
+      if (!reservations.contains(track.id)) continue;
+      final previous = existing[track.id];
+      if (track.sourceType != MusicSourceType.local ||
+          !track.localIdentityPinned ||
+          previous == null ||
+          previous['local_identity_pinned'] != 1 ||
+          (!allowPathChanges &&
+              !LocalPathIdentity.samePath(
+                track.filePath,
+                previous['file_path'] as String,
+              ))) {
+        throw StateError('本地音频身份已保留，请重新扫描后重试');
+      }
+    }
+  }
+
+  static Future<void> _reservePinnedIdentities(
+    Transaction txn,
+    Iterable<MusicTrack> tracks,
+  ) async {
+    final batch = txn.batch();
+    for (final track in tracks) {
+      if (!track.localIdentityPinned) continue;
+      if (track.sourceType != MusicSourceType.local ||
+          track.filePath.isEmpty ||
+          track.filePath.startsWith('content://')) {
+        throw StateError('只能固定普通本地文件的音乐身份');
+      }
+      batch.insert('local_identity_reservation', {
+        'track_id': track.id,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Enrichment can only update an existing, unchanged cloud file. It never
+  /// reinserts a removed row or replaces file identity, favorites, or history.
+  Future<bool> updateCloudMetadataIfUnchanged(
+    MusicTrack expected,
+    MusicTrack enriched, {
+    bool Function()? isCancelled,
+  }) async {
+    if (!expected.isCloud ||
+        !enriched.isCloud ||
+        expected.id != enriched.id ||
+        !enriched.metadataLoaded) {
+      return false;
+    }
+    return _transaction((txn) async {
+      if (isCancelled?.call() ?? false) return false;
+      final changed = await txn.update(
+        'music_track',
+        {
+          'title': enriched.title,
+          'artist': enriched.artist,
+          'album': enriched.album,
+          'album_artist': enriched.albumArtist,
+          'genre': enriched.genre,
+          'year': enriched.year,
+          'track_number': enriched.trackNumber,
+          'disc_number': enriched.discNumber,
+          'duration_ms': enriched.duration?.inMilliseconds ?? 0,
+          'artwork_uri': enriched.artwork?.toString() ?? '',
+          'bitrate': enriched.bitrate,
+          'sample_rate': enriched.sampleRate,
+          'channels': enriched.channels,
+          'lyrics': enriched.lyrics,
+          'cover_path': enriched.coverPath,
+          'metadata_loaded': 1,
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: '''
+          id = ? AND source_type = ? AND source_id = ? AND sha1 = ?
+          AND file_size = ? AND modified_at = ? AND file_name = ?
+          AND extension = ?
+        ''',
+        whereArgs: [
+          expected.id,
+          MusicSourceType.cloud115.name,
+          expected.sourceId,
+          expected.sha1,
+          expected.fileSize,
+          expected.modifiedAt,
+          expected.fileName,
+          expected.extension,
+        ],
+      );
+      return changed > 0;
     });
   }
 
@@ -196,42 +544,250 @@ class MusicDatabase {
   /// and play history for tracks whose stable IDs still exist.
   Future<void> syncTracksForSource(
     MusicSourceType sourceType,
-    List<MusicTrack> tracks,
-  ) async {
+    List<MusicTrack> tracks, {
+    Map<String, String> trackIdMigrations = const {},
+    bool Function()? isCancelled,
+    int? expectedLocalRevision,
+    List<String>? localRoots,
+    bool relocatePinnedIdentities = false,
+  }) async {
+    if (tracks.any((track) => track.sourceType != sourceType)) {
+      throw ArgumentError(
+        'Every synchronized track must belong to the selected source.',
+      );
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final nextIds = {for (final track in tracks) track.id};
-    await _db.transaction((txn) async {
+    if (nextIds.length != tracks.length) {
+      throw ArgumentError('Synchronized track IDs must be unique.');
+    }
+    if ((expectedLocalRevision != null || localRoots != null) &&
+        sourceType != MusicSourceType.local) {
+      throw ArgumentError('Local source state requires a local snapshot.');
+    }
+    if (relocatePinnedIdentities &&
+        (sourceType != MusicSourceType.local ||
+            expectedLocalRevision == null ||
+            localRoots == null)) {
+      throw ArgumentError(
+        'Relocation requires an atomic local state revision and roots.',
+      );
+    }
+    await _transaction((txn) async {
+      if (isCancelled?.call() ?? false) return;
+      if (expectedLocalRevision != null) {
+        final state = (await txn.query('local_library_state')).single;
+        if (state['revision'] != expectedLocalRevision) {
+          throw const LocalFolderRelocationException(
+            '本地音乐库已发生变化，请重新核对目录后重试',
+            isStale: true,
+          );
+        }
+      }
       final existingRows = await txn.query(
         'music_track',
         columns: ['id'],
         where: 'source_type = ?',
         whereArgs: [sourceType.name],
       );
-      final batch = txn.batch();
-      for (final row in existingRows) {
-        final id = row['id'] as String;
-        if (!nextIds.contains(id)) {
-          batch.delete('music_track', where: 'id = ?', whereArgs: [id]);
+      final existingIds = {for (final row in existingRows) row['id'] as String};
+      final migrations = {
+        for (final entry in trackIdMigrations.entries)
+          if (entry.key != entry.value) entry.key: entry.value,
+      };
+      for (final migration in migrations.entries) {
+        if (!existingIds.contains(migration.key) ||
+            !nextIds.contains(migration.value)) {
+          throw ArgumentError(
+            'Track ID migrations must map existing source rows to replacement rows.',
+          );
         }
       }
+      await _validatePinnedIdentities(
+        txn,
+        tracks,
+        allowPathChanges: relocatePinnedIdentities,
+      );
+      if (relocatePinnedIdentities) {
+        final occupied = <String, String>{};
+        for (final row in await txn.query(
+          'music_track',
+          columns: ['id', 'source_type', 'file_path'],
+        )) {
+          if (row['source_type'] == MusicSourceType.cloud115.name) continue;
+          final path = row['file_path'] as String;
+          if (path.isEmpty || path.startsWith('content://')) continue;
+          occupied[LocalPathIdentity.normalize(p.normalize(p.absolute(path)))] =
+              row['id'] as String;
+        }
+        final nextPaths = <String>{};
+        for (final track in tracks) {
+          if (track.filePath.isEmpty ||
+              track.filePath.startsWith('content://')) {
+            continue;
+          }
+          final path = LocalPathIdentity.normalize(
+            p.normalize(p.absolute(track.filePath)),
+          );
+          if (!nextPaths.add(path) ||
+              (occupied[path] != null && occupied[path] != track.id)) {
+            throw const LocalFolderRelocationException('目标曲目已属于另一条曲库记录，请重新核对');
+          }
+        }
+      }
+      final pinnedRows = await txn.query(
+        'music_track',
+        columns: ['id'],
+        where: 'local_identity_pinned = 1',
+      );
+      if (pinnedRows.any((row) => migrations.containsKey(row['id']))) {
+        throw StateError('已固定的本地音乐身份不能被重新分配');
+      }
+      if (isCancelled?.call() ?? false) return;
+      final batch = txn.batch();
       for (final track in tracks) {
         batch.rawInsert(_upsertTrackSql, _trackToArgs(track, now));
       }
       await batch.commit(noResult: true);
+      if (migrations.isNotEmpty) {
+        await _migrateTrackLinks(txn, migrations);
+      }
+      final deletions = txn.batch();
+      for (final row in existingRows) {
+        final id = row['id'] as String;
+        if (!nextIds.contains(id)) {
+          deletions.delete('music_track', where: 'id = ?', whereArgs: [id]);
+        }
+      }
+      await deletions.commit(noResult: true);
+      await _reservePinnedIdentities(txn, tracks);
+      if (sourceType == MusicSourceType.local) {
+        if (localRoots != null) {
+          await txn.update('local_library_state', {
+            'roots_json': jsonEncode(_cleanLocalRoots(localRoots)),
+          }, where: 'singleton = 1');
+        }
+        await _advanceLocalRevision(txn);
+      }
     });
   }
 
+  /// Snapshot first: a legacy ID may also become a different file's new ID.
+  /// Moving links sequentially would attach them to the wrong track in a chain.
+  static Future<void> _migrateTrackLinks(
+    Transaction txn,
+    Map<String, String> migrations,
+  ) async {
+    final favorites = await txn.query('favorite');
+    final playlistItems = await txn.query('playlist_item');
+    final history = await txn.query('play_history');
+    final removals = txn.batch();
+    for (final oldId in migrations.keys) {
+      for (final table in ['favorite', 'playlist_item', 'play_history']) {
+        removals.delete(table, where: 'track_id = ?', whereArgs: [oldId]);
+      }
+    }
+    await removals.commit(noResult: true);
+
+    final insertions = txn.batch();
+    for (final row in favorites) {
+      final replacement = migrations[row['track_id']];
+      if (replacement == null) continue;
+      insertions.insert('favorite', {
+        ...row,
+        'track_id': replacement,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    for (final row in playlistItems) {
+      final replacement = migrations[row['track_id']];
+      if (replacement == null) continue;
+      insertions.insert('playlist_item', {
+        ...row,
+        'track_id': replacement,
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    for (final row in history) {
+      final replacement = migrations[row['track_id']];
+      if (replacement == null) continue;
+      insertions.rawInsert(
+        '''
+        INSERT INTO play_history (track_id, last_position_ms, play_count, last_played_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          last_position_ms = CASE
+            WHEN excluded.last_played_at >= play_history.last_played_at
+            THEN excluded.last_position_ms ELSE play_history.last_position_ms END,
+          play_count = play_history.play_count + excluded.play_count,
+          last_played_at = MAX(play_history.last_played_at, excluded.last_played_at)
+      ''',
+        [
+          replacement,
+          row['last_position_ms'],
+          row['play_count'],
+          row['last_played_at'],
+        ],
+      );
+    }
+    await insertions.commit(noResult: true);
+  }
+
   Future<void> deleteTracksBySource(MusicSourceType sourceType) async {
-    await _db.delete(
-      'music_track',
-      where: 'source_type = ?',
-      whereArgs: [sourceType.name],
-    );
+    await _transaction((txn) async {
+      await txn.delete(
+        'music_track',
+        where: 'source_type = ?',
+        whereArgs: [sourceType.name],
+      );
+      if (sourceType == MusicSourceType.local) await _advanceLocalRevision(txn);
+    });
   }
 
   Future<List<MusicTrack>> getAllTracks() async {
     final rows = await _db.query('music_track');
     return [for (final row in rows) _trackFromRow(row)];
+  }
+
+  Future<int> getCatalogRevision() => _readCatalogRevision(_db);
+
+  static Future<int> _readCatalogRevision(DatabaseExecutor executor) async {
+    final rows = await executor.query(
+      'library_catalog_state',
+      columns: ['revision'],
+      where: 'singleton = 1',
+    );
+    if (rows.length != 1 || rows.single['revision'] is! int) {
+      throw const LibraryCatalogUnavailableException();
+    }
+    final revision = rows.single['revision'] as int;
+    if (revision < 0) throw const LibraryCatalogUnavailableException();
+    return revision;
+  }
+
+  /// All reads use this transaction's executor. Independently reading rows,
+  /// links and revision could combine states from different owner commits.
+  Future<LibraryCatalogSnapshot> getCatalogSnapshot() async {
+    final data = await _transaction((txn) async {
+      final revision = await _readCatalogRevision(txn);
+      final rows = await txn.query('music_track');
+      final favorites = await txn.query('favorite', columns: ['track_id']);
+      final playlists = await _readPlaylistRows(txn);
+      return (
+        revision: revision,
+        rows: rows,
+        favorites: favorites,
+        playlists: playlists,
+      );
+    }, exclusive: false);
+    // Decode/copy after releasing the SQLite transaction so large libraries
+    // do not hold the writer lock while constructing their UI model.
+    return LibraryCatalogSnapshot(
+      revision: data.revision,
+      tracks: [for (final row in data.rows) _trackFromRow(row)],
+      favoriteIds: [
+        for (final row in data.favorites) row['track_id'] as String,
+      ],
+      playlists: _decodePlaylists(data.playlists.rows, data.playlists.items),
+    );
   }
 
   Future<List<MusicTrack>> getTracksBySource(MusicSourceType sourceType) async {
@@ -264,25 +820,54 @@ class MusicDatabase {
   }
 
   Future<void> setFavorite(String trackId, bool favorite) async {
-    if (favorite) {
-      await _db.insert('favorite', {
-        'track_id': trackId,
-        'created_at': DateTime.now().millisecondsSinceEpoch,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-    } else {
-      await _db.delete('favorite', where: 'track_id = ?', whereArgs: [trackId]);
-    }
+    await setFavorites([trackId], favorite);
+  }
+
+  /// One transaction makes a bulk edit all-or-nothing, including FK failures.
+  Future<void> setFavorites(Iterable<String> trackIds, bool favorite) async {
+    final ids = trackIds.toSet();
+    if (ids.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        if (favorite) {
+          batch.insert('favorite', {
+            'track_id': id,
+            'created_at': now,
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        } else {
+          batch.delete('favorite', where: 'track_id = ?', whereArgs: [id]);
+        }
+      }
+      await batch.commit(noResult: true);
+    });
   }
 
   Future<List<MusicPlaylist>> getPlaylists() async {
-    final playlistRows = await _db.query(
+    final data = await _transaction(_readPlaylistRows, exclusive: false);
+    return _decodePlaylists(data.rows, data.items);
+  }
+
+  static Future<
+    ({List<Map<String, Object?>> rows, List<Map<String, Object?>> items})
+  >
+  _readPlaylistRows(DatabaseExecutor executor) async {
+    final playlistRows = await executor.query(
       'playlist',
       orderBy: 'updated_at DESC, id DESC',
     );
-    final itemRows = await _db.query(
+    final itemRows = await executor.query(
       'playlist_item',
       orderBy: 'playlist_id ASC, position ASC',
     );
+    return (rows: playlistRows, items: itemRows);
+  }
+
+  static List<MusicPlaylist> _decodePlaylists(
+    List<Map<String, Object?>> playlistRows,
+    List<Map<String, Object?>> itemRows,
+  ) {
     final trackMap = <int, List<String>>{};
     for (final row in itemRows) {
       final pid = row['playlist_id'] as int;
@@ -308,63 +893,181 @@ class MusicDatabase {
 
   Future<int> createPlaylist(String name) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    return _db.insert('playlist', {
-      'name': name.trim(),
-      'created_at': now,
-      'updated_at': now,
-    });
-  }
-
-  Future<void> renamePlaylist(int playlistId, String name) async {
-    await _db.update(
-      'playlist',
-      {
+    return _transaction(
+      (txn) => txn.insert('playlist', {
         'name': name.trim(),
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      where: 'id = ?',
-      whereArgs: [playlistId],
+        'created_at': now,
+        'updated_at': now,
+      }),
     );
   }
 
+  Future<void> renamePlaylist(int playlistId, String name) async {
+    await _transaction(
+      (txn) => txn.update(
+        'playlist',
+        {
+          'name': name.trim(),
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: 'id = ?',
+        whereArgs: [playlistId],
+      ),
+    );
+  }
+
+  Future<int> createPlaylistWithTracks(
+    String name,
+    List<String> trackIds,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _transaction((txn) async {
+      final id = await txn.insert('playlist', {
+        'name': name.trim(),
+        'created_at': now,
+        'updated_at': now,
+      });
+      final batch = txn.batch();
+      var position = 0;
+      for (final trackId in trackIds.toSet()) {
+        batch.insert('playlist_item', {
+          'playlist_id': id,
+          'track_id': trackId,
+          'position': position++,
+        });
+      }
+      await batch.commit(noResult: true);
+      return id;
+    });
+  }
+
+  Future<void> setPlaylistTrackOrder(
+    int playlistId,
+    List<String> trackIds,
+  ) async {
+    await _transaction((txn) async {
+      final playlists = await txn.query(
+        'playlist',
+        columns: ['id'],
+        where: 'id = ?',
+        whereArgs: [playlistId],
+      );
+      if (playlists.isEmpty) throw StateError('歌单不存在');
+      final rows = await txn.query(
+        'playlist_item',
+        columns: ['track_id'],
+        where: 'playlist_id = ?',
+        whereArgs: [playlistId],
+      );
+      final currentIds = {for (final row in rows) row['track_id'] as String};
+      if (trackIds.length != currentIds.length ||
+          trackIds.toSet().length != currentIds.length ||
+          !currentIds.containsAll(trackIds)) {
+        throw ArgumentError('歌单内容已变更，请刷新后重新排序');
+      }
+      final batch = txn.batch();
+      for (var position = 0; position < trackIds.length; position++) {
+        batch.update(
+          'playlist_item',
+          {'position': position},
+          where: 'playlist_id = ? AND track_id = ?',
+          whereArgs: [playlistId, trackIds[position]],
+        );
+      }
+      batch.update(
+        'playlist',
+        {'updated_at': DateTime.now().millisecondsSinceEpoch},
+        where: 'id = ?',
+        whereArgs: [playlistId],
+      );
+      await batch.commit(noResult: true);
+    });
+  }
+
   Future<void> deletePlaylist(int playlistId) async {
-    await _db.delete('playlist', where: 'id = ?', whereArgs: [playlistId]);
+    await _transaction(
+      (txn) => txn.delete('playlist', where: 'id = ?', whereArgs: [playlistId]),
+    );
   }
 
   Future<void> addTrackToPlaylist(int playlistId, String trackId) async {
+    await addTracksToPlaylist(playlistId, [trackId]);
+  }
+
+  /// Appends new identities in caller order and preserves existing positions.
+  Future<void> addTracksToPlaylist(
+    int playlistId,
+    Iterable<String> trackIds,
+  ) async {
+    final ids = trackIds.toSet();
+    if (ids.isEmpty) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    await _db.transaction((txn) async {
+    await _transaction((txn) async {
+      final playlists = await txn.query(
+        'playlist',
+        columns: ['id'],
+        where: 'id = ?',
+        whereArgs: [playlistId],
+      );
+      if (playlists.isEmpty) throw StateError('歌单不存在');
+      final rows = await txn.query(
+        'playlist_item',
+        columns: ['track_id'],
+        where: 'playlist_id = ?',
+        whereArgs: [playlistId],
+      );
+      final existing = {for (final row in rows) row['track_id'] as String};
       final maxRows = await txn.rawQuery(
         'SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_item WHERE playlist_id = ?',
         [playlistId],
       );
-      final nextPos = ((maxRows.first['max_pos'] as int?) ?? -1) + 1;
-      await txn.insert('playlist_item', {
-        'playlist_id': playlistId,
-        'track_id': trackId,
-        'position': nextPos,
-      }, conflictAlgorithm: ConflictAlgorithm.ignore);
-      await txn.update(
+      var nextPos = ((maxRows.first['max_pos'] as int?) ?? -1) + 1;
+      final batch = txn.batch();
+      for (final id in ids) {
+        if (existing.contains(id)) continue;
+        batch.insert('playlist_item', {
+          'playlist_id': playlistId,
+          'track_id': id,
+          'position': nextPos++,
+        });
+      }
+      batch.update(
         'playlist',
         {'updated_at': now},
         where: 'id = ?',
         whereArgs: [playlistId],
       );
+      await batch.commit(noResult: true);
     });
   }
 
   Future<void> removeTrackFromPlaylist(int playlistId, String trackId) async {
-    await _db.delete(
-      'playlist_item',
-      where: 'playlist_id = ? AND track_id = ?',
-      whereArgs: [playlistId, trackId],
-    );
-    await _db.update(
-      'playlist',
-      {'updated_at': DateTime.now().millisecondsSinceEpoch},
-      where: 'id = ?',
-      whereArgs: [playlistId],
-    );
+    await removeTracksFromPlaylist(playlistId, [trackId]);
+  }
+
+  Future<void> removeTracksFromPlaylist(
+    int playlistId,
+    Iterable<String> trackIds,
+  ) async {
+    final ids = trackIds.toSet();
+    if (ids.isEmpty) return;
+    await _transaction((txn) async {
+      final batch = txn.batch();
+      for (final id in ids) {
+        batch.delete(
+          'playlist_item',
+          where: 'playlist_id = ? AND track_id = ?',
+          whereArgs: [playlistId, id],
+        );
+      }
+      batch.update(
+        'playlist',
+        {'updated_at': DateTime.now().millisecondsSinceEpoch},
+        where: 'id = ?',
+        whereArgs: [playlistId],
+      );
+      await batch.commit(noResult: true);
+    });
   }
 
   Future<void> recordPlayback(
@@ -373,34 +1076,19 @@ class MusicDatabase {
     bool incrementPlayCount = false,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final existing = await _db.query(
-      'play_history',
-      where: 'track_id = ?',
-      whereArgs: [trackId],
-      limit: 1,
+    await _transaction(
+      (txn) => txn.rawInsert(
+        '''
+      INSERT INTO play_history (track_id, last_position_ms, play_count, last_played_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET
+        last_position_ms = excluded.last_position_ms,
+        play_count = play_history.play_count + excluded.play_count,
+        last_played_at = excluded.last_played_at
+    ''',
+        [trackId, positionMs, incrementPlayCount ? 1 : 0, now],
+      ),
     );
-    if (existing.isEmpty) {
-      await _db.insert('play_history', {
-        'track_id': trackId,
-        'last_position_ms': positionMs,
-        'play_count': incrementPlayCount ? 1 : 0,
-        'last_played_at': now,
-      });
-    } else {
-      final count =
-          (existing.first['play_count'] as int? ?? 0) +
-          (incrementPlayCount ? 1 : 0);
-      await _db.update(
-        'play_history',
-        {
-          'last_position_ms': positionMs,
-          'play_count': count,
-          'last_played_at': now,
-        },
-        where: 'track_id = ?',
-        whereArgs: [trackId],
-      );
-    }
   }
 
   Future<int> getLastPositionMs(String trackId) async {
@@ -413,6 +1101,21 @@ class MusicDatabase {
     );
     if (rows.isEmpty) return 0;
     return rows.first['last_position_ms'] as int? ?? 0;
+  }
+
+  Future<void> removeHistory(String trackId) async {
+    await _transaction(
+      (txn) => txn.delete(
+        'play_history',
+        where: 'track_id = ?',
+        whereArgs: [trackId],
+      ),
+    );
+  }
+
+  /// Clears every history row, independently of the recent-history page limit.
+  Future<void> clearHistory() async {
+    await _transaction((txn) => txn.delete('play_history'));
   }
 
   Future<List<PlayHistoryEntry>> getRecentHistory({int limit = 50}) async {
@@ -458,20 +1161,23 @@ class MusicDatabase {
     track.parentId,
     track.filePath,
     track.modifiedAt,
+    track.fileModifiedMicros,
     track.bitrate,
     track.sampleRate,
     track.channels,
     track.lyrics,
     track.coverPath,
     track.metadataLoaded ? 1 : 0,
+    track.localIdentityPinned ? 1 : 0,
     now,
   ];
 
   static MusicTrack _trackFromRow(Map<String, Object?> row) {
     final sourceName = row['source_type'] as String? ?? 'local';
-    final sourceType = sourceName == MusicSourceType.cloud115.name
-        ? MusicSourceType.cloud115
-        : MusicSourceType.local;
+    final sourceType = MusicSourceType.values.firstWhere(
+      (source) => source.name == sourceName,
+      orElse: () => MusicSourceType.local,
+    );
     final durationMs = row['duration_ms'] as int? ?? 0;
     final artworkRaw = row['artwork_uri'] as String? ?? '';
     return MusicTrack(
@@ -496,12 +1202,14 @@ class MusicDatabase {
       parentId: row['parent_id'] as String? ?? '',
       filePath: row['file_path'] as String? ?? '',
       modifiedAt: row['modified_at'] as int? ?? 0,
+      fileModifiedMicros: row['file_modified_micros'] as int? ?? 0,
       bitrate: row['bitrate'] as int? ?? 0,
       sampleRate: row['sample_rate'] as int? ?? 0,
       channels: row['channels'] as int? ?? 0,
       lyrics: row['lyrics'] as String? ?? '',
       coverPath: row['cover_path'] as String? ?? '',
       metadataLoaded: (row['metadata_loaded'] as int? ?? 0) == 1,
+      localIdentityPinned: (row['local_identity_pinned'] as int? ?? 0) == 1,
     );
   }
 }

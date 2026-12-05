@@ -1,29 +1,37 @@
+import '../../features/library/data/cloud_audio_metadata_reader.dart';
+import '../../features/library/domain/audio_file_name.dart';
 import '../../features/library/domain/music_track.dart';
 import '../../features/playback/domain/playback_source.dart';
 import '../auth/auth_session.dart';
 import 'open115_client.dart';
+import 'cloud115_gateway.dart';
 import 'open115_config.dart';
 import 'open115_exception.dart';
 import 'open115_models.dart';
-import 'open_api_gateway.dart';
 
-/// Concrete [OpenApiGateway] backed by the official 115 OpenAPI.
-class Open115Gateway implements OpenApiGateway {
+/// Concrete [Cloud115Gateway] backed by the official 115 OpenAPI.
+class Open115Gateway implements Cloud115Gateway {
   Open115Gateway({
     required this._authSession,
     required this._client,
     this.pageSize = 200,
     this.downloadCacheTtl = const Duration(minutes: 20),
+    this._metadataReader,
   });
 
   final AuthSession _authSession;
   final Open115Client _client;
   final int pageSize;
   final Duration downloadCacheTtl;
+  final CloudAudioMetadataReader? _metadataReader;
 
   final Map<String, Open115FileItem> _knownItems = {};
   final Map<String, _CachedPlaybackSource> _downloadCache = {};
   int _cacheEpoch = -1;
+
+  /// Changes whenever the owning account/session changes, including sign-out.
+  @override
+  int get sessionEpoch => _authSession.sessionEpoch;
 
   static String trackIdForFileId(String fileId) => '115:$fileId';
 
@@ -31,6 +39,7 @@ class Open115Gateway implements OpenApiGateway {
     return trackId.startsWith('115:') ? trackId.substring(4) : trackId;
   }
 
+  @override
   void registerKnownTrack(MusicTrack track) {
     if (!track.isCloud || track.pickCode.isEmpty) return;
     _ensureCacheEpoch();
@@ -52,6 +61,7 @@ class Open115Gateway implements OpenApiGateway {
     );
   }
 
+  @override
   void invalidateDownloadCache([String? trackId]) {
     if (trackId == null) {
       _downloadCache.clear();
@@ -66,6 +76,7 @@ class Open115Gateway implements OpenApiGateway {
   }
 
   /// Recursively enumerates audio files starting from [directoryId].
+  @override
   Future<List<MusicTrack>> listTracksWithProgress(
     String directoryId, {
     void Function(int scannedFolders, int foundTracks)? onProgress,
@@ -118,6 +129,7 @@ class Open115Gateway implements OpenApiGateway {
   }
 
   /// Lists immediate child folders under [parentId] for directory selection UI.
+  @override
   Future<List<CloudFolder>> listFolders(String parentId) async {
     final cid = parentId.trim().isEmpty ? '0' : parentId.trim();
     final entries = await _listDirectoryAllPages(cid);
@@ -168,17 +180,74 @@ class Open115Gateway implements OpenApiGateway {
   @override
   Future<MusicTrack> getTrack(String trackId) async {
     _ensureCacheEpoch();
+    final epoch = sessionEpoch;
     final cached = _knownItems[trackId];
     if (cached != null) {
-      return _itemToTrack(cached, '/${cached.fileName}');
+      final track = await enrichTrack(
+        _itemToTrack(cached, '/${cached.fileName}'),
+      );
+      _checkSessionEpoch(epoch);
+      return track;
     }
     final fileId = extractFileId(trackId);
     final info = await _authSession.runAuthenticated(
       (token) => _client.getFolderInfo(accessToken: token, fileId: fileId),
     );
+    _checkSessionEpoch(epoch);
     _knownItems[trackId] = info;
-    return _itemToTrack(info, '/${info.fileName}');
+    final track = await enrichTrack(_itemToTrack(info, '/${info.fileName}'));
+    _checkSessionEpoch(epoch);
+    return track;
   }
+
+  /// Optional, separately scheduled tag work. Folder enumeration remains usable
+  /// if a CDN does not support ranges, a format is unsupported, or tags are bad.
+  @override
+  Future<MusicTrack> enrichTrack(
+    MusicTrack track, {
+    bool Function()? isCancelled,
+  }) async {
+    _ensureCacheEpoch();
+    final reader = _metadataReader;
+    final userId = _authSession.user?.userId ?? '';
+    if (reader == null || userId.isEmpty || !track.isCloud) return track;
+    final epoch = _authSession.sessionEpoch;
+    bool cancelled() =>
+        epoch != _authSession.sessionEpoch || (isCancelled?.call() ?? false);
+    final enriched = await reader.enrich(
+      track,
+      cacheScope: '115:$userId',
+      isCancelled: cancelled,
+      resolveSource: (forceRefresh) => resolvePlayback(
+        track.id,
+        pickCode: track.pickCode,
+        forceRefresh: forceRefresh,
+      ),
+    );
+    return cancelled() ? track : enriched;
+  }
+
+  @override
+  Future<List<MusicTrack>> enrichTracks(
+    List<MusicTrack> tracks, {
+    bool Function()? isCancelled,
+    void Function(int completed, int total)? onProgress,
+  }) async {
+    final epoch = sessionEpoch;
+    bool cancelled() => epoch != sessionEpoch || (isCancelled?.call() ?? false);
+    final result = <MusicTrack>[];
+    for (var index = 0; index < tracks.length; index++) {
+      if (cancelled()) {
+        result.addAll(tracks.skip(index));
+        break;
+      }
+      result.add(await enrichTrack(tracks[index], isCancelled: cancelled));
+      onProgress?.call(index + 1, tracks.length);
+    }
+    return result;
+  }
+
+  void dispose() => _metadataReader?.dispose();
 
   @override
   Future<PlaybackSource> resolvePlayback(
@@ -187,6 +256,7 @@ class Open115Gateway implements OpenApiGateway {
     bool forceRefresh = false,
   }) async {
     _ensureCacheEpoch();
+    final epoch = sessionEpoch;
     final now = DateTime.now();
     if (!forceRefresh) {
       final cached = _downloadCache[trackId];
@@ -204,6 +274,7 @@ class Open115Gateway implements OpenApiGateway {
       final info = await _authSession.runAuthenticated(
         (token) => _client.getFolderInfo(accessToken: token, fileId: fileId),
       );
+      _checkSessionEpoch(epoch);
       _knownItems[trackId] = info;
       effectivePickCode = info.pickCode;
     }
@@ -221,6 +292,7 @@ class Open115Gateway implements OpenApiGateway {
         expectedFileId: fileId,
       ),
     );
+    _checkSessionEpoch(epoch);
 
     final expiresAt = DateTime.now().add(downloadCacheTtl);
     final source = PlaybackSource(
@@ -234,6 +306,15 @@ class Open115Gateway implements OpenApiGateway {
       expiresAt: expiresAt,
     );
     return source;
+  }
+
+  void _checkSessionEpoch(int epoch) {
+    if (epoch != sessionEpoch) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.cancelled,
+        message: '账号状态已变更，请重新选择曲目',
+      );
+    }
   }
 
   void _ensureCacheEpoch() {
@@ -274,21 +355,7 @@ class Open115Gateway implements OpenApiGateway {
   /// such as `"01. Artist - Song Title.flac"`.
   static ({String title, String artist}) parseTitleAndArtistFromFileName(
     String fileName,
-  ) {
-    final dot = fileName.lastIndexOf('.');
-    var stem = dot > 0 ? fileName.substring(0, dot) : fileName;
-    stem = stem.replaceFirst(RegExp(r'^\s*\d{1,3}(?:\s*[-_.]\s*|\s+)'), '');
-    final separator = RegExp(r'\s+[-–—]\s+');
-    final match = separator.firstMatch(stem);
-    if (match != null) {
-      final artist = stem.substring(0, match.start).trim();
-      final title = stem.substring(match.end).trim();
-      if (artist.isNotEmpty && title.isNotEmpty) {
-        return (title: title, artist: artist);
-      }
-    }
-    return (title: stem.trim().isEmpty ? fileName : stem.trim(), artist: '');
-  }
+  ) => parseAudioFileName(fileName);
 }
 
 final class _CachedPlaybackSource {

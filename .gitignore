@@ -12,6 +12,7 @@ app.*.map.json
 
 # Native build caches and intermediates
 .gradle/
+.kotlin/
 .cxx/
 .externalNativeBuild/
 **/flutter/ephemeral/

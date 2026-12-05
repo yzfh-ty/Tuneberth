@@ -2,15 +2,31 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
-import '../../../core/auth/auth_session.dart';
+import '../../../core/auth/cloud115_account.dart';
 import '../../../core/network/open115_config.dart';
-import '../../../core/network/open115_gateway.dart';
+import '../../../core/network/cloud115_gateway.dart';
 import '../../../core/storage/app_preferences.dart';
 import '../../library/presentation/library_controller.dart';
+import '../../library/data/android_saf_library.dart';
+import '../../playback/presentation/equalizer_controller.dart';
+import '../../playback/presentation/equalizer_panel.dart';
+import '../../playback/presentation/replay_gain_controller.dart';
+import '../../playback/presentation/replay_gain_panel.dart';
+import '../../playback/presentation/crossfade_controller.dart';
+import '../../playback/presentation/crossfade_panel.dart';
 import '../../playback/presentation/playback_coordinator.dart';
+import '../../playback/domain/system_media_health.dart';
+import '../../playback/presentation/system_media_health_panel.dart';
+import '../../offline/domain/offline_downloads.dart';
+import '../../offline/presentation/offline_storage_panel.dart';
+import '../../offline/presentation/offline_directory_controller.dart';
+import '../../offline/presentation/offline_directory_panel.dart';
 import 'cloud115_auth_dialog.dart';
+import 'cloud115_account_actions.dart';
 import 'cloud115_folder_dialog.dart';
+import 'local_folder_relocation_button.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
@@ -22,15 +38,31 @@ class SettingsPage extends StatelessWidget {
     required this.libraryController,
     required this.playbackCoordinator,
     this.preferences,
+    this.safLibrary,
+    this.equalizer,
+    this.replayGain,
+    this.crossfade,
+    this.offlineDownloads,
+    this.offlineDirectory,
+    this.onRelocateLocalFolder,
+    this.relocationFolderPicker,
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
-  final AuthSession authSession;
-  final Open115Gateway open115Gateway;
+  final Cloud115Account authSession;
+  final Cloud115Gateway open115Gateway;
   final LibraryController libraryController;
   final PlaybackCoordinator playbackCoordinator;
   final AppPreferences? preferences;
+  final AndroidSafLibrary? safLibrary;
+  final EqualizerController? equalizer;
+  final ReplayGainController? replayGain;
+  final CrossfadeController? crossfade;
+  final OfflineDownloads? offlineDownloads;
+  final OfflineDirectoryController? offlineDirectory;
+  final LocalFolderRelocator? onRelocateLocalFolder;
+  final LocalRelocationFolderPicker? relocationFolderPicker;
 
   @override
   Widget build(BuildContext context) {
@@ -40,21 +72,28 @@ class SettingsPage extends StatelessWidget {
         authSession,
         libraryController,
         playbackCoordinator,
+        ?offlineDirectory,
       ]),
       builder: (context, _) {
-        final isConnected = authSession.isConnected;
         final user = authSession.user;
-        final cloudSubtitle = switch (authSession.status) {
-          AuthStatus.restoring => '正在恢复 115 会话…',
-          AuthStatus.authorizing => '正在等待 115 授权…',
-          AuthStatus.connected =>
-            '已连接：${user?.userName.isNotEmpty == true ? user!.userName : user?.userId ?? '115 用户'} · 同步目录：${libraryController.cloudRootName}',
-          AuthStatus.error => authSession.errorMessage ?? '115 连接异常，请重试或重新授权',
-          AuthStatus.disconnected => '尚未连接账号',
-        };
+        final cloudSubtitle = authSession.isDisconnecting
+            ? '正在清除本机登录信息…'
+            : switch (authSession.status) {
+                AuthStatus.restoring => '正在恢复 115 会话…',
+                AuthStatus.authorizing => '正在等待 115 授权…',
+                AuthStatus.connected =>
+                  '已连接：${user?.userName.isNotEmpty == true ? user!.userName : user?.userId ?? '115 用户'} · 同步目录：${libraryController.cloudRootName}',
+                AuthStatus.error =>
+                  authSession.errorMessage ?? '115 连接异常，请重试或重新授权',
+                AuthStatus.disconnected => '尚未连接账号',
+              };
 
         final folders = libraryController.localFolders;
+        final localFilesBusy =
+            libraryController.isBusyWithLocalFiles ||
+            (offlineDirectory?.busy ?? false);
         final devices = playbackCoordinator.audioDevices;
+        final systemMediaHealth = playbackCoordinator.systemMediaHealth;
 
         return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
@@ -72,44 +111,16 @@ class SettingsPage extends StatelessWidget {
                     leading: const Icon(Icons.cloud_outlined),
                     title: const Text('115 网盘'),
                     subtitle: Text(cloudSubtitle),
-                    trailing: Wrap(
-                      spacing: 8,
-                      children: [
-                        if (authSession.status == AuthStatus.error &&
-                            authSession.hasCredentials)
-                          OutlinedButton(
-                            onPressed: authSession.restore,
-                            child: const Text('重试恢复'),
-                          ),
-                        if (!isConnected)
-                          OutlinedButton(
-                            key: const ValueKey('connect-115-button'),
-                            onPressed: () => _openConnect115(context),
-                            child: const Text('连接账号'),
-                          )
-                        else ...[
-                          OutlinedButton(
-                            onPressed: libraryController.isScanningCloud
-                                ? null
-                                : () => _pickCloudFolder(context),
-                            child: const Text('选择目录'),
-                          ),
-                          FilledButton(
-                            onPressed: libraryController.isScanningCloud
-                                ? null
-                                : libraryController.syncCloud,
-                            child: Text(
-                              libraryController.isScanningCloud
-                                  ? '同步中…'
-                                  : '同步网盘',
-                            ),
-                          ),
-                          TextButton(
-                            onPressed: () => _disconnect115(context),
-                            child: const Text('断开'),
-                          ),
-                        ],
-                      ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 40, bottom: 8),
+                    child: Cloud115AccountActions(
+                      authSession: authSession,
+                      isSyncing: libraryController.isScanningCloud,
+                      onConnect: () => _openConnect115(context),
+                      onPickFolder: () => _pickCloudFolder(context),
+                      onSync: libraryController.syncCloud,
+                      clearCloudData: libraryController.clearCloudData,
                     ),
                   ),
                   Padding(
@@ -132,12 +143,16 @@ class SettingsPage extends StatelessWidget {
                           ? '尚未添加音乐文件夹'
                           : '已添加 ${folders.length} 个本地文件夹',
                     ),
-                    trailing: Wrap(
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 40, bottom: 8),
+                    child: Wrap(
                       spacing: 8,
+                      runSpacing: 8,
                       children: [
                         if (folders.isNotEmpty)
                           OutlinedButton(
-                            onPressed: libraryController.isScanningLocal
+                            onPressed: localFilesBusy
                                 ? null
                                 : libraryController.syncLocal,
                             child: Text(
@@ -148,7 +163,7 @@ class SettingsPage extends StatelessWidget {
                           ),
                         OutlinedButton(
                           key: const ValueKey('add-local-folder-button'),
-                          onPressed: libraryController.isScanningLocal
+                          onPressed: localFilesBusy
                               ? null
                               : () => _pickLocalFolder(context),
                           child: const Text('添加文件夹'),
@@ -165,30 +180,123 @@ class SettingsPage extends StatelessWidget {
                             Row(
                               children: [
                                 Expanded(
-                                  child: Text(
-                                    folder,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: theme.colorScheme.onSurfaceVariant,
-                                    ),
-                                  ),
+                                  child: folder.startsWith('content://')
+                                      ? Text(
+                                          Uri.parse(folder).pathSegments.last,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall
+                                              ?.copyWith(
+                                                color: theme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                        )
+                                      : Tooltip(
+                                          key: ValueKey(
+                                            'local-folder-location-$folder',
+                                          ),
+                                          message: folder,
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                _localFolderDisplayName(folder),
+                                                key: ValueKey(
+                                                  'local-folder-name-$folder',
+                                                ),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style:
+                                                    theme.textTheme.bodySmall,
+                                              ),
+                                              Text(
+                                                folder,
+                                                key: ValueKey(
+                                                  'local-folder-path-$folder',
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme.textTheme.bodySmall
+                                                    ?.copyWith(
+                                                      color: theme
+                                                          .colorScheme
+                                                          .onSurfaceVariant,
+                                                    ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
                                 ),
+                                if (safLibrary != null &&
+                                    folder.startsWith('content://'))
+                                  IconButton(
+                                    tooltip: '重新授权此文件夹',
+                                    icon: const Icon(
+                                      Icons.folder_open_outlined,
+                                      size: 18,
+                                    ),
+                                    onPressed: localFilesBusy
+                                        ? null
+                                        : () => _reauthorizeLocalFolder(
+                                            context,
+                                            folder,
+                                          ),
+                                  ),
+                                if (!folder.startsWith('content://') &&
+                                    onRelocateLocalFolder != null)
+                                  LocalFolderRelocationButton(
+                                    key: ValueKey(
+                                      'relocate-local-folder-$folder',
+                                    ),
+                                    folder: folder,
+                                    enabled: !localFilesBusy,
+                                    relocate: onRelocateLocalFolder!,
+                                    pickFolder: relocationFolderPicker,
+                                  ),
                                 IconButton(
                                   tooltip: '移除文件夹',
                                   icon: const Icon(
                                     Icons.delete_outline,
                                     size: 18,
                                   ),
-                                  onPressed: () => libraryController
-                                      .removeLocalFolder(folder),
+                                  onPressed: localFilesBusy
+                                      ? null
+                                      : () => libraryController
+                                            .removeLocalFolder(folder),
                                 ),
                               ],
                             ),
                         ],
                       ),
                     ),
-                  if (devices.isNotEmpty) ...[
+                  if (libraryController.isRelocatingLocalFolder)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 40, top: 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const LinearProgressIndicator(),
+                          const SizedBox(height: 8),
+                          Text(libraryController.scanStatus ?? '正在核对新位置…'),
+                          if (libraryController.canCancelLocalFolderRelocation)
+                            TextButton(
+                              key: const ValueKey(
+                                'cancel-local-folder-relocation',
+                              ),
+                              onPressed: libraryController.cancelScan,
+                              child: const Text('取消重新定位'),
+                            ),
+                        ],
+                      ),
+                    ),
+                  if (devices.isNotEmpty ||
+                      playbackCoordinator.audioDeviceError != null ||
+                      playbackCoordinator.audioDevicesError != null ||
+                      playbackCoordinator.isRefreshingAudioDevices ||
+                      playbackCoordinator.isUpdatingAudioDevice) ...[
                     const SizedBox(height: 32),
                     const _SectionTitle('音频输出'),
                     const SizedBox(height: 16),
@@ -199,7 +307,7 @@ class SettingsPage extends StatelessWidget {
                             constraints: const BoxConstraints(maxWidth: 360),
                             child: DropdownButtonFormField<String>(
                               key: ValueKey(
-                                'audio-device-${playbackCoordinator.selectedAudioDevice}',
+                                'audio-device-${playbackCoordinator.selectedAudioDevice}-${playbackCoordinator.isUpdatingAudioDevice}',
                               ),
                               isExpanded: true,
                               initialValue:
@@ -209,7 +317,20 @@ class SettingsPage extends StatelessWidget {
                                         playbackCoordinator.selectedAudioDevice,
                                   )
                                   ? playbackCoordinator.selectedAudioDevice
-                                  : devices.first.id,
+                                  : playbackCoordinator
+                                            .selectedAudioDevice
+                                            .isEmpty &&
+                                        devices.any(
+                                          (device) => device.id == 'auto',
+                                        )
+                                  ? 'auto'
+                                  : null,
+                              hint: Text(
+                                devices.isEmpty
+                                    ? '没有可用的输出设备'
+                                    : '当前设备已不可用，请重新选择',
+                                overflow: TextOverflow.ellipsis,
+                              ),
                               decoration: const InputDecoration(
                                 labelText: '输出设备',
                               ),
@@ -223,23 +344,135 @@ class SettingsPage extends StatelessWidget {
                                     ),
                                   ),
                               ],
-                              onChanged: (value) {
-                                if (value != null) {
-                                  playbackCoordinator.setAudioDevice(value);
-                                }
-                              },
+                              onChanged:
+                                  devices.isEmpty ||
+                                      playbackCoordinator
+                                          .isRefreshingAudioDevices ||
+                                      playbackCoordinator.isUpdatingAudioDevice
+                                  ? null
+                                  : (value) {
+                                      if (value != null) {
+                                        unawaited(
+                                          playbackCoordinator
+                                              .setAudioDevice(value)
+                                              .catchError((Object _) {}),
+                                        );
+                                      }
+                                    },
                             ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         IconButton(
-                          onPressed: playbackCoordinator.refreshAudioDevices,
+                          onPressed:
+                              playbackCoordinator.isUpdatingAudioDevice ||
+                                  playbackCoordinator.isRefreshingAudioDevices
+                              ? null
+                              : playbackCoordinator.refreshAudioDevices,
                           tooltip: '刷新音频设备',
-                          icon: const Icon(Icons.refresh),
+                          icon: playbackCoordinator.isRefreshingAudioDevices
+                              ? const SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.refresh),
                         ),
                       ],
                     ),
+                    if (playbackCoordinator.isUpdatingAudioDevice) ...[
+                      const SizedBox(height: 12),
+                      const Row(
+                        children: [
+                          SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 8),
+                          Text('正在切换输出设备…'),
+                        ],
+                      ),
+                    ],
+                    if (playbackCoordinator.audioDevicesError
+                        case final error?) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        error,
+                        key: const ValueKey('audio-devices-error'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
+                      TextButton(
+                        key: const ValueKey('audio-devices-retry'),
+                        onPressed:
+                            playbackCoordinator.isRefreshingAudioDevices ||
+                                playbackCoordinator.isUpdatingAudioDevice
+                            ? null
+                            : playbackCoordinator.refreshAudioDevices,
+                        child: const Text('重新获取设备列表'),
+                      ),
+                    ],
+                    if (playbackCoordinator.audioDeviceError
+                        case final error?) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.info_outline,
+                            size: 20,
+                            color: theme.colorScheme.error,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              error,
+                              key: const ValueKey('audio-device-error'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      TextButton(
+                        key: const ValueKey('audio-device-retry'),
+                        onPressed:
+                            playbackCoordinator.isUpdatingAudioDevice ||
+                                playbackCoordinator.isRefreshingAudioDevices
+                            ? null
+                            : () => unawaited(
+                                playbackCoordinator
+                                    .retryAudioDevice()
+                                    .catchError((Object _) {}),
+                              ),
+                        child: const Text('重试切换输出设备'),
+                      ),
+                    ],
                   ],
+                  if (systemMediaHealth != null &&
+                      systemMediaHealth.status != SystemMediaStatus.closed) ...[
+                    const SizedBox(height: 24),
+                    SystemMediaHealthPanel(
+                      health: systemMediaHealth,
+                      onReconnect: playbackCoordinator.reconnectSystemMedia,
+                      onRepublish: playbackCoordinator.republishSystemMedia,
+                    ),
+                  ],
+                  const SizedBox(height: 32),
+                  OfflineStoragePanel(downloads: offlineDownloads),
+                  if (offlineDirectory != null) ...[
+                    const SizedBox(height: 24),
+                    OfflineDirectoryPanel(
+                      controller: offlineDirectory!,
+                      enabled: !libraryController.isRelocatingLocalFolder,
+                    ),
+                  ],
+                  const SizedBox(height: 32),
+                  CrossfadePanel(controller: crossfade),
+                  const SizedBox(height: 32),
+                  ReplayGainPanel(controller: replayGain),
+                  const SizedBox(height: 32),
+                  EqualizerPanel(controller: equalizer),
                   const SizedBox(height: 32),
                   const _SectionTitle('外观'),
                   const SizedBox(height: 16),
@@ -270,6 +503,12 @@ class SettingsPage extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 32),
+                  const _SectionTitle('播放快捷键'),
+                  const SizedBox(height: 12),
+                  const Text('空格：播放 / 暂停\nCtrl + ← / →：上一首 / 下一首'),
+                  const SizedBox(height: 8),
+                  Text('在搜索框等文本输入区域内不会触发。', style: theme.textTheme.bodySmall),
+                  const SizedBox(height: 32),
                   const _SectionTitle('关于'),
                   const SizedBox(height: 16),
                   Text('听泊 · Tuneberth', style: theme.textTheme.titleMedium),
@@ -287,6 +526,13 @@ class SettingsPage extends StatelessWidget {
         );
       },
     );
+  }
+
+  static String _localFolderDisplayName(String folder) {
+    final normalized = p.normalize(folder);
+    if (p.equals(p.dirname(normalized), normalized)) return folder;
+    final name = p.basename(normalized);
+    return name.isEmpty ? folder : name;
   }
 
   Future<void> _openConnect115(BuildContext context) async {
@@ -315,12 +561,23 @@ class SettingsPage extends StatelessWidget {
     unawaited(libraryController.syncCloud());
   }
 
-  Future<void> _disconnect115(BuildContext context) async {
-    await authSession.disconnect();
-    await libraryController.clearCloudData();
-  }
-
   Future<void> _pickLocalFolder(BuildContext context) async {
+    final saf = safLibrary;
+    if (saf != null) {
+      try {
+        final tree = await saf.pickTree();
+        if (tree != null) {
+          await libraryController.addLocalFolder(tree.uri.toString());
+        }
+      } on AndroidSafException catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('未能取得持久读取权限，请重新选择并允许访问音乐文件夹')),
+          );
+        }
+      }
+      return;
+    }
     final selected = await FilePicker.pickDirectory(dialogTitle: '选择本地音乐文件夹');
     if (selected == null) return;
     final folderPath = selected.isScheme('file')
@@ -328,6 +585,31 @@ class SettingsPage extends StatelessWidget {
         : selected.toString();
     if (folderPath.trim().isEmpty) return;
     await libraryController.addLocalFolder(folderPath);
+  }
+
+  Future<void> _reauthorizeLocalFolder(
+    BuildContext context,
+    String folder,
+  ) async {
+    try {
+      final tree = await safLibrary?.pickTree(initialUri: Uri.parse(folder));
+      if (tree == null) return;
+      if (tree.uri.toString() != folder) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('请选择原文件夹；如需添加其他目录，请使用“添加文件夹”')),
+          );
+        }
+        return;
+      }
+      await libraryController.syncLocal();
+    } on AndroidSafException catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('目录仍无法读取，请确认已允许访问该文件夹')));
+      }
+    }
   }
 }
 

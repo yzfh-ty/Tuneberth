@@ -1,4 +1,5 @@
 import 'music_track.dart';
+import 'track_search.dart';
 
 enum LibrarySourceFilter { all, cloud115, local }
 
@@ -32,6 +33,23 @@ final class LibraryMergeResult {
 abstract final class LibraryMerge {
   static final _trackPrefixPattern = RegExp(r'^\s*\d{1,3}(?:\s*[-_.]\s*|\s+)');
   static final _whitespacePattern = RegExp(r'\s+');
+  static const _unknownArtistLabels = {
+    '',
+    'unknown',
+    'unknown artist',
+    '<unknown>',
+    '未知',
+    '未知艺术家',
+    '未知歌手',
+  };
+  static const _unknownAlbumLabels = {
+    '',
+    'unknown',
+    'unknown album',
+    '<unknown>',
+    '未知',
+    '未知专辑',
+  };
 
   static LibraryMergeResult merge(
     List<MusicTrack> sourceTracks, {
@@ -69,7 +87,9 @@ abstract final class LibraryMerge {
       }
     }
 
-    // 2. Fuzzy song deduplication (normalized title + artist + compatible duration).
+    // 2. Fuzzy matches need known title, artist, and duration. Every member must
+    // agree on duration and any known album so incomplete metadata cannot join
+    // different recordings or bridge otherwise incompatible groups.
     final candidates = [...exactWinners, ...remaining];
     final songGroups = <String, List<List<MusicTrack>>>{};
     final ungrouped = <MusicTrack>[];
@@ -83,7 +103,7 @@ abstract final class LibraryMerge {
       final buckets = songGroups.putIfAbsent(key, () => []);
       List<MusicTrack>? matchingBucket;
       for (final bucket in buckets) {
-        if (bucket.any((other) => _durationsCompatible(track, other))) {
+        if (bucket.every((other) => _fuzzyCompatible(track, other))) {
           matchingBucket = bucket;
           break;
         }
@@ -112,15 +132,9 @@ abstract final class LibraryMerge {
       filteredSources.length,
     );
 
-    final normalizedKeyword = _normalize(keyword);
-    final visible = normalizedKeyword.isEmpty
+    final visible = keyword.trim().isEmpty
         ? deduped
-        : deduped.where((track) {
-            final haystack = _normalize(
-              '${track.displayTitle} ${track.artist} ${track.album} ${track.fileName}',
-            );
-            return haystack.contains(normalizedKeyword);
-          }).toList();
+        : TrackSearch.filter(deduped, keyword);
 
     visible.sort((a, b) => _compareSort(a, b, sortOrder));
 
@@ -213,18 +227,28 @@ abstract final class LibraryMerge {
   }
 
   static String _songKey(MusicTrack track) {
-    var title = track.displayTitle.replaceFirst(_trackPrefixPattern, '');
+    final title = track.displayTitle.replaceFirst(_trackPrefixPattern, '');
     final normalizedTitle = _normalize(title);
     if (normalizedTitle.isEmpty) return '';
     final normalizedArtist = _normalize(track.artist);
+    if (_unknownArtistLabels.contains(normalizedArtist) ||
+        (track.duration?.inMilliseconds ?? 0) <= 0) {
+      return '';
+    }
     return '$normalizedTitle|$normalizedArtist';
   }
 
-  static bool _durationsCompatible(MusicTrack a, MusicTrack b) {
+  static bool _fuzzyCompatible(MusicTrack a, MusicTrack b) {
     final aMs = a.duration?.inMilliseconds ?? 0;
     final bMs = b.duration?.inMilliseconds ?? 0;
-    if (aMs <= 0 || bMs <= 0) return true;
-    return (aMs - bMs).abs() <= 3000;
+    if (aMs <= 0 || bMs <= 0 || (aMs - bMs).abs() > 3000) {
+      return false;
+    }
+    final aAlbum = _normalize(a.album);
+    final bAlbum = _normalize(b.album);
+    return _unknownAlbumLabels.contains(aAlbum) ||
+        _unknownAlbumLabels.contains(bAlbum) ||
+        aAlbum == bAlbum;
   }
 
   static String _normalize(String text) {
