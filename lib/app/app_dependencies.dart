@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../core/backup/backup_restore_service.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
@@ -193,6 +195,12 @@ class AppDependencies {
     final cleanup = _InitializationCleanup();
     cleanup.database = database.close;
     try {
+      // A partially confirmed restore must finish before settings, session,
+      // catalog and Owner consumers can observe or overwrite its target.
+      await BackupRestoreService(
+        database: database,
+        preferences: preferences,
+      ).recoverPending();
       final supportDir = await getApplicationSupportDirectory();
       final coverCacheDir = Directory(p.join(supportDir.path, 'covers'));
       final defaultOfflineDirectory = Directory(

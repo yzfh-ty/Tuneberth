@@ -18,10 +18,10 @@ final class PlaybackSessionSnapshot {
   final PlaybackShuffleSnapshot? shuffle;
 
   String encode() => jsonEncode({
-    'version': 2,
+    'version': 3,
     'queue': queueIds,
     'index': currentIndex,
-    'positionMs': position.inMilliseconds,
+    'positionMicroseconds': position.inMicroseconds,
     'nextUp': nextUpIds,
     'shuffle': shuffle?.toJson(),
   });
@@ -30,12 +30,16 @@ final class PlaybackSessionSnapshot {
     if (value == null || value.isEmpty || value.length > 4000000) return null;
     try {
       final json = jsonDecode(value);
-      if (json is! Map || (json['version'] != 1 && json['version'] != 2)) {
+      if (json is! Map ||
+          json['version'] is! int ||
+          !const {1, 2, 3}.contains(json['version'])) {
         return null;
       }
+      final microsecondPosition = json['version'] == 3;
       final ids = json['queue'];
       final index = json['index'];
-      final position = json['positionMs'];
+      final position =
+          json[microsecondPosition ? 'positionMicroseconds' : 'positionMs'];
       if (ids is! List ||
           ids.isEmpty ||
           ids.length > 10000 ||
@@ -45,7 +49,7 @@ final class PlaybackSessionSnapshot {
           index >= ids.length ||
           position is! int ||
           position < 0 ||
-          position > 31536000000) {
+          position > (microsecondPosition ? 31536000000000 : 31536000000)) {
         return null;
       }
       final queueIds = ids.cast<String>();
@@ -89,7 +93,9 @@ final class PlaybackSessionSnapshot {
       return PlaybackSessionSnapshot(
         queueIds: ids.cast<String>(),
         currentIndex: index,
-        position: Duration(milliseconds: position),
+        position: microsecondPosition
+            ? Duration(microseconds: position)
+            : Duration(milliseconds: position),
         nextUpIds: nextUp,
         shuffle: shuffle,
       );

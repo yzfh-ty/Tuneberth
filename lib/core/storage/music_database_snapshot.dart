@@ -20,13 +20,22 @@ final class MusicDatabaseBackupSnapshot {
     required Iterable<BackupHistoryRecord> history,
     required Iterable<String>? localRoots,
     required Iterable<String> reservedIdentityIds,
+    Iterable<RestoredTrackOrigin> restoredIdentityReservations = const [],
+    Iterable<BackupPlaylistOriginTombstone> restoredPlaylistTombstones =
+        const [],
   }) : tracks = List.unmodifiable(tracks),
        favorites = List.unmodifiable(favorites),
        playlists = List.unmodifiable(playlists),
        playlistItems = List.unmodifiable(playlistItems),
        history = List.unmodifiable(history),
        localRoots = localRoots == null ? null : List.unmodifiable(localRoots),
-       reservedIdentityIds = Set.unmodifiable(reservedIdentityIds);
+       reservedIdentityIds = Set.unmodifiable(reservedIdentityIds),
+       restoredIdentityReservations = List.unmodifiable(
+         restoredIdentityReservations,
+       ),
+       restoredPlaylistTombstones = List.unmodifiable(
+         restoredPlaylistTombstones,
+       );
 
   final int catalogRevision;
   final int localRevision;
@@ -48,6 +57,21 @@ final class MusicDatabaseBackupSnapshot {
   /// Includes tombstones whose music row was deleted. Reservations prevent
   /// later scans from assigning another file an old opaque business identity.
   final Set<String> reservedIdentityIds;
+
+  /// Imported tombstones retain their original library provenance without
+  /// reserving another library's raw ID in this device's local scanner.
+  final List<RestoredTrackOrigin> restoredIdentityReservations;
+  final List<BackupPlaylistOriginTombstone> restoredPlaylistTombstones;
+}
+
+final class BackupPlaylistOriginTombstone {
+  const BackupPlaylistOriginTombstone({
+    required this.libraryId,
+    required this.playlistId,
+  });
+
+  final String libraryId;
+  final int playlistId;
 }
 
 final class BackupTrackRecord {
@@ -75,12 +99,16 @@ final class BackupPlaylistRecord {
     required this.name,
     required this.createdAtMillis,
     required this.updatedAtMillis,
+    this.originLibraryId,
+    this.originPlaylistId,
   });
 
   final int id;
   final String name;
   final int createdAtMillis;
   final int updatedAtMillis;
+  final String? originLibraryId;
+  final int? originPlaylistId;
 }
 
 final class BackupPlaylistItemRecord {

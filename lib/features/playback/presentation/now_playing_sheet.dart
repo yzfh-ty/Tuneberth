@@ -267,7 +267,9 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                     ),
                   ),
                   Text(
-                    '${track.isTemporary
+                    '${track.needsRelink
+                        ? '待重新关联'
+                        : track.isTemporary
                         ? '临时文件'
                         : track.isCloud
                         ? '115 网盘'

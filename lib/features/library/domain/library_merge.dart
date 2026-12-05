@@ -1,7 +1,7 @@
 import 'music_track.dart';
 import 'track_search.dart';
 
-enum LibrarySourceFilter { all, cloud115, local }
+enum LibrarySourceFilter { all, cloud115, local, unresolved }
 
 enum LibrarySortOrder { title, artist, album, recent }
 
@@ -63,6 +63,8 @@ abstract final class LibraryMerge {
         sourceTracks.where((t) => t.isCloud).toList(),
       LibrarySourceFilter.local =>
         sourceTracks.where((t) => t.isLocal).toList(),
+      LibrarySourceFilter.unresolved =>
+        sourceTracks.where((t) => t.needsRelink).toList(),
     };
 
     // 1. Exact SHA-1 deduplication (prefers local copy, then higher quality).
@@ -70,7 +72,7 @@ abstract final class LibraryMerge {
     final remaining = <MusicTrack>[];
     for (final track in filteredSources) {
       final digest = track.sha1.trim().toLowerCase();
-      if (digest.isNotEmpty) {
+      if (!track.needsRelink && digest.isNotEmpty) {
         exactGroups.putIfAbsent(digest, () => []).add(track);
       } else {
         remaining.add(track);
@@ -227,6 +229,7 @@ abstract final class LibraryMerge {
   }
 
   static String _songKey(MusicTrack track) {
+    if (track.needsRelink) return '';
     final title = track.displayTitle.replaceFirst(_trackPrefixPattern, '');
     final normalizedTitle = _normalize(title);
     if (normalizedTitle.isEmpty) return '';

@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuneberth/core/backup/backup_archive.dart';
+import 'package:tuneberth/core/backup/backup_restore_identity.dart';
 import 'package:tuneberth/core/storage/app_preferences_snapshot.dart';
 import 'package:tuneberth/core/storage/music_database_snapshot.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
@@ -49,7 +50,7 @@ MusicTrack _track(String id, MusicSourceType sourceType) => MusicTrack(
   coverPath: '/previous-device/cover.jpg',
   metadataLoaded: true,
   isTemporary: true,
-  localIdentityPinned: true,
+  localIdentityPinned: sourceType == MusicSourceType.local,
 );
 
 BackupArchive _archive({List<String>? roots = const ['/old/music', '']}) {
@@ -81,6 +82,8 @@ BackupArchive _archive({List<String>? roots = const ['/old/music', '']}) {
           name: '同名歌单',
           createdAtMillis: -200,
           updatedAtMillis: 100,
+          originLibraryId: 'fedcba9876543210fedcba9876543210',
+          originPlaylistId: 99,
         ),
         BackupPlaylistRecord(
           id: 20,
@@ -122,6 +125,20 @@ BackupArchive _archive({List<String>? roots = const ['/old/music', '']}) {
       ],
       localRoots: roots,
       reservedIdentityIds: const {'local:opaque', 'local:deleted-tombstone'},
+      restoredIdentityReservations: const [
+        RestoredTrackOrigin(
+          libraryId: 'fedcba9876543210fedcba9876543210',
+          trackId: 'previous:deleted',
+          sourceType: MusicSourceType.local,
+          wasLocalIdentityPinned: true,
+        ),
+      ],
+      restoredPlaylistTombstones: const [
+        BackupPlaylistOriginTombstone(
+          libraryId: 'fedcba9876543210fedcba9876543210',
+          playlistId: 88,
+        ),
+      ],
     ),
     preferences: AppPreferencesSnapshot(
       themeMode: ThemeMode.system,
@@ -207,7 +224,7 @@ void main() {
     final bytes = _codec.encode(original);
     final envelope = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
     expect(envelope['format'], 'tuneberth.backup');
-    expect(envelope['version'], 1);
+    expect(envelope['version'], 2);
     expect(envelope.keys.toSet(), {'format', 'version', 'payload', 'sha256'});
     expect(
       envelope['sha256'],
@@ -250,6 +267,10 @@ void main() {
       'local:opaque',
       'local:deleted-tombstone',
     });
+    expect(
+      restored.database.restoredIdentityReservations,
+      original.database.restoredIdentityReservations,
+    );
     final prefs = restored.preferences;
     expect(prefs.equalizer, original.preferences.equalizer);
     expect(prefs.replayGain, original.preferences.replayGain);
@@ -273,6 +294,210 @@ void main() {
     expect(
       () => prefs.playbackSession!.queueIds.clear(),
       throwsUnsupportedError,
+    );
+  });
+
+  test('v1 archives read their original field contract without provenance', () {
+    final payload = _payload();
+    final database = payload['database'] as Map<String, dynamic>;
+    database.remove('restoredIdentityReservations');
+    database.remove('restoredPlaylistTombstones');
+    for (final track in database['tracks'] as List) {
+      (track as Map).remove('restoredFrom');
+    }
+    for (final playlist in database['playlists'] as List) {
+      (playlist as Map)
+        ..remove('originLibraryId')
+        ..remove('originPlaylistId');
+    }
+    final payloadText = jsonEncode(payload);
+    final envelope = {
+      'format': BackupArchiveCodec.format,
+      'version': 1,
+      'payload': payloadText,
+      'sha256': sha256.convert(utf8.encode(payloadText)).toString(),
+    };
+    final restored = _codec.decode(utf8.encode(jsonEncode(envelope)));
+    expect(restored.database.restoredIdentityReservations, isEmpty);
+    expect(restored.database.restoredPlaylistTombstones, isEmpty);
+    expect(
+      restored.database.playlists.every(
+        (playlist) =>
+            playlist.originLibraryId == null &&
+            playlist.originPlaylistId == null,
+      ),
+      isTrue,
+    );
+    expect(
+      restored.database.tracks.every((row) => row.track.restoredFrom == null),
+      isTrue,
+    );
+    expect(
+      restored.database.tracks.first.track.sourceType,
+      MusicSourceType.cloud115,
+    );
+    expect(
+      restored.preferences.playbackSession!.position.inMicroseconds,
+      12000123,
+    );
+    expect(jsonDecode(utf8.decode(_codec.encode(restored)))['version'], 2);
+  });
+
+  test(
+    'v2 provenance retains original namespace without granting playback',
+    () {
+      const origin = RestoredTrackOrigin(
+        libraryId: 'fedcba9876543210fedcba9876543210',
+        trackId: 'local:original',
+        sourceType: MusicSourceType.local,
+        wasLocalIdentityPinned: true,
+      );
+      final bytes = _changed((payload) {
+        final track = Map<String, dynamic>.from(
+          payload['database']['tracks'][0] as Map,
+        );
+        track['id'] = backupRestoredTrackId(origin.libraryId, origin.trackId);
+        track['localIdentityPinned'] = false;
+        track['sourceType'] = 'unresolved';
+        track['restoredFrom'] = origin.toJson();
+        payload['database']['tracks'].add(track);
+      });
+      final track = _codec.decode(bytes).database.tracks.last.track;
+      expect(track.restoredFrom, origin);
+      expect(track.needsRelink, isTrue);
+      expect(track.isLocal, isFalse);
+      expect(track.isCloud, isFalse);
+      expect(track.isOffline, isFalse);
+      for (final mutation in [
+        {'localIdentityPinned': true},
+        {'id': 'restore:forged'},
+      ]) {
+        final envelope = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+        final payload =
+            jsonDecode(envelope['payload'] as String) as Map<String, dynamic>;
+        (payload['database']['tracks'].last as Map).addAll(mutation);
+        expect(
+          () => _codec.decode(_wrapPayload(jsonEncode(payload))),
+          throwsA(_failure(BackupArchiveFailure.invalid)),
+        );
+      }
+    },
+  );
+
+  test('v2 rejects missing, inconsistent and ambiguous provenance', () {
+    for (final change in <void Function(Map<String, dynamic>)>[
+      (payload) => payload['database'].remove('restoredIdentityReservations'),
+      (payload) => payload['database'].remove('restoredPlaylistTombstones'),
+      (payload) => payload['database']['tracks'][0].remove('restoredFrom'),
+      (payload) =>
+          payload['database']['tracks'][0]['sourceType'] = 'unresolved',
+      (payload) => payload['database']['tracks'][0]['restoredFrom'] =
+          payload['database']['restoredIdentityReservations'][0],
+      (payload) =>
+          payload['database']['restoredIdentityReservations'][0]['sourceType'] =
+              'cloud115',
+      (payload) =>
+          payload['database']['restoredIdentityReservations'][0]['wasLocalIdentityPinned'] =
+              false,
+      (payload) => payload['database']['restoredIdentityReservations'].add(
+        payload['database']['restoredIdentityReservations'][0],
+      ),
+    ]) {
+      expect(
+        () => _codec.decode(_changed(change)),
+        throwsA(_failure(BackupArchiveFailure.invalid)),
+      );
+    }
+  });
+
+  test(
+    'playlist origins and deletion tombstones have strict portable fields',
+    () {
+      final original = _archive();
+      final restored = _codec.decode(_codec.encode(original));
+      expect(
+        restored.database.playlists.first.originLibraryId,
+        'fedcba9876543210fedcba9876543210',
+      );
+      expect(restored.database.playlists.first.originPlaylistId, 99);
+      expect(
+        restored.database.restoredPlaylistTombstones.single.playlistId,
+        88,
+      );
+      for (final change in <void Function(Map<String, dynamic>)>[
+        (payload) =>
+            payload['database']['playlists'][0]['originPlaylistId'] = null,
+        (payload) =>
+            payload['database']['playlists'][0]['originLibraryId'] = 'invalid',
+        (payload) =>
+            payload['database']['playlists'][0]['originPlaylistId'] = 0,
+        (payload) => payload['database']['restoredPlaylistTombstones'].add(
+          payload['database']['restoredPlaylistTombstones'][0],
+        ),
+        (payload) =>
+            payload['database']['restoredPlaylistTombstones'][0]['libraryId'] =
+                'unknown',
+        (payload) =>
+            payload['database']['restoredPlaylistTombstones'][0]['playlistId'] =
+                -1,
+      ]) {
+        expect(
+          () => _codec.decode(_changed(change)),
+          throwsA(_failure(BackupArchiveFailure.invalid)),
+        );
+      }
+    },
+  );
+
+  test('self-import aliases and deletion intent remain exportable without rebinding', () {
+    final bytes = _changed((payload) {
+      final original = payload['database']['tracks'][0] as Map;
+      final track = Map<String, dynamic>.from(original);
+      track['id'] = backupRestoredTrackId(_origin, original['id'] as String);
+      track['sourceType'] = 'unresolved';
+      track['localIdentityPinned'] = false;
+      track['restoredFrom'] = RestoredTrackOrigin(
+        libraryId: _origin,
+        trackId: original['id'] as String,
+        sourceType: MusicSourceType.cloud115,
+      ).toJson();
+      payload['database']['tracks'].add(track);
+      payload['database']['playlists'][0].addAll({
+        'originLibraryId': _origin,
+        'originPlaylistId': 20,
+      });
+      payload['database']['restoredPlaylistTombstones'][0].addAll({
+        'libraryId': _origin,
+        'playlistId': 20,
+      });
+    });
+    final archive = _codec.decode(bytes);
+    expect(archive.database.tracks.length, 4);
+    expect(archive.database.tracks.first.track.isCloud, isTrue);
+    expect(archive.database.tracks.last.track.needsRelink, isTrue);
+    expect(archive.database.playlists.first.originPlaylistId, 20);
+    expect(archive.database.playlists.last.originPlaylistId, isNull);
+    expect(archive.database.restoredPlaylistTombstones.single.playlistId, 20);
+    expect(_codec.encode(archive), orderedEquals(bytes));
+  });
+
+  test('preference journal uses the strict portable archive contract', () {
+    final original = _archive().preferences;
+    final payload = BackupArchiveCodec.encodePreferences(original);
+    final decoded = BackupArchiveCodec.decodePreferences(payload);
+    expect(BackupArchiveCodec.encodePreferences(decoded), payload);
+    expect(decoded.playbackSession!.position.inMicroseconds, 12000123);
+    final invalid = jsonDecode(payload) as Map<String, dynamic>;
+    invalid['accountId'] = 'not-portable';
+    expect(
+      () => BackupArchiveCodec.decodePreferences(jsonEncode(invalid)),
+      throwsA(_failure(BackupArchiveFailure.invalid)),
+    );
+    expect(
+      () => BackupArchiveCodec.decodePreferences(
+        payload.replaceFirst('"volume":', '"volume":0,"volume":'),
+      ),
+      throwsA(_failure(BackupArchiveFailure.invalid)),
     );
   });
 
@@ -306,7 +531,7 @@ void main() {
     );
   });
 
-  for (final version in [-1, 0, 2, 2147483647]) {
+  for (final version in [-1, 0, 3, 2147483647]) {
     test('unknown version $version is explicit and never guessed', () {
       final envelope = _envelope()..['version'] = version;
       expect(
@@ -352,6 +577,8 @@ void main() {
         value['database']['tracks'].add(value['database']['tracks'][0]),
     'unknown source': (value) =>
         value['database']['tracks'][0]['sourceType'] = 'stream',
+    'nonlocal pinned identity': (value) =>
+        value['database']['tracks'][0]['localIdentityPinned'] = true,
     'mistyped bool': (value) =>
         value['database']['tracks'][0]['metadataLoaded'] = 1,
     'mistyped integer': (value) =>
@@ -458,8 +685,8 @@ void main() {
   test('duplicate and escaped-equivalent JSON keys cannot shadow fields', () {
     final envelope = utf8.decode(_codec.encode(_archive()));
     final duplicateEnvelope = envelope.replaceFirst(
-      '"version":1',
-      '"version":2,"version":1',
+      '"version":2',
+      '"version":1,"version":2',
     );
     expect(
       () => _codec.decode(utf8.encode(duplicateEnvelope)),

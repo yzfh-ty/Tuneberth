@@ -92,7 +92,7 @@ void main() {
       options: OpenDatabaseOptions(singleInstance: false),
     );
     try {
-      expect(await inspected.getVersion(), 5);
+      expect(await inspected.getVersion(), 6);
       expect(await inspected.query('local_library_state'), [
         {'singleton': 1, 'revision': 1, 'roots_json': null},
       ]);

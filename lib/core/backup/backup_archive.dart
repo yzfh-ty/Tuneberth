@@ -12,6 +12,7 @@ import '../../features/playback/domain/playback_session_snapshot.dart';
 import '../../features/playback/domain/replay_gain_settings.dart';
 import '../storage/app_preferences_snapshot.dart';
 import '../storage/music_database_snapshot.dart';
+import 'backup_restore_identity.dart';
 
 /// Logical user data only. A decoded archive does not authorize any media
 /// source, prove cloud-account ownership, or grant access to a saved path.
@@ -56,7 +57,7 @@ final class BackupArchiveException implements Exception {
   String toString() => message;
 }
 
-/// Version 1 is a UTF-8 JSON envelope with exactly four keys: format, version,
+/// Versions 1 and 2 use a UTF-8 JSON envelope with exactly four keys: format, version,
 /// payload and sha256. The payload is a JSON *string*, so its SHA-256 covers the
 /// exact UTF-8 bytes without relying on another implementation's JSON ordering
 /// or number formatting. The checksum detects damage; it is not a signature,
@@ -70,7 +71,7 @@ final class BackupArchiveCodec {
   const BackupArchiveCodec();
 
   static const format = 'tuneberth.backup';
-  static const version = 1;
+  static const version = 2;
   static const maxArchiveBytes = 64 * 1024 * 1024;
   static const maxPayloadBytes = 32 * 1024 * 1024;
   static const maxStringCodeUnits = 1024 * 1024;
@@ -79,6 +80,36 @@ final class BackupArchiveCodec {
   static const maxRoots = 10000;
   static const maxIdentityCodeUnits = 512;
   static const maxJsonDepth = 16;
+  static const maxPreferencesBytes = 8 * 1024 * 1024;
+
+  /// Deterministic portable target stored in the SQLite restore journal. It
+  /// uses the same strict field contract as archives and never contains owner,
+  /// account, output-device, grant or download state.
+  static String encodePreferences(AppPreferencesSnapshot preferences) {
+    try {
+      final value = _writePreferences(preferences);
+      _readPreferences(value);
+      return utf8.decode(_encodeBounded(value, maxPreferencesBytes));
+    } on FormatException {
+      _invalid();
+    } on ArgumentError {
+      _invalid();
+    }
+  }
+
+  static AppPreferencesSnapshot decodePreferences(String value) {
+    try {
+      if (value.length > maxPreferencesBytes ||
+          utf8.encode(value).length > maxPreferencesBytes) {
+        _tooLarge();
+      }
+      return _readPreferences(_parseJson(value));
+    } on FormatException {
+      _invalid();
+    } on ArgumentError {
+      _invalid();
+    }
+  }
 
   Uint8List encode(BackupArchive archive) {
     try {
@@ -110,7 +141,9 @@ final class BackupArchiveCodec {
                 database.playlists.length +
                 database.playlistItems.length +
                 database.history.length +
-                database.reservedIdentityIds.length >
+                database.reservedIdentityIds.length +
+                database.restoredIdentityReservations.length +
+                database.restoredPlaylistTombstones.length >
             maxCollectionRows) {
       _tooLarge();
     }
@@ -136,7 +169,8 @@ final class BackupArchiveCodec {
       if (envelope['format'] != format || envelope['version'] is! int) {
         _invalid();
       }
-      if (envelope['version'] != version) {
+      final archiveVersion = envelope['version'] as int;
+      if (archiveVersion != 1 && archiveVersion != version) {
         throw const BackupArchiveException(
           BackupArchiveFailure.unsupportedVersion,
         );
@@ -151,7 +185,7 @@ final class BackupArchiveCodec {
           BackupArchiveFailure.checksumMismatch,
         );
       }
-      return _readArchive(_parseJson(payload));
+      return _readArchive(_parseJson(payload), archiveVersion: archiveVersion);
     } on FormatException {
       _invalid();
     } on ArgumentError {
@@ -166,7 +200,10 @@ final class BackupArchiveCodec {
     'preferences': _writePreferences(archive.preferences),
   };
 
-  static BackupArchive _readArchive(Object? value) {
+  static BackupArchive _readArchive(
+    Object? value, {
+    int archiveVersion = version,
+  }) {
     final object = _object(value, const {
       'sourceLibraryId',
       'createdAtMillis',
@@ -178,7 +215,10 @@ final class BackupArchiveCodec {
     return BackupArchive(
       sourceLibraryId: sourceLibraryId,
       createdAtMillis: _integer(object['createdAtMillis'], minimum: 0),
-      database: _readDatabase(object['database']),
+      database: _readDatabase(
+        object['database'],
+        archiveVersion: archiveVersion,
+      ),
       preferences: _readPreferences(object['preferences']),
     );
   }
@@ -200,6 +240,8 @@ final class BackupArchiveCodec {
           'name': record.name,
           'createdAtMillis': record.createdAtMillis,
           'updatedAtMillis': record.updatedAtMillis,
+          'originLibraryId': record.originLibraryId,
+          'originPlaylistId': record.originPlaylistId,
         },
     ],
     'playlistItems': [
@@ -221,10 +263,21 @@ final class BackupArchiveCodec {
     ],
     'localRoots': snapshot.localRoots,
     'reservedIdentityIds': snapshot.reservedIdentityIds.toList(),
+    'restoredIdentityReservations': [
+      for (final origin in snapshot.restoredIdentityReservations)
+        origin.toJson(),
+    ],
+    'restoredPlaylistTombstones': [
+      for (final origin in snapshot.restoredPlaylistTombstones)
+        {'libraryId': origin.libraryId, 'playlistId': origin.playlistId},
+    ],
   };
 
-  static MusicDatabaseBackupSnapshot _readDatabase(Object? value) {
-    final object = _object(value, const {
+  static MusicDatabaseBackupSnapshot _readDatabase(
+    Object? value, {
+    required int archiveVersion,
+  }) {
+    final object = _object(value, {
       'catalogRevision',
       'localRevision',
       'tracks',
@@ -234,6 +287,8 @@ final class BackupArchiveCodec {
       'history',
       'localRoots',
       'reservedIdentityIds',
+      if (archiveVersion >= 2) 'restoredIdentityReservations',
+      if (archiveVersion >= 2) 'restoredPlaylistTombstones',
     });
     final rawTracks = _list(object['tracks'], maximum: maxTracks);
     final rawFavorites = _list(object['favorites']);
@@ -241,16 +296,27 @@ final class BackupArchiveCodec {
     final rawItems = _list(object['playlistItems']);
     final rawHistory = _list(object['history']);
     final rawReservations = _list(object['reservedIdentityIds']);
+    final rawRestoredReservations = archiveVersion >= 2
+        ? _list(object['restoredIdentityReservations'])
+        : const <Object?>[];
+    final rawPlaylistTombstones = archiveVersion >= 2
+        ? _list(object['restoredPlaylistTombstones'])
+        : const <Object?>[];
     if (rawTracks.length +
             rawFavorites.length +
             rawPlaylists.length +
             rawItems.length +
             rawHistory.length +
-            rawReservations.length >
+            rawReservations.length +
+            rawRestoredReservations.length +
+            rawPlaylistTombstones.length >
         maxCollectionRows) {
       _tooLarge();
     }
-    final tracks = [for (final raw in rawTracks) _readTrack(raw)];
+    final tracks = [
+      for (final raw in rawTracks)
+        _readTrack(raw, archiveVersion: archiveVersion),
+    ];
     final trackIds = <String>{};
     for (final track in tracks) {
       if (!trackIds.add(track.track.id)) _invalid();
@@ -271,20 +337,53 @@ final class BackupArchiveCodec {
     final playlistIds = <int>{};
     final playlists = <BackupPlaylistRecord>[];
     for (final raw in rawPlaylists) {
-      final row = _object(raw, const {
+      final row = _object(raw, {
         'id',
         'name',
         'createdAtMillis',
         'updatedAtMillis',
+        if (archiveVersion >= 2) ...{'originLibraryId', 'originPlaylistId'},
       });
       final id = _integer(row['id'], minimum: 1);
       if (!playlistIds.add(id)) _invalid();
+      final rawOriginLibrary = row['originLibraryId'];
+      final rawOriginPlaylist = row['originPlaylistId'];
+      if ((rawOriginLibrary == null) != (rawOriginPlaylist == null)) _invalid();
+      final originLibraryId = rawOriginLibrary == null
+          ? null
+          : _string(rawOriginLibrary, maximum: 32);
+      final originPlaylistId = rawOriginPlaylist == null
+          ? null
+          : _integer(rawOriginPlaylist, minimum: 1);
+      if (originLibraryId != null &&
+          !RegExp(r'^[0-9a-f]{32}$').hasMatch(originLibraryId)) {
+        _invalid();
+      }
       playlists.add(
         BackupPlaylistRecord(
           id: id,
           name: _string(row['name']),
           createdAtMillis: _integer(row['createdAtMillis']),
           updatedAtMillis: _integer(row['updatedAtMillis']),
+          originLibraryId: originLibraryId,
+          originPlaylistId: originPlaylistId,
+        ),
+      );
+    }
+    final playlistTombstones = <BackupPlaylistOriginTombstone>[];
+    final playlistTombstoneKeys = <(String, int)>{};
+    for (final raw in rawPlaylistTombstones) {
+      final row = _object(raw, const {'libraryId', 'playlistId'});
+      final libraryId = _string(row['libraryId'], maximum: 32);
+      final playlistId = _integer(row['playlistId'], minimum: 1);
+      if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(libraryId) ||
+          !playlistTombstoneKeys.add((libraryId, playlistId))) {
+        _invalid();
+      }
+      playlistTombstones.add(
+        BackupPlaylistOriginTombstone(
+          libraryId: libraryId,
+          playlistId: playlistId,
         ),
       );
     }
@@ -331,6 +430,17 @@ final class BackupArchiveCodec {
     for (final raw in rawReservations) {
       if (!reservations.add(_identity(raw))) _invalid();
     }
+    final restoredReservations = <RestoredTrackOrigin>[];
+    final restoredKeys = <(String, String)>{};
+    for (final raw in rawRestoredReservations) {
+      final origin = RestoredTrackOrigin.fromJson(raw);
+      if (origin.sourceType != MusicSourceType.local ||
+          !origin.wasLocalIdentityPinned ||
+          !restoredKeys.add((origin.libraryId, origin.trackId))) {
+        _invalid();
+      }
+      restoredReservations.add(origin);
+    }
     final roots = object['localRoots'];
     return MusicDatabaseBackupSnapshot(
       catalogRevision: _integer(object['catalogRevision'], minimum: 0),
@@ -344,6 +454,8 @@ final class BackupArchiveCodec {
           ? null
           : [for (final raw in _list(roots, maximum: maxRoots)) _string(raw)],
       reservedIdentityIds: reservations,
+      restoredIdentityReservations: restoredReservations,
+      restoredPlaylistTombstones: playlistTombstones,
     );
   }
 
@@ -380,12 +492,16 @@ final class BackupArchiveCodec {
       'metadataLoaded': track.metadataLoaded,
       'isTemporary': track.isTemporary,
       'localIdentityPinned': track.localIdentityPinned,
+      'restoredFrom': track.restoredFrom?.toJson(),
       'updatedAtMillis': record.updatedAtMillis,
     };
   }
 
-  static BackupTrackRecord _readTrack(Object? value) {
-    final object = _object(value, const {
+  static BackupTrackRecord _readTrack(
+    Object? value, {
+    required int archiveVersion,
+  }) {
+    final object = _object(value, {
       'id',
       'sourceId',
       'sourceType',
@@ -416,6 +532,7 @@ final class BackupArchiveCodec {
       'metadataLoaded',
       'isTemporary',
       'localIdentityPinned',
+      if (archiveVersion >= 2) 'restoredFrom',
       'updatedAtMillis',
     });
     final artworkText = object['artwork'];
@@ -426,11 +543,31 @@ final class BackupArchiveCodec {
       if (artwork == null || artwork.toString() != text) _invalid();
     }
     final durationValue = object['durationMicroseconds'];
+    final sourceType = _enum(object['sourceType'], MusicSourceType.values);
+    final restoredFrom = object['restoredFrom'] == null
+        ? null
+        : RestoredTrackOrigin.fromJson(object['restoredFrom']);
+    final id = _identity(object['id']);
+    final localIdentityPinned = _boolean(object['localIdentityPinned']);
+    if (localIdentityPinned && sourceType != MusicSourceType.local) _invalid();
+    if ((sourceType == MusicSourceType.unresolved) != (restoredFrom != null) ||
+        (archiveVersion == 1 && sourceType == MusicSourceType.unresolved)) {
+      _invalid();
+    }
+    if (restoredFrom != null &&
+        (localIdentityPinned ||
+            id !=
+                backupRestoredTrackId(
+                  restoredFrom.libraryId,
+                  restoredFrom.trackId,
+                ))) {
+      _invalid();
+    }
     return BackupTrackRecord(
       track: MusicTrack(
-        id: _identity(object['id']),
+        id: id,
         sourceId: _string(object['sourceId']),
-        sourceType: _enum(object['sourceType'], MusicSourceType.values),
+        sourceType: sourceType,
         title: _string(object['title']),
         artist: _string(object['artist']),
         album: _string(object['album']),
@@ -457,7 +594,8 @@ final class BackupArchiveCodec {
         coverPath: _string(object['coverPath']),
         metadataLoaded: _boolean(object['metadataLoaded']),
         isTemporary: _boolean(object['isTemporary']),
-        localIdentityPinned: _boolean(object['localIdentityPinned']),
+        localIdentityPinned: localIdentityPinned,
+        restoredFrom: restoredFrom,
       ),
       updatedAtMillis: _integer(object['updatedAtMillis']),
     );

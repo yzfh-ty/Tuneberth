@@ -259,7 +259,9 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
       artist: track.displayArtist,
       album: track.displayAlbum,
       duration: track.duration,
-      artUri: track.coverPath.trim().isNotEmpty
+      artUri: track.needsRelink
+          ? null
+          : track.coverPath.trim().isNotEmpty
           ? Uri.file(track.coverPath)
           : track.artwork,
       extras: {

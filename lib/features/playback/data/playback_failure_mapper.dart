@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../../../core/network/open115_exception.dart';
 import '../../library/data/android_saf_library.dart';
+import '../../library/domain/music_track.dart';
 import '../../offline/domain/offline_downloads.dart';
 import '../domain/equalizer_settings.dart';
 import '../domain/playback_failure.dart';
@@ -18,6 +19,13 @@ PlaybackFailure classifyPlaybackFailure(
   bool isOffline = false,
   bool isContentUri = false,
 }) {
+  if (error is UnresolvedMediaSourceException) {
+    return const PlaybackFailure(
+      kind: PlaybackFailureKind.permission,
+      title: '歌曲待重新关联',
+      message: '歌曲信息已保留，请先重新关联音乐来源后播放。',
+    );
+  }
   final mayRefreshSource = isCloud && !isOffline && !isContentUri;
   if (error is OfflineDownloadsUnavailableException) {
     return const PlaybackFailure(

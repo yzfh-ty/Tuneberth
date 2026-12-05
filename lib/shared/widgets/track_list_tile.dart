@@ -124,7 +124,9 @@ class TrackListTile extends StatelessWidget {
                     Row(
                       children: [
                         _SourceChip(
-                          label: track.isOffline
+                          label: track.needsRelink
+                              ? '待重新关联'
+                              : track.isOffline
                               ? '离线'
                               : track.isCloud
                               ? '115'
@@ -207,7 +209,7 @@ class TrackListTile extends StatelessWidget {
                       value: 'playlist',
                       child: Text('添加到歌单'),
                     ),
-                    if (downloadLabel != null)
+                    if (downloadLabel != null && !track.needsRelink)
                       PopupMenuItem(
                         value: 'download',
                         enabled: onDownload != null,

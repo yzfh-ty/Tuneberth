@@ -440,6 +440,7 @@ class _LibraryPageState extends State<LibraryPage> {
       LibrarySourceFilter.all => '全部来源',
       LibrarySourceFilter.cloud115 => '115 网盘',
       LibrarySourceFilter.local => '本地',
+      LibrarySourceFilter.unresolved => '待重新关联',
     };
   }
 

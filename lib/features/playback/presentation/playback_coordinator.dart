@@ -2200,6 +2200,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     MusicTrack track, {
     required bool forceRefresh,
   }) async {
+    if (track.needsRelink) throw const UnresolvedMediaSourceException();
     if (track.isOffline || (track.isCloud && !forceRefresh)) {
       final downloads = _offlineDownloads;
       if (track.isOffline &&

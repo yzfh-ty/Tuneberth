@@ -11,7 +11,11 @@ import '../../features/library/domain/music_track.dart';
 import '../../features/library/domain/library_catalog_snapshot.dart';
 import '../../features/library/domain/local_folder_relocation.dart';
 import '../../features/library/data/local_path_identity.dart';
+import '../backup/backup_restore_identity.dart';
+import 'music_database_restore.dart';
 import 'music_database_snapshot.dart';
+
+part 'music_database_restore_store.dart';
 
 /// SQLite storage for library tracks, favorites, playlists, and play history.
 ///
@@ -62,7 +66,7 @@ class MusicDatabase {
         final db = await factory.openDatabase(
           path,
           options: OpenDatabaseOptions(
-            version: 5,
+            version: 6,
             // Native sqflite shares database IDs across engines by default,
             // but does not reference-count their closes. Each owner closes
             // only its own connection after draining its operations.
@@ -157,6 +161,7 @@ class MusicDatabase {
         track_number INTEGER NOT NULL DEFAULT 0,
         disc_number INTEGER NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
+        duration_micros INTEGER,
         artwork_uri TEXT NOT NULL DEFAULT '',
         file_name TEXT NOT NULL DEFAULT '',
         extension TEXT NOT NULL DEFAULT '',
@@ -174,6 +179,7 @@ class MusicDatabase {
         cover_path TEXT NOT NULL DEFAULT '',
         metadata_loaded INTEGER NOT NULL DEFAULT 0,
         local_identity_pinned INTEGER NOT NULL DEFAULT 0,
+        restored_origin_json TEXT,
         updated_at INTEGER NOT NULL
       )
     ''');
@@ -216,6 +222,7 @@ class MusicDatabase {
     await _createLocalIdentityState(db);
     await _createCatalogState(db);
     await _createBackupOrigin(db);
+    await _createBackupRestoreState(db);
   }
 
   static Future<void> _createBackupOrigin(Database db) async {
@@ -328,21 +335,32 @@ class MusicDatabase {
     if (oldVersion < 5) {
       await _createBackupOrigin(db);
     }
+    if (oldVersion < 6) {
+      await db.execute(
+        'ALTER TABLE music_track ADD COLUMN restored_origin_json TEXT',
+      );
+      await db.execute(
+        'ALTER TABLE music_track ADD COLUMN duration_micros INTEGER',
+      );
+      // Null preserves the legacy millisecond decoder without rewriting rows
+      // or advancing the catalog revision during schema-only migration.
+      await _createBackupRestoreState(db);
+    }
   }
 
   static const _upsertTrackSql = '''
     INSERT INTO music_track (
       id, source_id, source_type, title, artist, album, album_artist, genre,
-      year, track_number, disc_number, duration_ms, artwork_uri, file_name,
+      year, track_number, disc_number, duration_ms, duration_micros, artwork_uri, file_name,
       extension, file_size, sha1, pick_code, parent_id, file_path, modified_at, file_modified_micros,
       bitrate, sample_rate, channels, lyrics, cover_path, metadata_loaded,
-      local_identity_pinned, updated_at
+      local_identity_pinned, restored_origin_json, updated_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?,
-      ?, ?
+      ?, ?, ?
     )
     ON CONFLICT(id) DO UPDATE SET
       source_id = excluded.source_id,
@@ -356,6 +374,7 @@ class MusicDatabase {
       track_number = excluded.track_number,
       disc_number = excluded.disc_number,
       duration_ms = excluded.duration_ms,
+      duration_micros = excluded.duration_micros,
       artwork_uri = excluded.artwork_uri,
       file_name = excluded.file_name,
       extension = excluded.extension,
@@ -373,11 +392,13 @@ class MusicDatabase {
       cover_path = excluded.cover_path,
       metadata_loaded = excluded.metadata_loaded,
       local_identity_pinned = excluded.local_identity_pinned,
+      restored_origin_json = excluded.restored_origin_json,
       updated_at = excluded.updated_at
   ''';
 
   Future<void> upsertTracks(List<MusicTrack> tracks) async {
     if (tracks.isEmpty) return;
+    _validateTrackOrigins(tracks);
     final now = DateTime.now().millisecondsSinceEpoch;
     await _transaction((txn) async {
       await _validatePinnedIdentities(txn, tracks);
@@ -551,6 +572,7 @@ class MusicDatabase {
           'track_number': enriched.trackNumber,
           'disc_number': enriched.discNumber,
           'duration_ms': enriched.duration?.inMilliseconds ?? 0,
+          'duration_micros': enriched.duration?.inMicroseconds,
           'artwork_uri': enriched.artwork?.toString() ?? '',
           'bitrate': enriched.bitrate,
           'sample_rate': enriched.sampleRate,
@@ -591,6 +613,7 @@ class MusicDatabase {
     List<String>? localRoots,
     bool relocatePinnedIdentities = false,
   }) async {
+    _validateTrackOrigins(tracks);
     if (tracks.any((track) => track.sourceType != sourceType)) {
       throw ArgumentError(
         'Every synchronized track must belong to the selected source.',
@@ -654,7 +677,10 @@ class MusicDatabase {
           'music_track',
           columns: ['id', 'source_type', 'file_path'],
         )) {
-          if (row['source_type'] == MusicSourceType.cloud115.name) continue;
+          if (row['source_type'] == MusicSourceType.cloud115.name ||
+              row['source_type'] == MusicSourceType.unresolved.name) {
+            continue;
+          }
           final path = row['file_path'] as String;
           if (path.isEmpty || path.startsWith('content://')) continue;
           occupied[LocalPathIdentity.normalize(p.normalize(p.absolute(path)))] =
@@ -844,7 +870,11 @@ class MusicDatabase {
       final localState = localStates.single;
       final tracks = await txn.query('music_track', orderBy: 'id ASC');
       final favorites = await txn.query('favorite', orderBy: 'track_id ASC');
-      final playlists = await txn.query('playlist', orderBy: 'id ASC');
+      final playlists = await txn.rawQuery('''
+        SELECT p.*, o.origin_library_id, o.origin_playlist_id FROM playlist p
+        LEFT JOIN backup_playlist_origin o ON o.playlist_id = p.id
+        ORDER BY p.id ASC
+      ''');
       final playlistItems = await txn.query(
         'playlist_item',
         orderBy: 'playlist_id ASC, position ASC, track_id ASC',
@@ -853,6 +883,15 @@ class MusicDatabase {
       final reservations = await txn.query(
         'local_identity_reservation',
         orderBy: 'track_id ASC',
+      );
+      final restoredReservations = await txn.query(
+        'restored_identity_reservation',
+        orderBy: 'origin_library_id ASC, origin_track_id ASC',
+      );
+      final playlistTombstones = await txn.query(
+        'backup_playlist_origin',
+        where: 'playlist_id IS NULL',
+        orderBy: 'origin_library_id ASC, origin_playlist_id ASC',
       );
       return (
         catalogRevision: catalogRevision,
@@ -863,6 +902,8 @@ class MusicDatabase {
         playlistItems: playlistItems,
         history: history,
         reservations: reservations,
+        restoredReservations: restoredReservations,
+        playlistTombstones: playlistTombstones,
       );
     }, exclusive: false);
     // Build/copy immutable values after releasing the SQLite transaction.
@@ -890,6 +931,8 @@ class MusicDatabase {
             name: _backupText(row, 'name'),
             createdAtMillis: _backupInteger(row, 'created_at'),
             updatedAtMillis: _backupInteger(row, 'updated_at'),
+            originLibraryId: row['origin_library_id'] as String?,
+            originPlaylistId: row['origin_playlist_id'] as int?,
           ),
       ],
       playlistItems: [
@@ -912,6 +955,17 @@ class MusicDatabase {
       localRoots: _backupRoots(data.localState['roots_json']),
       reservedIdentityIds: [
         for (final row in data.reservations) _backupText(row, 'track_id'),
+      ],
+      restoredIdentityReservations: [
+        for (final row in data.restoredReservations)
+          RestoredTrackOrigin.decode(_backupText(row, 'origin_json')),
+      ],
+      restoredPlaylistTombstones: [
+        for (final row in data.playlistTombstones)
+          BackupPlaylistOriginTombstone(
+            libraryId: _backupText(row, 'origin_library_id'),
+            playlistId: _backupInteger(row, 'origin_playlist_id'),
+          ),
       ],
     );
   }
@@ -1004,6 +1058,16 @@ class MusicDatabase {
     if (Duration(milliseconds: durationMs).inMilliseconds != durationMs) {
       throw _invalidBackupData();
     }
+    final durationMicros = row['duration_micros'];
+    if (durationMicros != null &&
+        (durationMicros is! int ||
+            durationMicros < 0 ||
+            Duration(microseconds: durationMicros).inMicroseconds !=
+                durationMicros ||
+            Duration(microseconds: durationMicros).inMilliseconds !=
+                durationMs)) {
+      throw _invalidBackupData();
+    }
     for (final column in const ['metadata_loaded', 'local_identity_pinned']) {
       final flag = _backupInteger(row, column);
       if (flag != 0 && flag != 1) throw _invalidBackupData();
@@ -1014,6 +1078,18 @@ class MusicDatabase {
       if (artwork == null || artwork.toString() != rawArtwork) {
         throw _invalidBackupData();
       }
+    }
+    final originValue = row['restored_origin_json'];
+    if (originValue != null && originValue is! String) {
+      throw _invalidBackupData();
+    }
+    RestoredTrackOrigin? origin;
+    if (originValue != null) {
+      origin = RestoredTrackOrigin.decode(originValue as String);
+    }
+    if ((source == MusicSourceType.unresolved.name) != (origin != null) ||
+        (origin != null && row['local_identity_pinned'] != 0)) {
+      throw _invalidBackupData();
     }
     return _trackFromRow(row);
   }
@@ -1380,6 +1456,7 @@ class MusicDatabase {
     track.trackNumber,
     track.discNumber,
     track.duration?.inMilliseconds ?? 0,
+    track.duration?.inMicroseconds,
     track.artwork?.toString() ?? '',
     track.fileName,
     track.extension,
@@ -1397,6 +1474,7 @@ class MusicDatabase {
     track.coverPath,
     track.metadataLoaded ? 1 : 0,
     track.localIdentityPinned ? 1 : 0,
+    track.restoredFrom?.encode(),
     now,
   ];
 
@@ -1408,6 +1486,7 @@ class MusicDatabase {
     );
     final durationMs = row['duration_ms'] as int? ?? 0;
     final artworkRaw = row['artwork_uri'] as String? ?? '';
+    final durationMicros = row['duration_micros'];
     return MusicTrack(
       id: row['id'] as String,
       sourceId: row['source_id'] as String? ?? '',
@@ -1420,7 +1499,11 @@ class MusicDatabase {
       year: row['year'] as int? ?? 0,
       trackNumber: row['track_number'] as int? ?? 0,
       discNumber: row['disc_number'] as int? ?? 0,
-      duration: durationMs > 0 ? Duration(milliseconds: durationMs) : null,
+      duration: durationMicros is int && durationMicros >= 0
+          ? Duration(microseconds: durationMicros)
+          : durationMs > 0
+          ? Duration(milliseconds: durationMs)
+          : null,
       artwork: artworkRaw.isNotEmpty ? Uri.tryParse(artworkRaw) : null,
       fileName: row['file_name'] as String? ?? '',
       extension: row['extension'] as String? ?? '',
@@ -1438,6 +1521,9 @@ class MusicDatabase {
       coverPath: row['cover_path'] as String? ?? '',
       metadataLoaded: (row['metadata_loaded'] as int? ?? 0) == 1,
       localIdentityPinned: (row['local_identity_pinned'] as int? ?? 0) == 1,
+      restoredFrom: RestoredTrackOrigin.tryDecode(
+        row['restored_origin_json'] as String?,
+      ),
     );
   }
 }

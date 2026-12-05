@@ -86,6 +86,26 @@ void main() {
       await previous.close();
       connections.remove(previous);
       final old = await raw();
+      // Reconstruct the previous schema, rather than only lowering its
+      // user_version while leaving newer columns and triggers installed.
+      final fences = await old.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_%'",
+      );
+      for (final row in fences) {
+        await old.execute('DROP TRIGGER ${row['name']}');
+      }
+      for (final table in [
+        'backup_restore_pending',
+        'backup_restore_receipt',
+        'backup_playlist_origin',
+        'restored_identity_reservation',
+      ]) {
+        await old.execute('DROP TABLE $table');
+      }
+      await old.execute(
+        'ALTER TABLE music_track DROP COLUMN restored_origin_json',
+      );
+      await old.execute('ALTER TABLE music_track DROP COLUMN duration_micros');
       await old.execute('DROP TABLE backup_origin');
       await old.execute('PRAGMA user_version = 4');
       await old.close();
@@ -102,7 +122,7 @@ void main() {
       expect(await (await open()).getBackupLibraryId(), id);
       expect(
         (await (await raw()).rawQuery('PRAGMA user_version')).single.values,
-        [5],
+        [6],
       );
     },
   );

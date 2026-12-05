@@ -1,5 +1,6 @@
 import '../../features/library/domain/music_track.dart';
 import '../../features/playback/domain/playback_source.dart';
+import '../backup/backup_restore_identity.dart';
 import '../network/open115_models.dart';
 import 'owner_rpc.dart';
 
@@ -93,6 +94,7 @@ abstract final class OwnerModelCodec {
     'metadataLoaded',
     'isTemporary',
     'localIdentityPinned',
+    'restoredFrom',
   };
 
   static Map<String, Object?> track(MusicTrack value) {
@@ -127,6 +129,7 @@ abstract final class OwnerModelCodec {
       'metadataLoaded': value.metadataLoaded,
       'isTemporary': value.isTemporary,
       'localIdentityPinned': value.localIdentityPinned,
+      'restoredFrom': value.restoredFrom?.toJson(),
     };
     readTrack(result);
     return result;
@@ -140,6 +143,31 @@ abstract final class OwnerModelCodec {
         .where((item) => item.name == typeName)
         .firstOrNull;
     if (sourceType == null) throw const OwnerProtocolException();
+    final RestoredTrackOrigin? restoredFrom;
+    try {
+      restoredFrom = map['restoredFrom'] == null
+          ? null
+          : RestoredTrackOrigin.fromJson(map['restoredFrom']);
+    } on FormatException {
+      throw const OwnerProtocolException();
+    }
+    if ((sourceType == MusicSourceType.unresolved) != (restoredFrom != null)) {
+      throw const OwnerProtocolException();
+    }
+    final id = _identity(map, 'id');
+    final localIdentityPinned = boolean(map, 'localIdentityPinned');
+    if (localIdentityPinned && sourceType != MusicSourceType.local) {
+      throw const OwnerProtocolException();
+    }
+    if (restoredFrom != null &&
+        (localIdentityPinned ||
+            id !=
+                backupRestoredTrackId(
+                  restoredFrom.libraryId,
+                  restoredFrom.trackId,
+                ))) {
+      throw const OwnerProtocolException();
+    }
     final duration = map['durationMicros'] == null
         ? null
         : Duration(microseconds: integer(map, 'durationMicros'));
@@ -147,7 +175,7 @@ abstract final class OwnerModelCodec {
         ? null
         : _uri(text(map, 'artwork', maxLength: 32 * 1024));
     return MusicTrack(
-      id: _identity(map, 'id'),
+      id: id,
       sourceId: text(map, 'sourceId', maxLength: 32 * 1024),
       sourceType: sourceType,
       title: text(map, 'title'),
@@ -176,7 +204,8 @@ abstract final class OwnerModelCodec {
       coverPath: text(map, 'coverPath', maxLength: 32 * 1024),
       metadataLoaded: boolean(map, 'metadataLoaded'),
       isTemporary: boolean(map, 'isTemporary'),
-      localIdentityPinned: boolean(map, 'localIdentityPinned'),
+      localIdentityPinned: localIdentityPinned,
+      restoredFrom: restoredFrom,
     );
   }
 

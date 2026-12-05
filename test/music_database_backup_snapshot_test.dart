@@ -153,6 +153,7 @@ void main() {
       await database.upsertTracks([_track(0)]);
       await raw.update('music_track', {
         'duration_ms': 0,
+        'duration_micros': null,
         'artwork_uri': '',
         'metadata_loaded': 0,
         'local_identity_pinned': 0,

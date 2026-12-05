@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tuneberth/core/backup/backup_restore_identity.dart';
 import 'package:tuneberth/core/network/open115_models.dart';
 import 'package:tuneberth/core/owner/owner_model_codec.dart';
 import 'package:tuneberth/core/owner/owner_rpc.dart';
@@ -36,7 +37,7 @@ const _track = MusicTrack(
   coverPath: '/cache/42.png',
   metadataLoaded: true,
   isTemporary: true,
-  localIdentityPinned: true,
+  localIdentityPinned: false,
 );
 
 Map<String, Object?> _json(Object value) =>
@@ -48,6 +49,8 @@ void main() {
     () {
       final original = _track.copyWith(
         artwork: Uri.https('covers.test', '/夜航.png'),
+        sourceType: MusicSourceType.local,
+        localIdentityPinned: true,
       );
       final encoded = OwnerModelCodec.track(original);
       final decoded = OwnerModelCodec.readTrack(_json(encoded));
@@ -63,7 +66,22 @@ void main() {
     for (final type in MusicSourceType.values) {
       final encoded = OwnerModelCodec.track(
         _track.copyWith(
+          id: type == MusicSourceType.unresolved
+              ? backupRestoredTrackId(
+                  '0123456789abcdef0123456789abcdef',
+                  'old:42',
+                )
+              : null,
           sourceType: type,
+          localIdentityPinned: type == MusicSourceType.local,
+          restoredFrom: type == MusicSourceType.unresolved
+              ? const RestoredTrackOrigin(
+                  libraryId: '0123456789abcdef0123456789abcdef',
+                  trackId: 'old:42',
+                  sourceType: MusicSourceType.local,
+                  wasLocalIdentityPinned: true,
+                )
+              : null,
           clearDuration: true,
           clearArtwork: true,
         ),
@@ -72,6 +90,59 @@ void main() {
       expect(decoded.duration, isNull);
       expect(decoded.artwork, isNull);
       expect(decoded.sourceType, type);
+      expect(decoded.needsRelink, type == MusicSourceType.unresolved);
+    }
+  });
+
+  test('track restoration provenance is strict and cannot authorize media', () {
+    final encoded = OwnerModelCodec.track(_track);
+    const origin = RestoredTrackOrigin(
+      libraryId: '0123456789abcdef0123456789abcdef',
+      trackId: 'old:42',
+      sourceType: MusicSourceType.local,
+      wasLocalIdentityPinned: true,
+    );
+    for (final mutation in [
+      {...encoded, 'sourceType': 'unresolved'},
+      {...encoded, 'restoredFrom': origin.toJson()},
+      {
+        ...encoded,
+        'sourceType': 'unresolved',
+        'restoredFrom': {...origin.toJson(), 'extra': 'ignored?'},
+      },
+      {
+        ...encoded,
+        'sourceType': 'unresolved',
+        'restoredFrom': {...origin.toJson(), 'sourceType': 'unresolved'},
+      },
+    ]) {
+      expect(
+        () => OwnerModelCodec.readTrack(mutation),
+        throwsA(isA<OwnerProtocolException>()),
+      );
+    }
+    final restored = OwnerModelCodec.readTrack({
+      ...encoded,
+      'id': backupRestoredTrackId(origin.libraryId, origin.trackId),
+      'localIdentityPinned': false,
+      'sourceType': 'unresolved',
+      'restoredFrom': origin.toJson(),
+    });
+    expect(restored.restoredFrom, origin);
+    expect(restored.isCloud, isFalse);
+    expect(restored.isLocal, isFalse);
+    expect(restored.isOffline, isFalse);
+    for (final change in [
+      {'localIdentityPinned': true},
+      {'id': 'restore:forged'},
+    ]) {
+      expect(
+        () => OwnerModelCodec.readTrack({
+          ...OwnerModelCodec.track(restored),
+          ...change,
+        }),
+        throwsA(isA<OwnerProtocolException>()),
+      );
     }
   });
 
@@ -152,6 +223,7 @@ void main() {
       'fileModifiedMicros': -1,
       'durationMicros': OwnerModelCodec.maximumInteger + 1,
       'sourceType': 'unknown',
+      'localIdentityPinned': true,
       'metadataLoaded': 1,
       'id': '',
     }.entries) {

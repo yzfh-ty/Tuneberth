@@ -66,6 +66,40 @@ void _expectLinked(LibraryCatalogSnapshot snapshot) {
   }
 }
 
+Future<void> _removeVersionSixRestoreSchema(DatabaseExecutor db) async {
+  final fences = await db.rawQuery(
+    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_%'",
+  );
+  expect(fences, hasLength(27));
+  for (final fence in fences) {
+    final name = (fence['name'] as String).replaceAll('"', '""');
+    await db.execute('DROP TRIGGER "$name"');
+  }
+  for (final table in [
+    'backup_restore_pending',
+    'backup_restore_receipt',
+    'backup_playlist_origin',
+    'restored_identity_reservation',
+  ]) {
+    await db.execute('DROP TABLE $table');
+  }
+  await db.execute('ALTER TABLE music_track DROP COLUMN restored_origin_json');
+  await db.execute('ALTER TABLE music_track DROP COLUMN duration_micros');
+}
+
+Map<String, Object?> _withoutRestoreColumns(Map<String, Object?> rows) => {
+  ...rows,
+  'music_track': [
+    for (final row in rows['music_track']! as List<Map<String, Object?>>)
+      {
+        for (final entry in row.entries)
+          if (entry.key != 'restored_origin_json' &&
+              entry.key != 'duration_micros')
+            entry.key: entry.value,
+      },
+  ],
+};
+
 /// Only synchronous registration is used by a catalog reload. Any accidental
 /// cloud request fails here; this suite exercises real SQLite, not 115.
 final class _CatalogGateway implements Cloud115Gateway {
@@ -172,7 +206,7 @@ void main() {
 
   for (final versionThree in [false, true]) {
     test(
-      'simultaneous independent opens establish schema five on ${versionThree ? 'a version three' : 'an empty'} file',
+      'simultaneous independent opens establish schema six on ${versionThree ? 'a version three' : 'an empty'} file',
       () async {
         final savedTrack = _track('parallel-migration');
         Map<String, Object?>? preservedRows;
@@ -197,6 +231,7 @@ void main() {
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
           );
           await old.transaction((txn) async {
+            await _removeVersionSixRestoreSchema(txn);
             for (final trigger in triggers) {
               final name = (trigger['name'] as String).replaceAll('"', '""');
               await txn.execute('DROP TRIGGER "$name"');
@@ -215,7 +250,7 @@ void main() {
         first = opened[0];
         second = opened[1];
         final raw = await rawConnection();
-        expect(await raw.getVersion(), 5);
+        expect(await raw.getVersion(), 6);
         final origin = await first.getBackupLibraryId();
         expect(origin, matches(RegExp(r'^[0-9a-f]{32}$')));
         expect(await second.getBackupLibraryId(), origin);
@@ -570,6 +605,7 @@ void main() {
       );
       expect(triggers, hasLength(15));
       await raw.transaction((txn) async {
+        await _removeVersionSixRestoreSchema(txn);
         for (final trigger in triggers) {
           final name = (trigger['name'] as String).replaceAll('"', '""');
           await txn.execute('DROP TRIGGER "$name"');
@@ -579,13 +615,13 @@ void main() {
         await txn.execute('PRAGMA user_version = 3');
       });
       expect(await raw.getVersion(), 3);
-      expect(await allRows(raw), beforeRows);
+      expect(await allRows(raw), _withoutRestoreColumns(beforeRows));
       await raw.close();
       rawConnections.remove(raw);
       first = await openConnection();
       second = await openConnection();
       final inspect = await rawConnection();
-      expect(await inspect.getVersion(), 5);
+      expect(await inspect.getVersion(), 6);
       expect(
         (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
         'wal',

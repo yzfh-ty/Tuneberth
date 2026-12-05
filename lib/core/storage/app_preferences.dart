@@ -124,20 +124,132 @@ class AppPreferences {
     Future<T> Function(AppPreferencesSnapshot snapshot) capture,
   ) => _serialized(() async {
     await _reload();
-    final snapshot = AppPreferencesSnapshot(
-      themeMode: themeMode,
-      volume: volume,
-      muted: muted,
-      playbackMode: playbackMode,
-      playbackRate: playbackRate,
-      equalizer: equalizer,
-      replayGain: replayGain,
-      crossfade: crossfade,
-      lyricOffsetsMs: _readLyricOffsets(),
-      playbackSession: playbackSession,
-    );
-    return capture(snapshot);
+    return capture(_snapshot());
   });
+
+  AppPreferencesSnapshot _snapshot() => AppPreferencesSnapshot(
+    themeMode: themeMode,
+    volume: volume,
+    muted: muted,
+    playbackMode: playbackMode,
+    playbackRate: playbackRate,
+    equalizer: equalizer,
+    replayGain: replayGain,
+    crossfade: crossfade,
+    lyricOffsetsMs: _readLyricOffsets(),
+    playbackSession: playbackSession,
+  );
+
+  /// Reserves one shared queue slot for the restore's database CAS/commit and
+  /// deterministic preference application. The callback must not await public
+  /// queued preference operations; use [AppPreferencesRestoreAccess] instead.
+  ///
+  /// A failed multi-key application may have confirmed earlier keys. The
+  /// caller's durable restore journal must retain the target and recover it
+  /// before exposing ordinary application controllers or settings again.
+  Future<T> withRestoreAccess<T>(
+    Future<T> Function(AppPreferencesRestoreAccess access) restore,
+  ) => _serialized(() async {
+    await _reload();
+    final access = AppPreferencesRestoreAccess._(this);
+    try {
+      final result = await restore(access);
+      await access._finish();
+      return result;
+    } catch (_) {
+      try {
+        await access._finish();
+      } catch (_) {
+        // Preserve the original callback/write failure while still draining an
+        // accepted application before releasing the shared queue slot.
+      }
+      rethrow;
+    }
+  });
+
+  /// Applies final values, never toggle/append/increment commands. Repeating
+  /// the same journal target is safe, but no failed attempt is auto-replayed.
+  Future<void> applySnapshot(AppPreferencesSnapshot snapshot) =>
+      withRestoreAccess((access) => access.apply(snapshot));
+
+  static Map<String, Object?> _restoreValues(AppPreferencesSnapshot snapshot) {
+    try {
+      bool validIdentity(String id) =>
+          id.isNotEmpty &&
+          id.length <= 512 &&
+          utf8.decode(utf8.encode(id)) == id;
+      if (!snapshot.volume.isFinite ||
+          snapshot.volume < 0 ||
+          snapshot.volume > 1 ||
+          !_playbackModes.contains(snapshot.playbackMode)) {
+        throw const FormatException();
+      }
+      PlaybackRates.validate(snapshot.playbackRate);
+      snapshot.crossfade.validate();
+      final offsets = snapshot.lyricOffsetsMs;
+      if (offsets.length > 2000 ||
+          offsets.entries.any(
+            (entry) =>
+                !validIdentity(entry.key) ||
+                entry.value < -30000 ||
+                entry.value > 30000,
+          )) {
+        throw const FormatException();
+      }
+      final encodedOffsets = jsonEncode(offsets);
+      // The existing getter bounds UTF-16 code units; enforce both this and
+      // encoded bytes before writing so a valid target cannot be truncated.
+      if (encodedOffsets.length > 512 * 1024 ||
+          utf8.encode(encodedOffsets).length > 512 * 1024) {
+        throw const FormatException();
+      }
+      final session = snapshot.playbackSession;
+      if (session != null &&
+          (session.queueIds.length > 10000 ||
+              session.nextUpIds.length > 10000 ||
+              (session.shuffle?.historyIds.length ?? 0) > 10000 ||
+              (session.shuffle?.remainingIds.length ?? 0) > 10000 ||
+              !session.queueIds.every(validIdentity) ||
+              !session.nextUpIds.every(validIdentity) ||
+              !(session.shuffle?.historyIds.every(validIdentity) ?? true) ||
+              !(session.shuffle?.remainingIds.every(validIdentity) ?? true))) {
+        throw const FormatException();
+      }
+      final encodedSession = session?.encode();
+      if (session != null) {
+        if (PlaybackSessionSnapshot.tryDecode(encodedSession) == null) {
+          throw const FormatException();
+        }
+      }
+      return {
+        _keyThemeMode: snapshot.themeMode.name,
+        _keyVolume: snapshot.volume,
+        _keyMuted: snapshot.muted,
+        _keyPlaybackMode: snapshot.playbackMode,
+        _keyPlaybackRate: snapshot.playbackRate,
+        _keyEqualizer: snapshot.equalizer.encode(),
+        _keyReplayGain: snapshot.replayGain.encode(),
+        _keyCrossfade: snapshot.crossfade.encode(),
+        _keyLyricOffsets: encodedOffsets,
+        _keyPlaybackSession: encodedSession,
+      };
+    } on FormatException {
+      throw const AppPreferencesRestoreException('备份设置无效，未写入设置');
+    } on ArgumentError {
+      throw const AppPreferencesRestoreException('备份设置无效，未写入设置');
+    }
+  }
+
+  Future<void> _applySnapshotValues(Map<String, Object?> values) async {
+    try {
+      if (_access.fallbacks.isNotEmpty) await _reload();
+      for (final entry in values.entries) {
+        await _writeConfirmed(entry.key, entry.value);
+      }
+    } catch (_) {
+      throw const AppPreferencesRestoreException('备份设置未能全部确认，请重试恢复');
+    }
+  }
 
   /// Android composition routes UI settings to the sole account owner. The
   /// headless preferences instance keeps its own confirmed native writer.
@@ -367,6 +479,77 @@ class AppPreferences {
 
   Future<void> setPlaybackSession(PlaybackSessionSnapshot? snapshot) =>
       _set(_keyPlaybackSession, snapshot?.encode());
+}
+
+/// A short-lived capability valid only inside `withRestoreAccess`. One target
+/// is accepted per lease. Application is drained before the shared preference
+/// queue is released, including when the caller does not await its Future.
+final class AppPreferencesRestoreAccess {
+  AppPreferencesRestoreAccess._(this._preferences);
+
+  final AppPreferences _preferences;
+  bool _active = true;
+  bool _applying = false;
+  bool _failed = false;
+  Future<void>? _application;
+
+  void _requireActive() {
+    if (!_active) {
+      throw const AppPreferencesRestoreException('恢复设置访问已结束，请重新开始恢复');
+    }
+  }
+
+  /// Logical settings after the lease's durable reload or completed apply.
+  /// Does not expose the platform cache while a write is still optimistic.
+  AppPreferencesSnapshot snapshot() {
+    _requireActive();
+    if (_applying) {
+      throw const AppPreferencesRestoreException('恢复设置仍在写入，请等待完成');
+    }
+    if (_failed) {
+      throw const AppPreferencesRestoreException('备份设置尚未完整恢复，请重试恢复');
+    }
+    return _preferences._snapshot();
+  }
+
+  Future<void> apply(AppPreferencesSnapshot snapshot) {
+    _requireActive();
+    if (_applying || _application != null) {
+      throw const AppPreferencesRestoreException('本次恢复已接受设置，请等待完成');
+    }
+    _applying = true;
+    final application = Future<void>.sync(() {
+      final values = AppPreferences._restoreValues(snapshot);
+      return _preferences._applySnapshotValues(values);
+    });
+    _application = application;
+    // Attach an error observer immediately: a callback that returns before
+    // awaiting this Future must not leak an uncaught asynchronous error.
+    unawaited(
+      application.then<void>(
+        (_) => _applying = false,
+        onError: (Object _) {
+          _applying = false;
+          _failed = true;
+        },
+      ),
+    );
+    return application;
+  }
+
+  Future<void> _finish() async {
+    _active = false;
+    await _application;
+  }
+}
+
+final class AppPreferencesRestoreException implements Exception {
+  const AppPreferencesRestoreException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 final class _PreferenceAccess {

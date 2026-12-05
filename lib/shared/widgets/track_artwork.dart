@@ -23,7 +23,7 @@ class TrackArtwork extends StatelessWidget {
     final item = track;
     Widget? image;
 
-    if (item != null) {
+    if (item != null && !item.needsRelink) {
       if (item.coverPath.isNotEmpty) {
         final file = File(item.coverPath);
         if (file.existsSync()) {

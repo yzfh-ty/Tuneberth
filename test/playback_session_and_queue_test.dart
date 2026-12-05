@@ -160,11 +160,11 @@ void main() {
     }
   });
 
-  test('v2 snapshot round trips logical order and still reads v1', () {
+  test('v3 snapshot preserves microseconds and logical order', () {
     final snapshot = PlaybackSessionSnapshot(
       queueIds: ['a', 'b', 'a', 'c'],
       currentIndex: 2,
-      position: const Duration(seconds: 12),
+      position: const Duration(microseconds: 12000007),
       nextUpIds: ['c', 'b'],
       shuffle: PlaybackShuffleSnapshot(
         historyIds: ['a', 'b', 'a'],
@@ -172,18 +172,18 @@ void main() {
         remainingIds: ['c'],
       ),
     );
+    final encoded = jsonDecode(snapshot.encode()) as Map<String, dynamic>;
+    expect(encoded['version'], 3);
+    expect(encoded['positionMicroseconds'], 12000007);
+    expect(encoded.containsKey('positionMs'), isFalse);
     final restored = PlaybackSessionSnapshot.tryDecode(snapshot.encode())!;
     expect(restored.currentIndex, 2);
+    expect(restored.queueIds, ['a', 'b', 'a', 'c']);
+    expect(restored.position, snapshot.position);
     expect(restored.nextUpIds, ['c', 'b']);
     expect(restored.shuffle?.historyIds, ['a', 'b', 'a']);
     expect(restored.shuffle?.cursor, 2);
     expect(restored.shuffle?.remainingIds, ['c']);
-    final legacy = PlaybackSessionSnapshot.tryDecode(
-      '{"version":1,"queue":["a","b","a"],"index":2,"positionMs":12000}',
-    )!;
-    expect(legacy.currentIndex, 2);
-    expect(legacy.nextUpIds, isEmpty);
-    expect(legacy.shuffle, isNull);
     final extended = jsonDecode(snapshot.encode()) as Map<String, dynamic>;
     extended['futureFeature'] = {'unknown': true};
     (extended['shuffle'] as Map)['futureOrderField'] = 123;
@@ -191,6 +191,71 @@ void main() {
       'c',
       'b',
     ]);
+  });
+
+  test('v1 and v2 sessions keep their legacy millisecond position', () {
+    final legacy = PlaybackSessionSnapshot.tryDecode(
+      '{"version":1,"queue":["a","b","a"],"index":2,"positionMs":12001}',
+    )!;
+    expect(legacy.currentIndex, 2);
+    expect(legacy.position, const Duration(milliseconds: 12001));
+    expect(legacy.nextUpIds, isEmpty);
+    expect(legacy.shuffle, isNull);
+    final v2 = PlaybackSessionSnapshot.tryDecode(
+      jsonEncode({
+        'version': 2,
+        'queue': ['a', 'b', 'a', 'c'],
+        'index': 2,
+        'positionMs': 12001,
+        'nextUp': ['c', 'b'],
+        'shuffle': {
+          'history': ['a', 'b', 'a'],
+          'cursor': 2,
+          'remaining': ['c'],
+        },
+      }),
+    )!;
+    expect(v2.position, const Duration(milliseconds: 12001));
+    expect(v2.queueIds, ['a', 'b', 'a', 'c']);
+    expect(v2.nextUpIds, ['c', 'b']);
+    expect(v2.shuffle?.historyIds, ['a', 'b', 'a']);
+    expect(v2.shuffle?.cursor, 2);
+    expect(v2.shuffle?.remainingIds, ['c']);
+    expect((jsonDecode(v2.encode()) as Map)['positionMicroseconds'], 12001000);
+  });
+
+  test('v3 position bounds and version types reject incompatible records', () {
+    final valid = <String, Object?>{
+      'version': 3,
+      'queue': ['a'],
+      'index': 0,
+      'positionMicroseconds': 1,
+      'nextUp': <String>[],
+      'shuffle': null,
+    };
+    for (final position in [0, 1, 31536000000000]) {
+      expect(
+        PlaybackSessionSnapshot.tryDecode(
+          jsonEncode({...valid, 'positionMicroseconds': position}),
+        )?.position,
+        Duration(microseconds: position),
+      );
+    }
+    for (final invalid in [
+      {...valid, 'version': 0},
+      {...valid, 'version': 4},
+      {...valid, 'version': 3.0},
+      {...valid, 'version': '3'},
+      {...valid, 'positionMicroseconds': -1},
+      {...valid, 'positionMicroseconds': 31536000000001},
+      {...valid, 'positionMicroseconds': 1.0},
+      {...valid, 'positionMicroseconds': '1'},
+      {...valid, 'positionMicroseconds': null, 'positionMs': 1},
+      {...valid, 'version': 2, 'positionMs': 31536000001},
+      {...valid, 'version': 1, 'positionMs': 31536000001},
+    ]) {
+      expect(PlaybackSessionSnapshot.tryDecode(jsonEncode(invalid)), isNull);
+    }
   });
 
   test('v2 rejects inconsistent or oversized logical order', () {
@@ -629,7 +694,7 @@ void main() {
   });
 
   test(
-    'v1 repeated selection upgrades to v2 without changing its occurrence',
+    'v1 repeated selection upgrades to v3 without changing its occurrence',
     () async {
       SharedPreferences.setMockInitialValues({
         'tuneberth.playback.session': jsonEncode({
@@ -647,7 +712,8 @@ void main() {
       expect(restored.queueIndex, 2);
       expect(restored.position.inSeconds, 22);
       final json = jsonDecode(preferences.playbackSession!.encode()) as Map;
-      expect(json['version'], 2);
+      expect(json['version'], 3);
+      expect(json['positionMicroseconds'], 22000000);
     },
   );
 

@@ -126,6 +126,53 @@ void main() {
     expect(result.stats.localPreferredCount, 1);
     expect(result.stats.qualityPreferredCount, 0);
   });
+
+  test(
+    'restored identities never deduplicate against playable or other imports',
+    () {
+      final playable = _track('local:live', sha1: 'abcdef');
+      const origin = RestoredTrackOrigin(
+        libraryId: '0123456789abcdef0123456789abcdef',
+        trackId: 'local:live',
+        sourceType: MusicSourceType.local,
+      );
+      final imported = playable.copyWith(
+        id: 'restore:first',
+        sourceType: MusicSourceType.unresolved,
+        restoredFrom: origin,
+      );
+      final other = imported.copyWith(id: 'restore:second');
+      final result = LibraryMerge.merge([playable, imported, other]);
+      expect(result.tracks.map((track) => track.id).toSet(), {
+        playable.id,
+        imported.id,
+        other.id,
+      });
+      expect(result.stats.duplicateCount, 0);
+      expect(
+        LibraryMerge.merge(
+          [playable, imported, other],
+          sourceFilter: LibrarySourceFilter.local,
+        ).tracks.map((track) => track.id),
+        [playable.id],
+      );
+      expect(
+        LibraryMerge.merge(
+          [playable, imported, other],
+          sourceFilter: LibrarySourceFilter.unresolved,
+        ).tracks.map((track) => track.id).toSet(),
+        {imported.id, other.id},
+      );
+      expect(
+        LibraryMerge.merge([
+          playable,
+          imported,
+          other,
+        ], sourceFilter: LibrarySourceFilter.cloud115).tracks,
+        isEmpty,
+      );
+    },
+  );
 }
 
 MusicTrack _track(
