@@ -8,14 +8,20 @@ import '../domain/offline_schedule_outbox.dart';
 /// The scheduler must therefore replace snapshots idempotently, and the store
 /// must never let an old acknowledgement clear a newer pending revision.
 final class OfflineScheduleReconciler {
-  OfflineScheduleReconciler({required this._store, required this._scheduler});
+  OfflineScheduleReconciler({
+    required this._store,
+    required this._scheduler,
+    this._readCurrentSchedule,
+  });
 
   final OfflineScheduleStore _store;
   final OfflineDownloadScheduler _scheduler;
+  final Future<OfflineScheduleSnapshot> Function()? _readCurrentSchedule;
   Future<void>? _running;
   Future<void>? _closing;
   int _wakeups = 0;
   bool _closed = false;
+  bool _repairRequested = false;
 
   /// Concurrent callers share one flight. Errors are reported to those callers
   /// without retrying automatically; the durable outbox remains retryable.
@@ -37,12 +43,27 @@ final class OfflineScheduleReconciler {
   /// read forces another read before the current flight is allowed to finish.
   Future<void> invalidate() => reconcile();
 
+  /// Reinstalls acknowledged state if native storage or an OS registration was
+  /// lost. This shares delivery's serialization and never fabricates an ACK.
+  Future<void> repair() {
+    if (_readCurrentSchedule == null || _closed) {
+      return Future.error(StateError('下载调度修复当前不可用'));
+    }
+    _repairRequested = true;
+    return reconcile();
+  }
+
   Future<void> _drain(Completer<void> completion) async {
     try {
       while (true) {
         final observedWakeups = _wakeups;
         final snapshot = await _store.readPendingSchedule();
         if (snapshot == null) {
+          if (_repairRequested) {
+            _repairRequested = false;
+            await _scheduler.replace(await _readCurrentSchedule!());
+            continue;
+          }
           if (observedWakeups != _wakeups) continue;
           // No await may separate the last wakeup check from clearing _running.
           // A later invalidation must either join this flight and force a read,

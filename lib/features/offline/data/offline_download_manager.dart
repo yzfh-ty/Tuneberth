@@ -106,11 +106,35 @@ class OfflineDownloadManager extends ChangeNotifier
   /// Closing a UI connection must not change this permission.
   bool get executionPermitted => _hasExecutionPermit;
 
+  /// A completed manifest candidate is not committed to the playable catalog
+  /// until its publication operation has drained. Hosts must retain ownership
+  /// through this boundary even if the candidate no longer looks active.
+  bool get hasPendingCatalogPublication => _pendingCompleteIds.isNotEmpty;
+
   _ResumeSession? _executionPermitSession;
+  Map<String, OfflineScheduleTarget>? _executionPermitTargets;
   bool get _hasExecutionPermit =>
       _executionPermitted &&
       (_executionPermitSession == null ||
           _matchesResumeSession(_executionPermitSession!));
+
+  bool _hasEntryExecutionPermit(OfflineDownload entry) {
+    if (!_hasExecutionPermit) return false;
+    final targets = _executionPermitTargets;
+    if (targets == null) return true;
+    final target = targets[entry.id];
+    return target != null &&
+        target.intentRevision == entry.intentRevision &&
+        target.queueOrdinal == entry.queueOrdinal &&
+        target.accountId == entry.accountId &&
+        target.authorizationGeneration == entry.authorizationGeneration;
+  }
+
+  // Direct user retries create a new intent identity. A scoped system host
+  // cannot lend its old identity to their rename/catalog fast paths; admit
+  // them first and let a fresh host recover their existing bytes in the worker.
+  bool get _allowsDirectRecovery =>
+      _hasExecutionPermit && _executionPermitTargets == null;
 
   @override
   int? get storageQuotaBytes => _storageQuotaBytes;
@@ -299,13 +323,25 @@ class OfflineDownloadManager extends ChangeNotifier
     ]);
   }
 
-  /// Returns only a successfully renamed manifest's scheduling projection.
+  /// Reads the last renamed manifest's projection even after its outbox ACK.
   /// In-memory admission or a failed write can never become a system job.
+  Future<OfflineScheduleSnapshot> readCurrentSchedule() async {
+    await initialize();
+    _checkOpen();
+    await _waitForCommittedSchedule();
+    _checkOpen();
+    final snapshot = _committedSchedule;
+    if (snapshot == null) throw StateError('下载调度快照尚未提交');
+    return snapshot;
+  }
+
+  /// Returns an unacknowledged successfully committed scheduling projection.
   @override
   Future<OfflineScheduleSnapshot?> readPendingSchedule() async {
     await initialize();
     _checkOpen();
-    await _persistence.catchError((Object _) {});
+    await _waitForCommittedSchedule();
+    _checkOpen();
     final snapshot = _committedSchedule;
     if (snapshot == null ||
         snapshot.revision <= _committedScheduleAcknowledgement) {
@@ -316,6 +352,23 @@ class OfflineDownloadManager extends ChangeNotifier
       _deliveredScheduleRevisions.remove(_deliveredScheduleRevisions.first);
     }
     return snapshot;
+  }
+
+  Future<void> _waitForCommittedSchedule() async {
+    while (true) {
+      final completion = _completionOperations;
+      final persistence = _persistence;
+      // Completion writes its candidate before catalog publication. Exposing
+      // that temporary empty schedule could make JobScheduler stop the very
+      // host still committing it. Await the actual publication/rollback and
+      // every persistence tail it appends, including a concurrent admission.
+      await completion.catchError((Object _) {});
+      await persistence.catchError((Object _) {});
+      if (identical(completion, _completionOperations) &&
+          identical(persistence, _persistence)) {
+        return;
+      }
+    }
   }
 
   @override
@@ -712,7 +765,7 @@ class OfflineDownloadManager extends ChangeNotifier
         (resumeGeneration == null && existing?.isPaused == true)) {
       return;
     }
-    if (_hasExecutionPermit &&
+    if (_allowsDirectRecovery &&
         existing?.promotion != null &&
         await _recoverPromotion(
           existing!,
@@ -735,8 +788,9 @@ class OfflineDownloadManager extends ChangeNotifier
             : (existing?.totalBytes ?? 0),
         receivedBytes: existing?.receivedBytes ?? 0,
         contentSha1: existing?.contentSha1 ?? '',
-        promotion: !_hasExecutionPermit ? existing?.promotion : null,
-        systemInterrupted: !_hasExecutionPermit,
+        promotion: !_allowsDirectRecovery ? existing?.promotion : null,
+        systemInterrupted:
+            !_hasExecutionPermit || _executionPermitTargets != null,
       ),
     );
     // Reserve the largest persisted status, counters and digest before adding
@@ -794,11 +848,31 @@ class OfflineDownloadManager extends ChangeNotifier
         (_pauseGenerations[id] ?? 0) != resumeGeneration) {
       return;
     }
-    if (!identical(_entries[id], candidate)) {
+    final current = _entries[id];
+    final interruptedAdmission =
+        current != null &&
+        current.systemInterrupted &&
+        current.status == OfflineDownloadStatus.queued &&
+        current.intent == OfflineDownloadIntent.running &&
+        current.intentRevision == candidate.intentRevision &&
+        current.queueOrdinal == candidate.queueOrdinal &&
+        current.accountId == candidate.accountId &&
+        current.authorizationGeneration == candidate.authorizationGeneration &&
+        (_committedSchedule?.targets.any(
+              (target) =>
+                  target.entryId == current.id &&
+                  target.intentRevision == current.intentRevision &&
+                  target.queueOrdinal == current.queueOrdinal &&
+                  target.accountId == current.accountId &&
+                  target.authorizationGeneration ==
+                      current.authorizationGeneration,
+            ) ??
+            false);
+    if (!identical(current, candidate) && !interruptedAdmission) {
       throw StateError('下载任务已取消或移除，请重试');
     }
     if (!_admissionSessionMatches(account, epoch, authorizationGeneration)) {
-      _entries[id] = candidate.copyWith(
+      _entries[id] = current!.copyWith(
         status: OfflineDownloadStatus.cancelled,
         intent: OfflineDownloadIntent.cancelled,
         errorMessage: '账号状态已改变，下载已取消',
@@ -811,6 +885,14 @@ class OfflineDownloadManager extends ChangeNotifier
       }
       _notify();
       throw StateError('账号状态已改变，请重新下载');
+    }
+    if (interruptedAdmission) {
+      // Our own successful write already committed this exact running intent.
+      // A system stop may replace its object while that write is in flight;
+      // it changes execution, not admission. The stop's final checkpoint waits
+      // for this ACK, so do not wait for that stop or turn it into user cancel.
+      _notify();
+      return;
     }
     _queue.add(id);
     _notify();
@@ -918,7 +1000,7 @@ class OfflineDownloadManager extends ChangeNotifier
     if (!authorized && !deviceRepair) {
       throw StateError('请连接下载此歌曲时的 115 账号后重试');
     }
-    if (_hasExecutionPermit && entry.promotion != null) {
+    if (_allowsDirectRecovery && entry.promotion != null) {
       if (await _recoverPromotion(
         entry,
         epoch,
@@ -956,7 +1038,7 @@ class OfflineDownloadManager extends ChangeNotifier
         throw StateError('账号状态已改变，下载已取消');
       }
     }
-    if (_hasExecutionPermit && reusable) {
+    if (_allowsDirectRecovery && reusable) {
       _checkOpen();
       if (!identical(_entries[id], entry)) return;
       try {
@@ -1100,7 +1182,7 @@ class OfflineDownloadManager extends ChangeNotifier
     final promotion = entry.promotion!;
     bool ownsEntry() =>
         !_closed &&
-        _hasExecutionPermit &&
+        _hasEntryExecutionPermit(entry) &&
         identical(_entries[entry.id], entry) &&
         (resumeGeneration == null ||
             (_pauseGenerations[entry.id] ?? 0) == resumeGeneration);
@@ -1408,8 +1490,14 @@ class OfflineDownloadManager extends ChangeNotifier
     required String accountId,
     required int sessionEpoch,
     int? authorizationGeneration,
+    Iterable<OfflineScheduleTarget>? permittedTargets,
   }) async {
     _checkOpen();
+    final targets = permittedTargets == null
+        ? null
+        : Map<String, OfflineScheduleTarget>.unmodifiable({
+            for (final target in permittedTargets) target.entryId: target,
+          });
     final generation = _executionGeneration;
     await _systemOperations;
     await _serializeAdmission(() async {
@@ -1428,6 +1516,7 @@ class OfflineDownloadManager extends ChangeNotifier
         sessionEpoch,
         authorizationGeneration,
       );
+      _executionPermitTargets = targets;
       _executionPermitted = true;
       _queue.clear();
       final ordered = _entries.values.toList()
@@ -1445,6 +1534,10 @@ class OfflineDownloadManager extends ChangeNotifier
             systemInterrupted: false,
             errorMessage: '账号状态已改变，下载已取消',
           );
+          continue;
+        }
+        if (!_hasEntryExecutionPermit(entry)) {
+          _entries[entry.id] = entry.copyWith(systemInterrupted: true);
           continue;
         }
         _entries[entry.id] = entry.copyWith(systemInterrupted: false);
@@ -1553,7 +1646,7 @@ class OfflineDownloadManager extends ChangeNotifier
         skipped++;
         continue;
       }
-      if (_hasExecutionPermit && existing?.promotion != null) {
+      if (_allowsDirectRecovery && existing?.promotion != null) {
         try {
           // Run before joining the batch's completion operation: recovery's
           // catalog publication uses that same gate and must not await itself.
@@ -1576,7 +1669,7 @@ class OfflineDownloadManager extends ChangeNotifier
         }
       }
       var repair = false;
-      if (_hasExecutionPermit &&
+      if (_allowsDirectRecovery &&
           existing != null &&
           _sha1Pattern.hasMatch(existing.contentSha1)) {
         try {
@@ -1614,8 +1707,9 @@ class OfflineDownloadManager extends ChangeNotifier
                     : (existing?.totalBytes ?? 0),
                 receivedBytes: existing?.receivedBytes ?? 0,
                 contentSha1: existing?.contentSha1 ?? '',
-                promotion: !_hasExecutionPermit ? existing?.promotion : null,
-                systemInterrupted: !_hasExecutionPermit,
+                promotion: !_allowsDirectRecovery ? existing?.promotion : null,
+                systemInterrupted:
+                    !_hasExecutionPermit || _executionPermitTargets != null,
               ),
       );
       admissions.add(_BatchAdmission(candidate, existing, repair: repair));
@@ -1701,7 +1795,7 @@ class OfflineDownloadManager extends ChangeNotifier
             (count > 0 ? count - 1 : 0);
         var committed = storageCommittedBytes;
         for (final admission in admissions) {
-          final stagedAdmission = _hasExecutionPermit
+          final stagedAdmission = _hasEntryExecutionPermit(admission.entry)
               ? admission
               : _BatchAdmission(
                   admission.entry.copyWith(
@@ -2034,7 +2128,8 @@ class OfflineDownloadManager extends ChangeNotifier
       var entry = _entries[id];
       if (entry == null ||
           entry.status != OfflineDownloadStatus.queued ||
-          !_scheduleEligible(entry)) {
+          !_scheduleEligible(entry) ||
+          !_hasEntryExecutionPermit(entry)) {
         continue;
       }
       final queuedEntry = entry;
@@ -2192,6 +2287,8 @@ class OfflineDownloadManager extends ChangeNotifier
   void _checkRun(_DownloadRun run) {
     if (_closed ||
         !_hasExecutionPermit ||
+        (_entries[run.id] == null ||
+            !_hasEntryExecutionPermit(_entries[run.id]!)) ||
         run.isCancelled ||
         _entries[run.id]?.intentRevision != run.intentRevision ||
         _entries[run.id]?.executionAttempt != run.executionAttempt ||
@@ -2623,7 +2720,9 @@ class OfflineDownloadManager extends ChangeNotifier
         .catchError((Object _) {})
         .then((_) async {
           _checkOpen();
-          if (!_hasExecutionPermit) {
+          if (!_hasExecutionPermit ||
+              (resumeSession?.deviceRepair != true &&
+                  (expected == null || !_hasEntryExecutionPermit(expected)))) {
             if (expected != null &&
                 resumeSession?.deviceRepair != true &&
                 identical(_entries[entry.id], expected) &&
@@ -2684,7 +2783,11 @@ class OfflineDownloadManager extends ChangeNotifier
       await _persist();
       if (run != null) _checkRun(run);
       _checkOpen();
-      if (!_hasExecutionPermit) throw const _DownloadCancelled();
+      if (!_hasExecutionPermit ||
+          (resumeSession?.deviceRepair != true &&
+              !_hasEntryExecutionPermit(entry))) {
+        throw const _DownloadCancelled();
+      }
       if (resumeSession != null && !_matchesResumeSession(resumeSession)) {
         throw const _DownloadCancelled();
       }
@@ -2703,7 +2806,11 @@ class OfflineDownloadManager extends ChangeNotifier
       );
       if (run != null) _checkRun(run);
       _checkOpen();
-      if (!_hasExecutionPermit) throw const _DownloadCancelled();
+      if (!_hasExecutionPermit ||
+          (resumeSession?.deviceRepair != true &&
+              !_hasEntryExecutionPermit(entry))) {
+        throw const _DownloadCancelled();
+      }
       if (resumeSession != null && !_matchesResumeSession(resumeSession)) {
         throw const _DownloadCancelled();
       }

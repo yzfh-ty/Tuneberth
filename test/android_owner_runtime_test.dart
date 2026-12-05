@@ -18,6 +18,7 @@ import 'package:tuneberth/core/owner/owner_rpc.dart';
 import 'package:tuneberth/core/owner/owner_wire.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
 import 'package:tuneberth/features/offline/domain/offline_download.dart';
+import 'package:tuneberth/features/offline/domain/offline_schedule_outbox.dart';
 import 'package:tuneberth/features/offline/data/offline_directory_lease.dart';
 
 final class _RealHttpOverrides extends HttpOverrides {}
@@ -98,6 +99,7 @@ final class _Client extends Open115Client {
   Completer<void>? profileGate;
   bool disposed = false;
   Uri? audioUri;
+  int sourceResolutions = 0;
   @override
   Future<Cloud115User> getUserInfo(String accessToken) async {
     profileEntered.add(null);
@@ -122,14 +124,17 @@ final class _Client extends Open115Client {
     required String pickCode,
     String? expectedFileId,
     String? ua,
-  }) async => Open115DownloadInfo(
-    fileId: expectedFileId!,
-    fileName: 'fixture.flac',
-    fileSize: 131072,
-    pickCode: pickCode,
-    url: audioUri!,
-    userAgent: 'runtime-fixture',
-  );
+  }) async {
+    sourceResolutions++;
+    return Open115DownloadInfo(
+      fileId: expectedFileId!,
+      fileName: 'fixture.flac',
+      fileSize: 131072,
+      pickCode: pickCode,
+      url: audioUri!,
+      userAgent: 'runtime-fixture',
+    );
+  }
 
   @override
   void dispose() {
@@ -157,12 +162,15 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final reports = <bool>[];
+  final nativeCalls = <MethodCall>[];
   Completer<void>? acquireGate;
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     reports.clear();
+    nativeCalls.clear();
     acquireGate = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
+      nativeCalls.add(call);
       if (call.method == 'active') {
         reports.add(call.arguments as bool);
         if (call.arguments == true) await acquireGate?.future;
@@ -172,17 +180,15 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-  test('real account restoration keeps confirmed download ownership through temporary status changes', () async {
+  Future<AndroidOwnerRuntime> openHostFixture(_Client client) async {
     final directory = await Directory.systemTemp.createTemp(
-      'tuneberth_runtime_authority_',
+      'tuneberth_runtime_system_host_',
     );
-    final client = _Client();
-    final store = _Store();
     final runtime = await AndroidOwnerRuntime.open(
       bootId: 'runtime',
       directory: directory,
       client: client,
-      tokenStore: store,
+      tokenStore: _Store(),
     );
     addTearDown(() async {
       await runtime.close();
@@ -190,30 +196,150 @@ void main() {
       await directory.delete(recursive: true);
     });
     await runtime.account.restore();
-    await _until(() => runtime.downloads.executionPermitted);
-    final identity = runtime.authority.identity;
-    expect(identity.accountId, 'alice');
-    final entered = client.profileEntered.stream.first;
-    client.profileGate = Completer<void>();
-    final restoring = runtime.account.restore();
-    await entered;
-    expect(runtime.account.isConnected, isFalse);
-    expect(runtime.authority.identity, identity);
-    expect(runtime.downloads.executionPermitted, isTrue);
-    client.profileGate!.complete();
-    await restoring;
-    await runtime.account.startQrAuth();
-    expect(runtime.authority.identity, identity);
-    expect(runtime.downloads.executionPermitted, isTrue);
-    final disconnecting = runtime.account.disconnect();
-    expect(runtime.authority.identity.accountId, isNull);
-    expect(runtime.downloads.executionPermitted, isFalse);
-    await disconnecting;
-    expect(
-      runtime.authority.identity.generation,
-      greaterThan(identity.generation!),
+    await _until(() => reports.isNotEmpty && reports.last == false);
+    await runtime.downloads.enqueue(
+      const MusicTrack(
+        id: '115:lease',
+        sourceId: 'lease',
+        sourceType: MusicSourceType.cloud115,
+        title: 'Host fence',
+        extension: 'flac',
+        pickCode: 'lease',
+        fileSize: 131072,
+      ),
     );
+    await _until(() => reports.last == false);
+    return runtime;
+  }
+
+  test('system stop during cold restoration revokes before it can resolve a source', () async {
+    final client = _Client();
+    final runtime = await openHostFixture(client);
+    final snapshot = await runtime.downloads.readCurrentSchedule();
+    client.profileGate = Completer<void>();
+    final entered = client.profileEntered.stream.first;
+    final starting = runtime.startSystemHost(
+      hostId: 'stopped-before-restore',
+      mode: 'network',
+      snapshot: snapshot,
+    );
+    await entered;
+    final stopping = runtime.stopSystemHost('stopped-before-restore');
+    expect(runtime.downloads.executionPermitted, isFalse);
+    expect(client.sourceResolutions, 0);
+    client.profileGate!.complete();
+    await Future.wait([starting, stopping]);
+    expect(client.sourceResolutions, 0);
+    expect(
+      runtime.downloads.entries.single.intent,
+      OfflineDownloadIntent.running,
+    );
+    expect(runtime.downloads.entries.single.systemInterrupted, isTrue);
+    expect(runtime.downloads.executionPermitted, isFalse);
   });
+
+  test(
+    'a stale job repairs registration without reviving a paused intent',
+    () async {
+      final client = _Client();
+      final runtime = await openHostFixture(client);
+      final snapshot = await runtime.downloads.readCurrentSchedule();
+      await runtime.downloads.pause(runtime.downloads.entries.single.id);
+      await runtime.startSystemHost(
+        hostId: 'stale',
+        mode: 'network',
+        snapshot: snapshot,
+      );
+      await _until(
+        () => nativeCalls.any(
+          (call) => call.method == 'finishHost' && call.arguments == 'stale',
+        ),
+      );
+      expect(client.sourceResolutions, 0);
+      expect(
+        runtime.downloads.entries.single.intent,
+        OfflineDownloadIntent.paused,
+      );
+      expect(runtime.downloads.executionPermitted, isFalse);
+    },
+  );
+
+  test(
+    'repair reinstalls acknowledged current state without granting a transfer',
+    () async {
+      final client = _Client();
+      final runtime = await openHostFixture(client);
+      await _until(() => reports.last == false);
+      expect(await runtime.downloads.readPendingSchedule(), isNull);
+      final current = await runtime.downloads.readCurrentSchedule();
+      nativeCalls.clear();
+      await runtime.startSystemHost(hostId: 'repair', mode: 'repair');
+      await _until(
+        () => nativeCalls.any(
+          (call) => call.method == 'finishHost' && call.arguments == 'repair',
+        ),
+      );
+      final replacements = nativeCalls.where(
+        (call) => call.method == 'replaceSchedule',
+      );
+      expect(replacements, isNotEmpty);
+      final args = replacements.last.arguments as Map;
+      final delivered = OfflineScheduleSnapshot.fromJson(
+        jsonDecode(args['snapshot'] as String),
+      );
+      expect(delivered.revision, current.revision);
+      expect(delivered.hasSameTargets(current), isTrue);
+      expect(args['userInitiated'], isFalse);
+      expect(client.sourceResolutions, 0);
+      expect(runtime.downloads.executionPermitted, isFalse);
+    },
+  );
+
+  test(
+    'account restoration and QR preview never create a system execution permit',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'tuneberth_runtime_authority_',
+      );
+      final client = _Client();
+      final store = _Store();
+      final runtime = await AndroidOwnerRuntime.open(
+        bootId: 'runtime',
+        directory: directory,
+        client: client,
+        tokenStore: store,
+      );
+      addTearDown(() async {
+        await runtime.close();
+        await client.profileEntered.close();
+        await directory.delete(recursive: true);
+      });
+      await runtime.account.restore();
+      expect(runtime.downloads.executionPermitted, isFalse);
+      final identity = runtime.authority.identity;
+      expect(identity.accountId, 'alice');
+      final entered = client.profileEntered.stream.first;
+      client.profileGate = Completer<void>();
+      final restoring = runtime.account.restore();
+      await entered;
+      expect(runtime.account.isConnected, isFalse);
+      expect(runtime.authority.identity, identity);
+      expect(runtime.downloads.executionPermitted, isFalse);
+      client.profileGate!.complete();
+      await restoring;
+      await runtime.account.startQrAuth();
+      expect(runtime.authority.identity, identity);
+      expect(runtime.downloads.executionPermitted, isFalse);
+      final disconnecting = runtime.account.disconnect();
+      expect(runtime.authority.identity.accountId, isNull);
+      expect(runtime.downloads.executionPermitted, isFalse);
+      await disconnecting;
+      expect(
+        runtime.authority.identity.generation,
+        greaterThan(identity.generation!),
+      );
+    },
+  );
 
   test('dispatch cannot acknowledge or execute before native reference acquisition', () async {
     final directory = await Directory.systemTemp.createTemp(
@@ -226,6 +352,7 @@ void main() {
       client: client,
       tokenStore: _Store(),
     );
+    await _until(() => reports.isNotEmpty && reports.last == false);
     addTearDown(() async {
       await runtime.close();
       await client.profileEntered.close();
@@ -366,7 +493,8 @@ void main() {
         await directory.delete(recursive: true);
       });
       await runtime.account.restore();
-      await _until(() => runtime.downloads.executionPermitted);
+      await _until(() => reports.isNotEmpty && reports.last == false);
+      expect(runtime.downloads.executionPermitted, isFalse);
       final track = MusicTrack(
         id: '115:fixture',
         sourceId: 'fixture',
@@ -378,6 +506,13 @@ void main() {
         sha1: sha1.convert(bytes).toString(),
       );
       await runtime.downloads.enqueue(track);
+      expect(requests, 0);
+      expect(client.sourceResolutions, 0);
+      await runtime.startSystemHost(
+        hostId: 'system-transfer',
+        mode: 'network',
+        snapshot: await runtime.downloads.readCurrentSchedule(),
+      );
       await _until(
         () => runtime.downloads.entries.single.receivedBytes >= 65536,
         diagnostic: () => (

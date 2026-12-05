@@ -1,13 +1,16 @@
 # Tuneberth Android owner bridge
 
-This plugin hosts one process-local headless account and download engine. It
-provides lifecycle and routing only; Dart owns authentication, HTTP, files and
-the database. It does not provide a system background scheduler.
+This plugin hosts one process-local headless account and download engine and
+connects it to Android JobScheduler. Dart owns authentication, HTTP, files and
+the database; a JobService supplies execution time to that same owner. The new
+system-scheduling phase is wired in source, with final validation and Android
+device acceptance still pending.
 
 - UI channel: `tuneberth/owner`, methods `attach`, `exchange`, `detach`; callbacks
   `event` and `closed`.
 - Runtime channel: `tuneberth/owner_runtime`, methods `context`, `ready`, `active`,
-  `failed`, `event`; native calls `exchange`, `detach`, `drain`.
+  `failed`, `event`, `installScheduleRepair`, `replaceSchedule`, `finishHost`;
+  native calls `exchange`, `detach`, `startHost`, `stopHost`, `drain`.
 - The root Dart entrypoint must be retained as `tuneberthOwnerMain`.
 - Native startup registers only the credentials plugin, legacy secure storage,
   shared preferences, SQLite and the dedicated runtime bridge. It never uses the
@@ -21,12 +24,48 @@ the database. It does not provide a system background scheduler.
   `connectionId`; an optional broadcast frame contains `connectionId:null`.
 - UI detach waits for runtime connection cleanup and releases no download
   intent. Accepted exchanges retain a reference through their actual replies.
-- With no connection, exchange or active-download reference, native requests a
-  real Dart `drain` and destroys the engine only after its void acknowledgement.
+- System hosts retain their own references. Start and stop are serialized; a
+  stop retains its reference until Dart acknowledges the actual writer and
+  checkpoint drain. With no UI, exchange, download or system-host references,
+  native requests `drain` and destroys the engine only after acknowledgement.
   Attach during stopping joins that exact stop before starting another engine.
 - Startup (30 seconds), drain (60 seconds), unexpected engine restart/detach or
   drain errors retain an unavailable owner. A timeout never authorizes another
   writer. A normal transient account error belongs in Dart state, not `failed`.
+
+## System download scheduling
+
+- Android 14/API 34 and newer may use a user-initiated data transfer (UIDT) job
+  for an explicit enqueue, resume or retry made while an Activity is visibly
+  interactive and the platform permits it. Background reconciliation never
+  claims to be a visible UIDT request.
+- Older devices, background reconciliation and UIDT fallback use an ordinary
+  persisted network-constrained job. It is interruptible and subject to Android
+  quotas and scheduling policy. There is no older-version download foreground
+  service or WorkManager implementation in this phase.
+- A separate persisted periodic network job repairs missing registrations.
+  Its configured minimum period is 15 minutes; actual execution is inexact and
+  controlled by Android. It cannot bypass a user stop or promise prompt restart.
+- Native stores a bounded complete schedule using `AtomicFile`, rejecting an
+  older revision or a changed payload under the same revision. Repeated delivery
+  repairs a missing registration without replaying user mutation commands.
+- The Dart owner checks the complete current committed snapshot, task intent,
+  queue identity, account and authorization generation before granting a fresh
+  host execution permit. Account restoration alone grants no permit. Paused,
+  cancelled, removed and re-created targets cannot borrow an old host.
+- A system-reported user STOP persists a block on automatic transfers. API 30+
+  also inspects the current process's historical user-requested exit reason.
+  Revision growth, restoration and repair cannot clear that block; an explicit
+  visible enqueue/resume/retry can clear it. Android force-stop behavior remains
+  a platform restriction, not a promise of autonomous restart.
+- UIDT uses the standard Android notification template with a launch-app tap.
+  Pause and cancel are available in the app; notification actions are not
+  implemented. There is no custom notification theme or device visual review.
+
+The scheduling bridge does not add a second native HTTP downloader. Source
+wiring and pure JVM/protocol tests do not establish Android no-Activity engine
+startup, process-death/reboot recovery, UIDT eligibility, quota behavior, real
+notification presentation or real 115 transfer acceptance.
 
 The dependency graph requires the sibling `tuneberth_android_auth` package and
 the secure-storage/shared-preferences/SQLite plugins declared in `pubspec.yaml`.
@@ -54,4 +93,6 @@ copied JUnit jars are required. The equivalent command from `android/` is:
 ```
 
 These JVM tests do not start a device or verify Flutter engine startup, plugin
-behavior without an Activity, AndroidKeyStore migration, or system scheduling.
+behavior without an Activity, AndroidKeyStore migration, or the real Android
+scheduler and lifecycle. Test counts and build results must be taken from a
+completed checkpoint for the exact source revision.

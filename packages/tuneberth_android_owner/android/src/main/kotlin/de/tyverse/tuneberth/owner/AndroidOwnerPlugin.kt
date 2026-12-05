@@ -2,16 +2,31 @@ package de.tyverse.tuneberth.owner
 
 import android.content.Context
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.UUID
+import java.lang.ref.WeakReference
 
 /** UI-engine transport only. This plugin never constructs a download writer. */
-class AndroidOwnerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
+class AndroidOwnerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware {
     internal val clientId: String = UUID.randomUUID().toString()
     private var channel: MethodChannel? = null
     private var context: Context? = null
     internal val attached: Boolean get() = channel != null
+    private var activity: android.app.Activity? = null
+
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        activity = binding.activity
+        OwnerScheduleVisibility.activity = WeakReference(binding.activity)
+    }
+    override fun onDetachedFromActivityForConfigChanges() = onDetachedFromActivity()
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = onAttachedToActivity(binding)
+    override fun onDetachedFromActivity() {
+        if (OwnerScheduleVisibility.activity?.get() === activity) OwnerScheduleVisibility.activity = null
+        activity = null
+    }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -21,6 +36,7 @@ class AndroidOwnerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        onDetachedFromActivity()
         channel?.setMethodCallHandler(null)
         channel = null
         context = null

@@ -19,12 +19,19 @@ import java.util.concurrent.CompletableFuture
 
 internal enum class OwnerPhase { STARTING, READY, STOPPING, FAILED, CLOSED }
 
+internal class OwnerHostState(val host: OwnerScheduledHost) {
+    var started = false
+    var stopping = false
+}
+
 internal class OwnerSession(val context: Context) {
     val bootId: String = UUID.randomUUID().toString()
     val ready = CompletableFuture<Unit>()
     val stopped = CompletableFuture<Unit>()
     val references = OwnerReferenceLedger()
     val clients = linkedMapOf<String, AndroidOwnerPlugin>()
+    val systemHosts = linkedMapOf<String, OwnerHostState>()
+    val systemReferences = OwnerSystemHostLedger()
     var phase = OwnerPhase.STARTING
     var pendingAttaches = 0
     var pendingDetaches = 0
@@ -37,6 +44,7 @@ internal class OwnerSession(val context: Context) {
         "bootId" to bootId,
         "filesPath" to context.filesDir.absolutePath,
         "cachePath" to context.cacheDir.absolutePath,
+        "systemScheduling" to true,
     )
 }
 
@@ -52,6 +60,124 @@ internal object OfflineOwnerRegistry {
     private const val DRAIN_TIMEOUT_MS = 60_000L
 
     private fun checkMain() = check(Looper.myLooper() == Looper.getMainLooper())
+
+    fun startSystemHost(context: Context, host: OwnerScheduledHost) {
+        checkMain()
+        if (host.stopped) return
+        var session = current
+        if (session?.phase == OwnerPhase.STOPPING) {
+            session.stopped.whenComplete { _, failure -> main.post {
+                if (!host.stopped) {
+                    if (failure == null) startSystemHost(context, host) else host.complete(true)
+                }
+            } }
+            return
+        }
+        if (session?.phase == OwnerPhase.FAILED) {
+            host.complete(true)
+            return
+        }
+        val newSession = session == null || session.phase == OwnerPhase.CLOSED
+        if (newSession) {
+            session = OwnerSession(context.applicationContext)
+            current = session
+        }
+        val owner = session!!
+        owner.systemReferences.reserve(host.id)
+        owner.systemHosts[host.id] = OwnerHostState(host)
+        owner.ready.whenComplete { _, failure ->
+            checkMain()
+            if (failure != null) {
+                if (!host.stopped) host.complete(true)
+            } else pumpSystemHosts(owner)
+        }
+        if (newSession) start(owner)
+    }
+
+    fun stopSystemHost(hostId: String) {
+        checkMain()
+        val session = current ?: return
+        val state = session.systemHosts[hostId] ?: return
+        if (state.stopping) return
+        state.stopping = true
+        if (!state.started) {
+            releaseSystemHost(session, state)
+            return
+        }
+        main.postDelayed({
+            if (session.systemHosts[hostId] === state && state.stopping) fail(session)
+        }, DRAIN_TIMEOUT_MS)
+        try {
+            session.runtimeChannel?.invokeMethod("stopHost", hostId, object : MethodChannel.Result {
+                override fun success(value: Any?) {
+                    if (session.systemHosts[hostId] !== state) return
+                    if (value != null) fail(session) else releaseSystemHost(session, state)
+                }
+                override fun error(code: String, message: String?, details: Any?) {
+                    if (session.systemHosts[hostId] === state) fail(session)
+                }
+                override fun notImplemented() {
+                    if (session.systemHosts[hostId] === state) fail(session)
+                }
+            }) ?: fail(session)
+        } catch (_: Exception) { fail(session) }
+    }
+
+    fun stopAllSystemHosts() {
+        checkMain()
+        val session = current ?: return
+        // Withdraw queued grants before stopping the active host. Its drain
+        // must not pump another host in between the two operations.
+        val pending = session.systemHosts.values.filter { !it.started }.toList()
+        pending.forEach { it.stopping = true }
+        pending.forEach { releaseSystemHost(session, it) }
+        session.systemReferences.activeId?.let(::stopSystemHost)
+    }
+
+    private fun releaseSystemHost(session: OwnerSession, state: OwnerHostState) {
+        if (session.systemHosts[state.host.id] !== state) return
+        session.systemHosts.remove(state.host.id)
+        session.systemReferences.release(state.host.id)
+        if (!state.host.stopped) state.host.complete(false)
+        pumpSystemHosts(session)
+        maybeDrain(session)
+    }
+
+    private fun pumpSystemHosts(session: OwnerSession) {
+        if (current !== session || session.phase != OwnerPhase.READY) return
+        val active = session.systemReferences.activeId?.let(session.systemHosts::get)
+        val next = session.systemHosts.values.firstOrNull { !it.started && !it.stopping }
+        if (active != null) {
+            // Periodic repair must not interrupt a long user-initiated transfer.
+            // A replacement transfer must wait for the preceding checkpoint.
+            if (session.systemHosts.values.any { !it.started && !it.stopping && it.host.mode != "repair" }) {
+                stopSystemHost(active.host.id)
+            }
+            return
+        }
+        if (next == null) return
+        if (next.host.stopped) {
+            releaseSystemHost(session, next)
+            return
+        }
+        session.systemReferences.activate(next.host.id)
+        next.started = true
+        try {
+            session.runtimeChannel?.invokeMethod("startHost", mapOf(
+                "hostId" to next.host.id, "mode" to next.host.mode, "snapshot" to next.host.snapshot,
+            ), object : MethodChannel.Result {
+                override fun success(value: Any?) {
+                    if (session.systemHosts[next.host.id] === next && value != null) fail(session)
+                }
+                override fun error(code: String, message: String?, details: Any?) {
+                    if (session.systemHosts[next.host.id] === next) fail(session)
+                }
+                override fun notImplemented() {
+                    if (session.systemHosts[next.host.id] === next) fail(session)
+                }
+            }) ?: fail(session)
+        } catch (_: Exception) { fail(session) }
+    }
 
     fun attach(context: Context, client: AndroidOwnerPlugin, result: MethodChannel.Result) {
         checkMain()
@@ -295,6 +421,17 @@ internal object OfflineOwnerRegistry {
                     noArguments(call)
                     result.success(session.contextSnapshot())
                 }
+                "installScheduleRepair" -> {
+                    noArguments(call)
+                    OwnerDownloadSchedule.installRepair(session.context, result)
+                }
+                "replaceSchedule" -> OwnerDownloadSchedule.replace(session.context, call.arguments, result)
+                "finishHost" -> {
+                    val hostId = call.arguments as? String ?: throw InvalidOwnerFrame()
+                    if (hostId.isEmpty() || hostId.length > 128) throw InvalidOwnerFrame()
+                    session.systemHosts[hostId]?.let { releaseSystemHost(session, it) }
+                    result.success(null)
+                }
                 "ready" -> {
                     noArguments(call)
                     if (session.phase != OwnerPhase.STARTING) {
@@ -380,6 +517,7 @@ internal object OfflineOwnerRegistry {
         checkMain()
         if (current !== session || session.phase != OwnerPhase.READY ||
             session.references.referenceCount != 0 ||
+            session.systemReferences.referenceCount != 0 ||
             session.pendingAttaches != 0 || session.pendingDetaches != 0
         ) return
         session.phase = OwnerPhase.STOPPING
@@ -396,6 +534,7 @@ internal object OfflineOwnerRegistry {
                 override fun success(value: Any?) {
                     if (session.phase != OwnerPhase.STOPPING) return
                     if (value != null || session.references.referenceCount != 0 ||
+                        session.systemReferences.referenceCount != 0 ||
                         session.pendingAttaches != 0 || session.pendingDetaches != 0
                     ) {
                         fail(session)
@@ -429,6 +568,11 @@ internal object OfflineOwnerRegistry {
         session.ready.completeExceptionally(IllegalStateException("Owner unavailable"))
         session.stopped.completeExceptionally(IllegalStateException("Owner unavailable"))
         session.clients.values.toList().forEach { it.closed(session.bootId) }
+        session.systemHosts.values.toList().forEach {
+            // Finish the OS callback, while retaining every uncertain engine
+            // and ledger reference. A retry cannot create a second writer.
+            if (!it.host.stopped) it.host.complete(true)
+        }
     }
 }
 

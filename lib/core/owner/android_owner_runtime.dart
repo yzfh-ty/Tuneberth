@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -11,7 +12,9 @@ import '../../features/library/data/cloud_audio_metadata_reader.dart';
 import '../../features/library/domain/music_track.dart';
 import '../../features/offline/data/offline_download_manager.dart';
 import '../../features/offline/data/offline_owner_endpoint.dart';
+import '../../features/offline/data/offline_schedule_reconciler.dart';
 import '../../features/offline/domain/offline_owner_protocol.dart';
+import '../../features/offline/domain/offline_schedule_outbox.dart';
 import '../auth/android_token_store.dart';
 import '../auth/auth_session.dart';
 import '../auth/token_store.dart';
@@ -23,6 +26,7 @@ import 'owner_account.dart';
 import 'owner_downloads.dart';
 import 'owner_download_authority.dart';
 import 'owner_gateway.dart';
+import 'owner_native_scheduler.dart';
 import 'owner_rpc.dart';
 import 'owner_runtime_activity.dart';
 import 'owner_wire.dart';
@@ -41,7 +45,10 @@ Future<void> runAndroidOwnerRuntime() async {
     final context = OwnerWire.object(
       await _runtimeChannel.invokeMethod<Object?>('context'),
     );
-    if (context['v'] is! int || context['v'] != 1 || context.length != 4) {
+    if (context['v'] is! int ||
+        context['v'] != 1 ||
+        context.length != 5 ||
+        context['systemScheduling'] != true) {
       throw const OwnerProtocolException();
     }
     final bootId = OwnerWire.text(context, 'bootId');
@@ -80,6 +87,25 @@ Future<void> runAndroidOwnerRuntime() async {
         case 'drain':
           await owner.close();
           return null;
+        case 'startHost':
+          final arguments = OwnerWire.object(call.arguments);
+          if (arguments.length != 3) throw const OwnerProtocolException();
+          final raw = arguments['snapshot'];
+          if (raw != null && raw is! String) {
+            throw const OwnerProtocolException();
+          }
+          await owner.startSystemHost(
+            hostId: OwnerWire.text(arguments, 'hostId'),
+            mode: OwnerWire.text(arguments, 'mode'),
+            snapshot: raw == null
+                ? null
+                : OfflineScheduleSnapshot.fromJson(jsonDecode(raw as String)),
+          );
+          return null;
+        case 'stopHost':
+          if (call.arguments is! String) throw const OwnerProtocolException();
+          await owner.stopSystemHost(call.arguments as String);
+          return null;
         default:
           throw const OwnerProtocolException();
       }
@@ -87,6 +113,11 @@ Future<void> runAndroidOwnerRuntime() async {
     // Start under a confirmed execution reference while native still retains
     // its startup/pending-attach references. Drain also awaits this operation.
     owner.startRestoration();
+    // Install before ready exposes the first mutating UI exchange. A process
+    // death between manifest commit and native replace still has a durable
+    // reconciliation wakeup, subject to the OS's scheduling constraints.
+    await owner._nativeScheduler.installRepair();
+    await owner._schedule(repair: true);
     await owner._activity.flush();
     await _runtimeChannel.invokeMethod<void>('ready');
   } catch (_) {
@@ -130,6 +161,13 @@ final class AndroidOwnerRuntime {
   Future<void>? _closingOperation;
   Future<void> _permit = Future.value();
   Future<void>? _restoration;
+  late final OwnerNativeScheduler _nativeScheduler;
+  late final OfflineScheduleReconciler _scheduleReconciler;
+  final _scheduleFlights = <Future<void>>{};
+  Future<void> _hostTail = Future.value();
+  final _hostStops = <String, Future<void>>{};
+  _SystemHost? _host;
+  int _interactiveAdmissions = 0;
 
   static Future<AndroidOwnerRuntime> open({
     required String bootId,
@@ -212,6 +250,14 @@ final class AndroidOwnerRuntime {
         );
       },
     );
+    _nativeScheduler = OwnerNativeScheduler(
+      userInitiated: () => _interactiveAdmissions > 0,
+    );
+    _scheduleReconciler = OfflineScheduleReconciler(
+      store: downloads,
+      scheduler: _nativeScheduler,
+      readCurrentSchedule: downloads.readCurrentSchedule,
+    );
     server = OwnerWireServer(
       bootId: bootId,
       dispatch: _dispatch,
@@ -264,7 +310,37 @@ final class AndroidOwnerRuntime {
       downloadHandler,
     ]) {
       if (handler.accepts(operation)) {
-        return _activity.run(() => handler.handle(operation, payload, context));
+        return _activity.run(() async {
+          final interactive =
+              operation == 'downloads.execute' &&
+              const {
+                'enqueue',
+                'enqueueBatch',
+                'resume',
+                'retry',
+              }.contains(payload['operation']);
+          if (interactive) _interactiveAdmissions++;
+          try {
+            if (operation == 'downloads.execute') {
+              // Account restoration can notify a confirmed identity while an
+              // earlier revocation is still checkpointing. Admit only after
+              // that real drain; the endpoint then checks current authority.
+              await _permit;
+            }
+            final result = await handler.handle(operation, payload, context);
+            if (interactive) {
+              // A durable mutation keeps its receipt even if OS registration
+              // fails. The outbox and preinstalled repair job retain delivery.
+              // Reinstall even if already ACKed. An explicit visible command
+              // is also the only action allowed to clear Android's user-stop
+              // fence; a duplicate admission must not disappear into idle.
+              await _schedule(repair: true).catchError((Object _) {});
+            }
+            return result;
+          } finally {
+            if (interactive) _interactiveAdmissions--;
+          }
+        });
       }
     }
     return Future.error(const OwnerProtocolException());
@@ -291,26 +367,18 @@ final class AndroidOwnerRuntime {
         ? downloads.suspendForSystem()
         : null;
     unawaited(suspension?.catchError((Object _) {}));
-    // Acquire synchronously inside the account notification, while its caller
-    // still owns a dispatch/restoration reference. The native ACK precedes
-    // granting permission, and the hold lasts through any admission/storage IO.
+    // Account authority can revoke a lease; restoring credentials cannot create
+    // one. Only a fresh, confirmed Android execution host may permit transfers.
+    if (suspension == null) {
+      if (_host == null) {
+        unawaited(_schedule(repair: true).catchError((Object _) {}));
+      }
+      return;
+    }
     final previous = _permit;
     _permit = _activity.run(() async {
       await previous.catchError((Object _) {});
-      if (_closing || identity != authority.identity) return;
-      final accountId = identity.accountId;
-      final generation = identity.generation;
-      if (accountId == null || generation == null) {
-        await suspension;
-      } else if (!downloads.executionPermitted) {
-        // This process-host permit lets accepted interactive work continue
-        // after detach. Persistent UIDT/WorkManager hosts follow separately.
-        await downloads.resumeAfterSystem(
-          accountId: accountId,
-          sessionEpoch: identity.epoch,
-          authorizationGeneration: generation,
-        );
-      }
+      await suspension;
     });
     unawaited(_permit.catchError((Object _) {}));
   }
@@ -318,6 +386,156 @@ final class AndroidOwnerRuntime {
   void _downloadsChanged() {
     _activity.setDownloadsActive(
       downloads.executionPermitted && downloads.hasActiveDownloads,
+    );
+    if (_closing) return;
+    unawaited(_schedule().catchError((Object _) {}));
+    final host = _host;
+    if (host != null &&
+        !host.starting &&
+        !downloads.hasPendingCatalogPublication &&
+        !host.targets.any(downloads.acceptsScheduledTarget)) {
+      unawaited(_finishSystemHost(host).catchError((Object _) {}));
+    }
+  }
+
+  Future<void> _schedule({bool repair = false}) {
+    if (_closing) return Future.value();
+    late final Future<void> operation;
+    // Hold native ownership before reading or delivering. The reconciler
+    // coalesces concurrent callers while retaining every commit wakeup.
+    operation = _activity
+        .run(
+          () => repair
+              ? _scheduleReconciler.repair()
+              : _scheduleReconciler.invalidate(),
+        )
+        .whenComplete(() {
+          _scheduleFlights.remove(operation);
+        });
+    _scheduleFlights.add(operation);
+    return operation;
+  }
+
+  Future<void> _queueHost(Future<void> Function() work) {
+    final operation = _hostTail
+        .catchError((Object _) {})
+        .then((_) => _activity.run(work));
+    _hostTail = operation;
+    return operation;
+  }
+
+  /// Native retains this exact JobService reference before calling Dart. The
+  /// entire committed snapshot must still match; a stale host cannot borrow a
+  /// newer admission, even from the same account and stable content ID.
+  Future<void> startSystemHost({
+    required String hostId,
+    required String mode,
+    OfflineScheduleSnapshot? snapshot,
+  }) {
+    if (_closing ||
+        hostId.isEmpty ||
+        hostId.length > 128 ||
+        !const {'uidt', 'network', 'repair'}.contains(mode) ||
+        (mode == 'repair') != (snapshot == null)) {
+      return Future.error(const OwnerProtocolException());
+    }
+    final host = _SystemHost(hostId, snapshot?.targets ?? const []);
+    _host = host;
+    // Revoke synchronously before waiting for a predecessor or restoration.
+    final suspension = downloads.suspendForSystem();
+    return _queueHost(() async {
+      await suspension;
+      if (_closing || !identical(_host, host)) return;
+      if (mode == 'repair') {
+        await _schedule(repair: true);
+      } else {
+        startRestoration();
+        await _restoration?.catchError((Object _) {});
+        if (_closing || !identical(_host, host)) return;
+        final current = await downloads.readCurrentSchedule();
+        final identity = authority.identity;
+        if (snapshot!.revision == current.revision &&
+            snapshot.hasSameTargets(current) &&
+            snapshot.targets.isNotEmpty &&
+            snapshot.targets.every(downloads.acceptsScheduledTarget) &&
+            identity.accountId != null &&
+            identity.generation != null &&
+            snapshot.targets.every(
+              (target) =>
+                  target.accountId == identity.accountId &&
+                  target.authorizationGeneration == identity.generation,
+            )) {
+          // There is no await between lease validation and entering manager's
+          // permit gate. A concurrent stop synchronously advances its fence.
+          if (!identical(_host, host) || _closing) return;
+          try {
+            await downloads.resumeAfterSystem(
+              accountId: identity.accountId!,
+              sessionEpoch: identity.epoch,
+              authorizationGeneration: identity.generation!,
+              permittedTargets: snapshot.targets,
+            );
+          } on StateError {
+            if (_closing || !identical(_host, host)) return;
+            if (identity == authority.identity) rethrow;
+            // A real authority change is an ordinary lease revocation, not a
+            // corrupt engine. The manager has already fenced that generation.
+          }
+        } else {
+          await _schedule(repair: true);
+        }
+      }
+      if (!identical(_host, host) || _closing) return;
+      host.starting = false;
+      if (mode == 'repair' ||
+          !downloads.executionPermitted ||
+          (!downloads.hasPendingCatalogPublication &&
+              !host.targets.any(downloads.acceptsScheduledTarget))) {
+        // Queue after this start operation, rather than awaiting our own tail.
+        unawaited(_finishSystemHost(host).catchError((Object _) {}));
+      }
+    });
+  }
+
+  Future<void> stopSystemHost(String hostId) {
+    final host = _host;
+    if (host == null || host.id != hostId) {
+      return _hostStops[hostId] ?? Future.value();
+    }
+    _host = null;
+    final suspension = downloads.suspendForSystem();
+    final operation = _queueHost(() async {
+      await suspension;
+      await _schedule();
+    });
+    _trackHostStop(hostId, operation);
+    return operation;
+  }
+
+  Future<void> _finishSystemHost(_SystemHost host) {
+    if (!identical(_host, host)) return Future.value();
+    _host = null;
+    final suspension = downloads.suspendForSystem();
+    final operation = _queueHost(() async {
+      await suspension;
+      await _schedule();
+      await _nativeScheduler.finish(host.id);
+    });
+    _trackHostStop(host.id, operation);
+    return operation;
+  }
+
+  void _trackHostStop(String id, Future<void> operation) {
+    _hostStops[id] = operation;
+    unawaited(
+      operation.then<void>(
+        (_) {
+          if (identical(_hostStops[id], operation)) _hostStops.remove(id);
+        },
+        onError: (Object _) {
+          // Retain a failed drain: a late stop cannot turn uncertainty into ACK.
+        },
+      ),
     );
   }
 
@@ -346,7 +564,14 @@ final class AndroidOwnerRuntime {
     await release(endpoint.close);
     await _restoration?.catchError((Object _) {});
     await _permit.catchError((Object _) {});
+    await _hostTail.catchError((Object _) {});
     await release(() => suspension);
+    await release(() async {
+      await Future.wait(_scheduleFlights.toList());
+      // Flush cancellation/completion changes before releasing the store.
+      await _scheduleReconciler.reconcile();
+    });
+    await release(_scheduleReconciler.close);
     // Checkpoint failure still drains the worker and releases its directory
     // lock in manager.close's finally block. Preserve that failure for native
     // FAILED ownership while releasing every resource we can confirm closed.
@@ -362,4 +587,11 @@ final class AndroidOwnerRuntime {
       Error.throwWithStackTrace(failure!, failureStack!);
     }
   }
+}
+
+final class _SystemHost {
+  _SystemHost(this.id, this.targets);
+  final String id;
+  final List<OfflineScheduleTarget> targets;
+  bool starting = true;
 }

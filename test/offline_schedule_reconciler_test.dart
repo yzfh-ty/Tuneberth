@@ -117,6 +117,51 @@ void main() {
 
   group('schedule outbox reconciliation', () {
     test(
+      'repair reinstalls acknowledged current state without a second ACK',
+      () async {
+        final store = _Store(_snapshot(7))..acknowledgedRevision = 7;
+        final scheduler = _Scheduler();
+        final reconciler = OfflineScheduleReconciler(
+          store: store,
+          scheduler: scheduler,
+          readCurrentSchedule: () async => store.latest!,
+        );
+        await reconciler.repair();
+        expect(scheduler.deliveries.map((value) => value.revision), [7]);
+        expect(store.acknowledgements, isEmpty);
+        await reconciler.close();
+      },
+    );
+
+    test('a commit arriving during repair is delivered before the shared flight ends', () async {
+      final store = _Store(_snapshot(1))..acknowledgedRevision = 1;
+      final scheduler = _Scheduler();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      scheduler.onReplace = (snapshot) async {
+        if (snapshot.revision == 1) {
+          entered.complete();
+          await release.future;
+        }
+      };
+      final reconciler = OfflineScheduleReconciler(
+        store: store,
+        scheduler: scheduler,
+        readCurrentSchedule: () async => store.latest!,
+      );
+      final repair = reconciler.repair();
+      await entered.future;
+      store.commit(_snapshot(2));
+      final delivery = reconciler.invalidate();
+      expect(identical(repair, delivery), isTrue);
+      release.complete();
+      await repair;
+      expect(scheduler.deliveries.map((value) => value.revision), [1, 2]);
+      expect(store.acknowledgements, [2]);
+      await reconciler.close();
+    });
+
+    test(
       'registration failure leaves durable work for an explicit retry',
       () async {
         final store = _Store(_snapshot(1));
