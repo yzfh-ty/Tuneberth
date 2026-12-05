@@ -66,7 +66,7 @@ void _expectLinked(LibraryCatalogSnapshot snapshot) {
   }
 }
 
-Future<void> _removeVersionSixRestoreSchema(DatabaseExecutor db) async {
+Future<void> _removeRestoreSchema(DatabaseExecutor db) async {
   final fences = await db.rawQuery(
     "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_%'",
   );
@@ -80,6 +80,9 @@ Future<void> _removeVersionSixRestoreSchema(DatabaseExecutor db) async {
     'backup_restore_receipt',
     'backup_playlist_origin',
     'restored_identity_reservation',
+    'backup_restore_maintenance',
+    'backup_restore_maintenance_state',
+    'backup_restore_maintenance_nonce',
   ]) {
     await db.execute('DROP TABLE $table');
   }
@@ -206,7 +209,7 @@ void main() {
 
   for (final versionThree in [false, true]) {
     test(
-      'simultaneous independent opens establish schema six on ${versionThree ? 'a version three' : 'an empty'} file',
+      'simultaneous independent opens establish schema seven on ${versionThree ? 'a version three' : 'an empty'} file',
       () async {
         final savedTrack = _track('parallel-migration');
         Map<String, Object?>? preservedRows;
@@ -231,7 +234,7 @@ void main() {
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
           );
           await old.transaction((txn) async {
-            await _removeVersionSixRestoreSchema(txn);
+            await _removeRestoreSchema(txn);
             for (final trigger in triggers) {
               final name = (trigger['name'] as String).replaceAll('"', '""');
               await txn.execute('DROP TRIGGER "$name"');
@@ -250,7 +253,7 @@ void main() {
         first = opened[0];
         second = opened[1];
         final raw = await rawConnection();
-        expect(await raw.getVersion(), 6);
+        expect(await raw.getVersion(), 7);
         final origin = await first.getBackupLibraryId();
         expect(origin, matches(RegExp(r'^[0-9a-f]{32}$')));
         expect(await second.getBackupLibraryId(), origin);
@@ -605,7 +608,7 @@ void main() {
       );
       expect(triggers, hasLength(15));
       await raw.transaction((txn) async {
-        await _removeVersionSixRestoreSchema(txn);
+        await _removeRestoreSchema(txn);
         for (final trigger in triggers) {
           final name = (trigger['name'] as String).replaceAll('"', '""');
           await txn.execute('DROP TRIGGER "$name"');
@@ -621,7 +624,7 @@ void main() {
       first = await openConnection();
       second = await openConnection();
       final inspect = await rawConnection();
-      expect(await inspect.getVersion(), 6);
+      expect(await inspect.getVersion(), 7);
       expect(
         (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
         'wal',

@@ -88,6 +88,7 @@ void main() {
   late MusicDatabase database;
   late MusicDatabase other;
   late Database raw;
+  var nonce = 0;
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('tuneberth-restore-db-');
     path = p.join(directory.path, 'library.db');
@@ -112,8 +113,17 @@ void main() {
     String character = 'a',
     MusicDatabaseBackupSnapshot? incoming,
     String library = _origin,
+    MusicDatabaseBackupSnapshot? expected,
   }) async {
-    final snapshot = await database.getBackupSnapshot();
+    final snapshot = expected ?? await database.getBackupSnapshot();
+    final active = (await database.getBackupRestoreMaintenance()).activeLease;
+    final lease =
+        active ??
+        await database.acquireBackupRestoreMaintenance(
+          bootId: 'test-boot',
+          connectionId: 'test-connection',
+          nonce: 'n${nonce++}',
+        );
     return BackupRestoreDatabaseRequest(
       archiveDigest: _digest(character),
       sourceLibraryId: library,
@@ -121,7 +131,15 @@ void main() {
       expectedCatalogRevision: snapshot.catalogRevision,
       expectedLocalRevision: snapshot.localRevision,
       preferencesPayload: '{"deterministic":"target"}',
+      maintenanceLease: lease,
     );
+  }
+
+  Future<void> complete(String digest, {MusicDatabase? connection}) async {
+    final db = connection ?? database;
+    final lease = (await db.getBackupRestoreMaintenance()).activeLease!;
+    await db.completeBackupRestore(digest, maintenanceLease: lease);
+    await db.releaseBackupRestoreMaintenance(lease);
   }
 
   test('merge preserves full metadata, timestamps, sparse positions, empty playlists and source isolation', () async {
@@ -205,7 +223,7 @@ void main() {
         restarted.clearHistory(),
         throwsA(isA<DatabaseException>()),
       );
-      await restarted.completeBackupRestore(receipt.archiveDigest);
+      await complete(receipt.archiveDigest, connection: restarted);
       expect(await restarted.getPendingBackupRestore(), isNull);
       await other.setFavorite(imported, false);
       expect(await other.getFavoriteIds(), isEmpty);
@@ -218,12 +236,13 @@ void main() {
     test(
       'stale $changed revision rejects without data or journal writes',
       () async {
-        final plan = await request();
+        final expected = await database.getBackupSnapshot();
         if (changed == 'catalog') {
           await other.createPlaylist('同时写入');
         } else {
           await other.setLocalSources(['/changed']);
         }
+        final plan = await request(expected: expected);
         final before = await database.getBackupSnapshot();
         await expectLater(
           database.commitBackupRestore(plan),
@@ -248,13 +267,13 @@ void main() {
     () async {
       final plan = await request();
       await database.commitBackupRestore(plan);
-      await database.completeBackupRestore(plan.archiveDigest);
+      await complete(plan.archiveDigest);
       await database.renamePlaylist(
         (await database.getPlaylists()).first.id,
         '用户的新名称',
       );
       final revision = await database.getCatalogRevision();
-      final repeated = await other.commitBackupRestore(plan);
+      final repeated = await other.commitBackupRestore(await request());
       expect(repeated.preferencesPending, false);
       expect(await database.getCatalogRevision(), revision);
       expect(
@@ -287,7 +306,7 @@ void main() {
 
   test('ordinary source rescans cannot delete imported associations', () async {
     await database.commitBackupRestore(await request());
-    await database.completeBackupRestore(_digest('a'));
+    await complete(_digest('a'));
     for (final source in [
       MusicSourceType.cloud115,
       MusicSourceType.local,
@@ -306,7 +325,7 @@ void main() {
     'later archives preserve local history and append only new playlist items',
     () async {
       await database.commitBackupRestore(await request());
-      await database.completeBackupRestore(_digest('a'));
+      await complete(_digest('a'));
       final imported = backupRestoredTrackId(_origin, _track.id);
       await raw.update(
         'play_history',
@@ -355,7 +374,7 @@ void main() {
         ],
       );
       await database.commitBackupRestore(await request(incoming: first));
-      await database.completeBackupRestore(_digest('a'));
+      await complete(_digest('a'));
       final before = await database.getCatalogRevision();
       final next = _incoming(
         tracks: [
@@ -389,7 +408,7 @@ void main() {
 
   test('rebackup flattens track, playlist and reservation origins and preserves deletion tombstones', () async {
     await database.commitBackupRestore(await request());
-    await database.completeBackupRestore(_digest('a'));
+    await complete(_digest('a'));
     final importedPlaylist = (await database.getBackupSnapshot()).playlists
         .firstWhere((row) => row.originPlaylistId == 10);
     await database.deletePlaylist(importedPlaylist.id);
@@ -398,6 +417,11 @@ void main() {
     final destination = await MusicDatabase.openInMemory();
     try {
       final initial = await destination.getBackupSnapshot();
+      final lease = await destination.acquireBackupRestoreMaintenance(
+        bootId: 'test-boot',
+        connectionId: 'destination',
+        nonce: 'first',
+      );
       await destination.commitBackupRestore(
         BackupRestoreDatabaseRequest(
           archiveDigest: _digest('b'),
@@ -406,9 +430,13 @@ void main() {
           expectedCatalogRevision: initial.catalogRevision,
           expectedLocalRevision: initial.localRevision,
           preferencesPayload: '{}',
+          maintenanceLease: lease,
         ),
       );
-      await destination.completeBackupRestore(_digest('b'));
+      await destination.completeBackupRestore(
+        _digest('b'),
+        maintenanceLease: lease,
+      );
       final after = await destination.getBackupSnapshot();
       expect(
         after.tracks.single.track.id,
@@ -423,6 +451,7 @@ void main() {
         expectedCatalogRevision: after.catalogRevision,
         expectedLocalRevision: after.localRevision,
         preferencesPayload: '{}',
+        maintenanceLease: lease,
       );
       final receipt = await destination.commitBackupRestore(originalAgain);
       expect(receipt.addedTracks, 0);
@@ -606,6 +635,9 @@ void main() {
         'backup_restore_pending',
         'backup_playlist_origin',
         'restored_identity_reservation',
+        'backup_restore_maintenance',
+        'backup_restore_maintenance_state',
+        'backup_restore_maintenance_nonce',
       };
       final oldSchema = await databaseFactoryFfi.openDatabase(
         migrationPath,
@@ -628,6 +660,9 @@ void main() {
         await oldSchema.execute('DROP TABLE backup_restore_receipt');
         await oldSchema.execute('DROP TABLE backup_playlist_origin');
         await oldSchema.execute('DROP TABLE restored_identity_reservation');
+        await oldSchema.execute('DROP TABLE backup_restore_maintenance');
+        await oldSchema.execute('DROP TABLE backup_restore_maintenance_state');
+        await oldSchema.execute('DROP TABLE backup_restore_maintenance_nonce');
         await oldSchema.execute(
           'ALTER TABLE music_track DROP COLUMN restored_origin_json',
         );
@@ -714,7 +749,7 @@ void main() {
           options: OpenDatabaseOptions(singleInstance: false),
         );
         try {
-          expect(await inspection.getVersion(), 6);
+          expect(await inspection.getVersion(), 7);
           final restoredTables = await inspection.query(
             'sqlite_master',
             columns: ['name'],

@@ -2,7 +2,6 @@ import 'dart:io';
 
 import '../storage/app_preferences.dart';
 import '../storage/music_database.dart';
-import '../storage/music_database_restore.dart';
 import 'backup_archive.dart';
 import 'backup_archive_file_store.dart';
 
@@ -33,10 +32,12 @@ final class BackupExportService {
     // the destination's own origin with an archive's source identity.
     final libraryId = await _database.getBackupLibraryId();
     return _preferences.withExportSnapshot((preferences) async {
-      if (await _database.getPendingBackupRestore() != null) {
-        throw const BackupRestoreException('请先完成上次备份恢复，再导出备份');
-      }
-      final database = await _database.getBackupSnapshot();
+      // The maintenance check and rows belong to the same SQLite snapshot;
+      // checking separately could admit an export after another engine starts
+      // restoring, producing old preferences with newly merged library rows.
+      final database = await _database.getBackupSnapshot(
+        requireNoRestoreMaintenance: true,
+      );
       return BackupArchive(
         sourceLibraryId: libraryId,
         createdAtMillis: _clock().millisecondsSinceEpoch,

@@ -66,7 +66,7 @@ class MusicDatabase {
         final db = await factory.openDatabase(
           path,
           options: OpenDatabaseOptions(
-            version: 6,
+            version: 7,
             // Native sqflite shares database IDs across engines by default,
             // but does not reference-count their closes. Each owner closes
             // only its own connection after draining its operations.
@@ -223,6 +223,7 @@ class MusicDatabase {
     await _createCatalogState(db);
     await _createBackupOrigin(db);
     await _createBackupRestoreState(db);
+    await _createBackupRestoreMaintenanceState(db);
   }
 
   static Future<void> _createBackupOrigin(Database db) async {
@@ -345,6 +346,9 @@ class MusicDatabase {
       // Null preserves the legacy millisecond decoder without rewriting rows
       // or advancing the catalog revision during schema-only migration.
       await _createBackupRestoreState(db);
+    }
+    if (oldVersion < 7) {
+      await _createBackupRestoreMaintenanceState(db);
     }
   }
 
@@ -859,8 +863,14 @@ class MusicDatabase {
   /// Reads all SQLite user data through one transaction executor. Live DB/WAL
   /// files are never copied, and recent-history or UI projection limits do not
   /// truncate the export. Revisions describe this exact committed row set.
-  Future<MusicDatabaseBackupSnapshot> getBackupSnapshot() async {
+  Future<MusicDatabaseBackupSnapshot> getBackupSnapshot({
+    bool requireNoRestoreMaintenance = false,
+  }) async {
     final data = await _transaction((txn) async {
+      if (requireNoRestoreMaintenance &&
+          (await _readRestoreMaintenance(txn)).blocked) {
+        throw const BackupRestoreException('恢复维护尚未完成，请稍后再导出备份');
+      }
       final catalogRevision = await _readCatalogRevision(txn);
       final localStates = await txn.query('local_library_state');
       if (localStates.length != 1 ||

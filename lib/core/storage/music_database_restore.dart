@@ -1,5 +1,104 @@
 import 'music_database_snapshot.dart';
 
+/// A bounded durable replay ledger is never silently evicted: old acquire
+/// nonces must not become fresh capabilities after another lease is released.
+const backupRestoreMaintenanceNonceLimit = 4096;
+
+/// Process/connection-bound authority for one drained restore maintenance slot.
+/// These values are local capabilities, never archive provenance or credentials.
+final class BackupRestoreMaintenanceLease {
+  const BackupRestoreMaintenanceLease({
+    required this.bootId,
+    required this.connectionId,
+    required this.generation,
+    required this.token,
+    required this.nonce,
+  });
+
+  final String bootId;
+  final String connectionId;
+  final int generation;
+  final String token;
+  final String nonce;
+
+  void validate() {
+    final identifier = RegExp(r'^[A-Za-z0-9_.:-]{1,128}$');
+    if (!identifier.hasMatch(bootId) ||
+        !identifier.hasMatch(connectionId) ||
+        !identifier.hasMatch(nonce) ||
+        generation <= 0 ||
+        generation > 0x7fffffffffffffff ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(token)) {
+      throw const BackupRestoreException('恢复维护凭据无效');
+    }
+  }
+
+  Map<String, Object?> toJson() {
+    validate();
+    return {
+      'bootId': bootId,
+      'connectionId': connectionId,
+      'generation': generation,
+      'token': token,
+      'nonce': nonce,
+    };
+  }
+
+  static BackupRestoreMaintenanceLease fromJson(Object? value) {
+    if (value is! Map ||
+        value.length != 5 ||
+        !value.keys.toSet().containsAll({
+          'bootId',
+          'connectionId',
+          'generation',
+          'token',
+          'nonce',
+        }) ||
+        value['bootId'] is! String ||
+        value['connectionId'] is! String ||
+        value['generation'] is! int ||
+        value['token'] is! String ||
+        value['nonce'] is! String) {
+      throw const BackupRestoreException('恢复维护凭据无效');
+    }
+    final lease = BackupRestoreMaintenanceLease(
+      bootId: value['bootId'] as String,
+      connectionId: value['connectionId'] as String,
+      generation: value['generation'] as int,
+      token: value['token'] as String,
+      nonce: value['nonce'] as String,
+    );
+    lease.validate();
+    return lease;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BackupRestoreMaintenanceLease &&
+      bootId == other.bootId &&
+      connectionId == other.connectionId &&
+      generation == other.generation &&
+      token == other.token &&
+      nonce == other.nonce;
+
+  @override
+  int get hashCode =>
+      Object.hash(bootId, connectionId, generation, token, nonce);
+
+  @override
+  String toString() => 'BackupRestoreMaintenanceLease(generation: $generation)';
+}
+
+/// One atomic projection. A pending restore remains blocked after its old
+/// connection releases, until a new lease confirms the same preference target.
+final class BackupRestoreMaintenanceState {
+  const BackupRestoreMaintenanceState({this.activeLease, this.pendingDigest});
+
+  final BackupRestoreMaintenanceLease? activeLease;
+  final String? pendingDigest;
+  bool get blocked => activeLease != null || pendingDigest != null;
+}
+
 /// Internal validated input to one SQLite merge. The public restore service
 /// validates the complete archive and issues a preview before constructing it.
 final class BackupRestoreDatabaseRequest {
@@ -10,6 +109,7 @@ final class BackupRestoreDatabaseRequest {
     required this.expectedCatalogRevision,
     required this.expectedLocalRevision,
     required this.preferencesPayload,
+    required this.maintenanceLease,
   });
 
   final String archiveDigest;
@@ -18,6 +118,7 @@ final class BackupRestoreDatabaseRequest {
   final int expectedCatalogRevision;
   final int expectedLocalRevision;
   final String preferencesPayload;
+  final BackupRestoreMaintenanceLease maintenanceLease;
 }
 
 final class BackupRestoreReceipt {

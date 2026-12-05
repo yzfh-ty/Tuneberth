@@ -1,5 +1,152 @@
 part of 'music_database.dart';
 
+const _restoreFencedTables = [
+  'music_track',
+  'favorite',
+  'playlist',
+  'playlist_item',
+  'play_history',
+  'local_library_state',
+  'local_identity_reservation',
+  'restored_identity_reservation',
+  'backup_playlist_origin',
+];
+
+Future<void> _createBackupRestoreMaintenanceState(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE backup_restore_maintenance_state (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      generation INTEGER NOT NULL CHECK(typeof(generation) = 'integer' AND generation >= 0)
+    )
+  ''');
+  await db.insert('backup_restore_maintenance_state', {
+    'singleton': 1,
+    'generation': 0,
+  });
+  await db.execute('''
+    CREATE TABLE backup_restore_maintenance (
+      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+      boot_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      generation INTEGER NOT NULL UNIQUE,
+      token TEXT NOT NULL UNIQUE,
+      nonce TEXT NOT NULL
+    )
+  ''');
+  await db.execute('''
+    CREATE TABLE backup_restore_maintenance_nonce (
+      boot_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      generation INTEGER NOT NULL UNIQUE,
+      PRIMARY KEY(boot_id, connection_id, nonce)
+    )
+  ''');
+  // Upgrade the v6 journal-only fence. A reservation is retained until the
+  // runtime graph is rebuilt, including after the pending journal is cleared.
+  for (final table in _restoreFencedTables) {
+    for (final action in const ['INSERT', 'UPDATE', 'DELETE']) {
+      final name = 'restore_fence_${table}_${action.toLowerCase()}';
+      await db.execute('DROP TRIGGER $name');
+      await db.execute('''
+        CREATE TRIGGER $name BEFORE $action ON $table
+        WHEN EXISTS(SELECT 1 FROM backup_restore_pending)
+          OR EXISTS(SELECT 1 FROM backup_restore_maintenance)
+        BEGIN
+          SELECT RAISE(ABORT, 'Backup restore requires recovery');
+        END
+      ''');
+    }
+  }
+}
+
+Map<String, Object?> _maintenanceRow(BackupRestoreMaintenanceLease lease) => {
+  'singleton': 1,
+  'boot_id': lease.bootId,
+  'connection_id': lease.connectionId,
+  'generation': lease.generation,
+  'token': lease.token,
+  'nonce': lease.nonce,
+};
+
+Future<BackupRestoreMaintenanceState> _readRestoreMaintenance(
+  DatabaseExecutor db,
+) async {
+  final states = await db.query('backup_restore_maintenance_state');
+  if (states.length != 1 ||
+      states.single['singleton'] != 1 ||
+      states.single['generation'] is! int ||
+      (states.single['generation'] as int) < 0) {
+    throw const BackupRestoreException('恢复维护状态无效，请修复数据后重试');
+  }
+  final active = await db.query('backup_restore_maintenance');
+  final ledgerSummary = (await db.rawQuery('''
+    SELECT COUNT(*) AS count, COALESCE(MAX(generation), 0) AS maximum,
+      COALESCE(MIN(generation), 0) AS minimum
+    FROM backup_restore_maintenance_nonce
+  ''')).single;
+  final generation = states.single['generation'] as int;
+  if (ledgerSummary['count'] != generation ||
+      ledgerSummary['maximum'] != generation ||
+      ledgerSummary['minimum'] != (generation == 0 ? 0 : 1) ||
+      generation > backupRestoreMaintenanceNonceLimit) {
+    throw const BackupRestoreException('恢复维护状态无效，请修复数据后重试');
+  }
+  BackupRestoreMaintenanceLease? lease;
+  if (active.isNotEmpty) {
+    if (active.length != 1 || active.single['singleton'] != 1) {
+      throw const BackupRestoreException('恢复维护状态无效，请修复数据后重试');
+    }
+    final row = active.single;
+    lease = BackupRestoreMaintenanceLease.fromJson({
+      'bootId': row['boot_id'],
+      'connectionId': row['connection_id'],
+      'generation': row['generation'],
+      'token': row['token'],
+      'nonce': row['nonce'],
+    });
+    final ledger = await db.query(
+      'backup_restore_maintenance_nonce',
+      where: 'boot_id = ? AND connection_id = ? AND nonce = ?',
+      whereArgs: [lease.bootId, lease.connectionId, lease.nonce],
+    );
+    if (states.single['generation'] != lease.generation ||
+        ledger.length != 1 ||
+        ledger.single['generation'] != lease.generation) {
+      throw const BackupRestoreException('恢复维护状态无效，请修复数据后重试');
+    }
+  }
+  final pending = await db.query('backup_restore_pending');
+  final pendingReceipts = await db.query(
+    'backup_restore_receipt',
+    where: 'preferences_pending = 1',
+  );
+  String? digest;
+  if (pending.isNotEmpty || pendingReceipts.isNotEmpty) {
+    if (pending.length != 1 ||
+        pending.single['singleton'] != 1 ||
+        pendingReceipts.length != 1 ||
+        pending.single['digest'] != pendingReceipts.single['digest']) {
+      throw const BackupRestoreException('恢复记录无效，请修复数据后重试');
+    }
+    digest = _restoreReceipt(pendingReceipts.single).archiveDigest;
+  }
+  return BackupRestoreMaintenanceState(
+    activeLease: lease,
+    pendingDigest: digest,
+  );
+}
+
+Future<void> _requireRestoreMaintenance(
+  DatabaseExecutor db,
+  BackupRestoreMaintenanceLease lease,
+) async {
+  lease.validate();
+  if ((await _readRestoreMaintenance(db)).activeLease != lease) {
+    throw const BackupRestoreException('恢复维护凭据已失效，请重新进入恢复流程', stale: true);
+  }
+}
+
 Future<void> _createBackupRestoreState(DatabaseExecutor db) async {
   await db.execute('''
     CREATE TABLE backup_restore_receipt (
@@ -37,17 +184,7 @@ Future<void> _createBackupRestoreState(DatabaseExecutor db) async {
   // fence *other engines* too, including Owner catalog/history/source writes.
   // Reads and receipt recovery remain available. The merge installs the
   // journal last, and completion releases it only after preference readback.
-  for (final table in const [
-    'music_track',
-    'favorite',
-    'playlist',
-    'playlist_item',
-    'play_history',
-    'local_library_state',
-    'local_identity_reservation',
-    'restored_identity_reservation',
-    'backup_playlist_origin',
-  ]) {
+  for (final table in _restoreFencedTables) {
     for (final action in const ['INSERT', 'UPDATE', 'DELETE']) {
       await db.execute('''
         CREATE TRIGGER restore_fence_${table}_${action.toLowerCase()}
@@ -97,6 +234,99 @@ BackupRestoreReceipt _restoreReceipt(Map<String, Object?> row) {
 }
 
 extension BackupRestoreDatabaseOperations on MusicDatabase {
+  /// One SQLite snapshot of the persistent gate, including a journal left by a
+  /// prior connection. Different boot IDs do not authorize takeover.
+  Future<BackupRestoreMaintenanceState> getBackupRestoreMaintenance() =>
+      _transaction(_readRestoreMaintenance, exclusive: false);
+
+  Future<void> requireBackupRestoreMaintenance(
+    BackupRestoreMaintenanceLease lease,
+  ) => _transaction(
+    (txn) => _requireRestoreMaintenance(txn, lease),
+    exclusive: false,
+  );
+
+  Future<BackupRestoreMaintenanceLease> acquireBackupRestoreMaintenance({
+    required String bootId,
+    required String connectionId,
+    required String nonce,
+  }) async {
+    final identifier = RegExp(r'^[A-Za-z0-9_.:-]{1,128}$');
+    if (!identifier.hasMatch(bootId) ||
+        !identifier.hasMatch(connectionId) ||
+        !identifier.hasMatch(nonce)) {
+      throw const BackupRestoreException('恢复维护请求无效');
+    }
+    return _transaction((txn) async {
+      final state = await _readRestoreMaintenance(txn);
+      final active = state.activeLease;
+      if (active != null) {
+        if (active.bootId == bootId &&
+            active.connectionId == connectionId &&
+            active.nonce == nonce) {
+          return active;
+        }
+        throw const BackupRestoreException('其他恢复维护仍在进行，请稍后重试');
+      }
+      if ((await txn.query(
+        'backup_restore_maintenance_nonce',
+        where: 'boot_id = ? AND connection_id = ? AND nonce = ?',
+        whereArgs: [bootId, connectionId, nonce],
+      )).isNotEmpty) {
+        throw const BackupRestoreException('恢复维护请求已失效，请重新进入恢复流程', stale: true);
+      }
+      final count =
+          (await txn.rawQuery(
+                'SELECT COUNT(*) FROM backup_restore_maintenance_nonce',
+              )).single.values.single!
+              as int;
+      if (count >= backupRestoreMaintenanceNonceLimit) {
+        throw const BackupRestoreException('恢复维护记录已达上限，请修复数据后重试');
+      }
+      final generation =
+          (await txn.query('backup_restore_maintenance_state'))
+                  .single['generation']
+              as int;
+      if (generation == 0x7fffffffffffffff) {
+        throw const BackupRestoreException('恢复维护代次已达上限，请修复数据后重试');
+      }
+      final random = Random.secure();
+      final lease = BackupRestoreMaintenanceLease(
+        bootId: bootId,
+        connectionId: connectionId,
+        generation: generation + 1,
+        token: List.generate(
+          32,
+          (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+        ).join(),
+        nonce: nonce,
+      );
+      await txn.update('backup_restore_maintenance_state', {
+        'generation': lease.generation,
+      });
+      await txn.insert('backup_restore_maintenance_nonce', {
+        'boot_id': bootId,
+        'connection_id': connectionId,
+        'nonce': nonce,
+        'generation': lease.generation,
+      });
+      await txn.insert('backup_restore_maintenance', _maintenanceRow(lease));
+      return lease;
+    });
+  }
+
+  Future<BackupRestoreMaintenanceState> releaseBackupRestoreMaintenance(
+    BackupRestoreMaintenanceLease lease,
+  ) async {
+    lease.validate();
+    return _transaction((txn) async {
+      final state = await _readRestoreMaintenance(txn);
+      if (state.activeLease != lease) return state;
+      await txn.delete('backup_restore_maintenance');
+      return _readRestoreMaintenance(txn);
+    });
+  }
+
   Future<BackupRestoreReceipt?> getBackupRestoreReceipt(String digest) async {
     final rows = await _db.query(
       'backup_restore_receipt',
@@ -133,33 +363,47 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
         );
       }, exclusive: false);
 
-  Future<BackupRestoreReceipt> completeBackupRestore(String digest) =>
-      _transaction((txn) async {
-        final receipts = await txn.query(
-          'backup_restore_receipt',
-          where: 'digest = ?',
-          whereArgs: [digest],
-        );
-        if (receipts.isEmpty) throw const BackupRestoreException('恢复记录不存在');
-        final receipt = _restoreReceipt(receipts.single);
-        if (!receipt.preferencesPending) return receipt;
-        final pending = await txn.query('backup_restore_pending');
-        if (pending.length != 1 || pending.single['digest'] != digest) {
-          throw const BackupRestoreException('恢复记录不一致，请修复数据后重试');
-        }
-        await txn.delete(
-          'backup_restore_pending',
-          where: 'digest = ?',
-          whereArgs: [digest],
-        );
-        await txn.update(
-          'backup_restore_receipt',
-          {'preferences_pending': 0},
-          where: 'digest = ?',
-          whereArgs: [digest],
-        );
-        return _restoreReceipt({...receipts.single, 'preferences_pending': 0});
-      });
+  /// Confirms preferences while holding the same write transaction that
+  /// validates the capability and completes its journal. [applyPreferences]
+  /// must only write the deterministic preference target; it must not access
+  /// this or another SQLite connection, or wait for a maintenance release.
+  /// Its failure leaves the journal intact and is never replayed internally.
+  Future<BackupRestoreReceipt> completeBackupRestore(
+    String digest, {
+    required BackupRestoreMaintenanceLease maintenanceLease,
+    Future<void> Function()? applyPreferences,
+  }) => _transaction((txn) async {
+    await _requireRestoreMaintenance(txn, maintenanceLease);
+    final receipts = await txn.query(
+      'backup_restore_receipt',
+      where: 'digest = ?',
+      whereArgs: [digest],
+    );
+    if (receipts.isEmpty) throw const BackupRestoreException('恢复记录不存在');
+    final receipt = _restoreReceipt(receipts.single);
+    if (!receipt.preferencesPending) return receipt;
+    final pending = await txn.query('backup_restore_pending');
+    if (pending.length != 1 || pending.single['digest'] != digest) {
+      throw const BackupRestoreException('恢复记录不一致，请修复数据后重试');
+    }
+    // Keep the SQLite write reservation across the confirmed preference
+    // target. Revocation cannot race a delayed preference write from an
+    // old engine. A failure rolls back this journal completion and leaves
+    // its deterministic target available for recovery, never replayed here.
+    await applyPreferences?.call();
+    await txn.delete(
+      'backup_restore_pending',
+      where: 'digest = ?',
+      whereArgs: [digest],
+    );
+    await txn.update(
+      'backup_restore_receipt',
+      {'preferences_pending': 0},
+      where: 'digest = ?',
+      whereArgs: [digest],
+    );
+    return _restoreReceipt({...receipts.single, 'preferences_pending': 0});
+  });
 
   /// The only new-restore mutation: data, identity maps, receipt, and the exact
   /// desired preference target either all commit or all roll back. No entered
@@ -217,6 +461,7 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
     }
 
     return _transaction((txn) async {
+      await _requireRestoreMaintenance(txn, request.maintenanceLease);
       final oldReceipt = await txn.query(
         'backup_restore_receipt',
         where: 'digest = ?',
@@ -232,6 +477,10 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
           local['revision'] != request.expectedLocalRevision) {
         throw const BackupRestoreException('曲库已发生变化，请重新预览备份后重试', stale: true);
       }
+      // SQLite's write transaction excludes competing writers while the
+      // capability is temporarily removed. Any failure rolls this deletion
+      // back; success reinstalls the reservation before installing the journal.
+      await txn.delete('backup_restore_maintenance');
       final existing = {
         for (final row in await txn.query('music_track'))
           row['id'] as String: row,
@@ -405,6 +654,10 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
       final committedRevision = await MusicDatabase._readCatalogRevision(txn);
+      await txn.insert(
+        'backup_restore_maintenance',
+        _maintenanceRow(request.maintenanceLease),
+      );
       await txn.insert('backup_restore_receipt', {
         'digest': request.archiveDigest,
         'added_tracks': addedTracks,

@@ -7,6 +7,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:tuneberth/core/backup/backup_export_service.dart';
 import 'package:tuneberth/core/storage/app_preferences.dart';
 import 'package:tuneberth/core/storage/music_database.dart';
+import 'package:tuneberth/core/storage/music_database_restore.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
 
 void main() {
@@ -95,6 +96,9 @@ void main() {
         await old.execute('DROP TRIGGER ${row['name']}');
       }
       for (final table in [
+        'backup_restore_maintenance',
+        'backup_restore_maintenance_nonce',
+        'backup_restore_maintenance_state',
         'backup_restore_pending',
         'backup_restore_receipt',
         'backup_playlist_origin',
@@ -122,7 +126,7 @@ void main() {
       expect(await (await open()).getBackupLibraryId(), id);
       expect(
         (await (await raw()).rawQuery('PRAGMA user_version')).single.values,
-        [6],
+        [7],
       );
     },
   );
@@ -185,6 +189,41 @@ void main() {
       await db.createPlaylist('后来的歌单');
       expect(capture.preferences.volume, 0.4);
       expect(capture.database.playlists, hasLength(1));
+    },
+  );
+
+  test(
+    'independent maintenance reservation blocks capture until release',
+    () async {
+      final db = await open();
+      final other = await open();
+      final preferences = await AppPreferences.load();
+      final exporter = BackupExportService(
+        database: db,
+        preferences: preferences,
+      );
+      final before = await exporter.capture();
+      final lease = await other.acquireBackupRestoreMaintenance(
+        bootId: 'capture-boot',
+        connectionId: 'other-engine',
+        nonce: 'capture-maintenance',
+      );
+      expect(await other.getPendingBackupRestore(), isNull);
+      await expectLater(
+        exporter.capture(),
+        throwsA(isA<BackupRestoreException>()),
+      );
+      // Diagnostic snapshots remain readable; only public portable capture is
+      // refused, including the reservation-only interval before a merge.
+      expect(
+        (await db.getBackupSnapshot()).catalogRevision,
+        before.database.catalogRevision,
+      );
+      await other.releaseBackupRestoreMaintenance(lease);
+      final after = await exporter.capture();
+      expect(after.database.catalogRevision, before.database.catalogRevision);
+      expect(after.database.localRevision, before.database.localRevision);
+      expect(after.sourceLibraryId, before.sourceLibraryId);
     },
   );
 }

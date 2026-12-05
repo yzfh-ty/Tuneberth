@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:crypto/crypto.dart';
 
 import '../../features/playback/domain/playback_session_snapshot.dart';
@@ -9,7 +11,11 @@ import 'backup_archive.dart';
 import 'backup_restore_identity.dart';
 
 export '../storage/music_database_restore.dart'
-    show BackupRestoreException, BackupRestoreReceipt;
+    show
+        BackupRestoreException,
+        BackupRestoreReceipt,
+        BackupRestoreMaintenanceLease,
+        BackupRestoreMaintenanceState;
 
 /// A read-only, single-use preview issued by one [BackupRestoreService].
 ///
@@ -51,14 +57,28 @@ final class BackupRestorePreview {
 ///
 /// Callers must first drain the player's session/history/settings writers and
 /// keep controllers unavailable until this operation or recovery completes.
-/// SQLite additionally fences other connections while preferences are pending.
+/// SQLite additionally fences other connections from maintenance acquisition
+/// until explicit release, including after the preference journal completes.
 /// A platform write failure leaves the stored target intact; startup recovery
 /// applies that target before exposing ordinary app controllers.
 final class BackupRestoreService {
-  BackupRestoreService({required this._database, required this._preferences});
+  BackupRestoreService({
+    required this._database,
+    required this._preferences,
+    this._maintenanceLease,
+  });
 
   final MusicDatabase _database;
   final AppPreferences _preferences;
+  // A runtime host keeps this externally acquired lease across graph rebuild.
+  // A standalone caller already owns/drains its writers and gets a temporary
+  // lease for this operation. Neither path infers orphan ownership from time,
+  // process IDs, or an old boot ID.
+  final BackupRestoreMaintenanceLease? _maintenanceLease;
+  BackupRestoreMaintenanceLease? _ownedMaintenance;
+  String? _acquisitionNonce;
+  final String _connectionId = 'restore-service:${_randomIdentity()}';
+  static final String _processBootId = 'restore-service:${_randomIdentity()}';
   final Object _identity = Object();
   static const _codec = BackupArchiveCodec();
   bool _active = false;
@@ -121,48 +141,62 @@ final class BackupRestoreService {
     _beginOperation();
     preview._claimed = true;
     try {
-      return await _preferences.withRestoreAccess((access) async {
-        final previous = await _database.getBackupRestoreReceipt(
-          preview.archiveDigest,
-        );
-        if (previous != null) {
-          if (!previous.preferencesPending) return previous;
-          return _resumeJournal(access, preview.archiveDigest);
+      final completed = await _database.getBackupRestoreReceipt(
+        preview.archiveDigest,
+      );
+      if (completed != null && !completed.preferencesPending) {
+        if (_ownedMaintenance != null) {
+          await _releaseOwnedMaintenance();
         }
-        if (await _database.getPendingBackupRestore() != null) {
-          throw const BackupRestoreException('请先完成上次备份恢复，再导入其他备份');
-        }
-        final current = BackupArchiveCodec.encodePreferences(access.snapshot());
-        if (current != preview._destinationPreferences) {
-          throw const BackupRestoreException('设置已发生变化，请重新预览备份', stale: true);
-        }
-        BackupRestoreReceipt receipt;
-        try {
-          receipt = await _database.commitBackupRestore(
-            BackupRestoreDatabaseRequest(
-              archiveDigest: preview.archiveDigest,
-              sourceLibraryId: preview._archive.sourceLibraryId,
-              incoming: preview._archive.database,
-              expectedCatalogRevision: preview.expectedCatalogRevision,
-              expectedLocalRevision: preview.expectedLocalRevision,
-              preferencesPayload: preview._targetPreferences,
-            ),
-          );
-        } catch (error) {
-          // COMMIT may have succeeded even when its response was lost. Query
-          // the durable identity, never run the merge a second time here.
-          final confirmed = await _database.getBackupRestoreReceipt(
+        return completed;
+      }
+      return await _withMaintenance(
+        (lease) => _preferences.withRestoreAccess((access) async {
+          final previous = await _database.getBackupRestoreReceipt(
             preview.archiveDigest,
           );
-          if (confirmed == null) {
-            if (error is BackupRestoreException) rethrow;
-            throw const BackupRestoreException('备份恢复未完成，请重新预览后重试');
+          if (previous != null) {
+            if (!previous.preferencesPending) return previous;
+            return _resumeJournal(access, preview.archiveDigest, lease);
           }
-          receipt = confirmed;
-        }
-        if (!receipt.preferencesPending) return receipt;
-        return _resumeJournal(access, preview.archiveDigest);
-      });
+          if (await _database.getPendingBackupRestore() != null) {
+            throw const BackupRestoreException('请先完成上次备份恢复，再导入其他备份');
+          }
+          final current = BackupArchiveCodec.encodePreferences(
+            access.snapshot(),
+          );
+          if (current != preview._destinationPreferences) {
+            throw const BackupRestoreException('设置已发生变化，请重新预览备份', stale: true);
+          }
+          BackupRestoreReceipt receipt;
+          try {
+            receipt = await _database.commitBackupRestore(
+              BackupRestoreDatabaseRequest(
+                maintenanceLease: lease,
+                archiveDigest: preview.archiveDigest,
+                sourceLibraryId: preview._archive.sourceLibraryId,
+                incoming: preview._archive.database,
+                expectedCatalogRevision: preview.expectedCatalogRevision,
+                expectedLocalRevision: preview.expectedLocalRevision,
+                preferencesPayload: preview._targetPreferences,
+              ),
+            );
+          } catch (error) {
+            // COMMIT may have succeeded even when its response was lost. Query
+            // the durable identity, never run the merge a second time here.
+            final confirmed = await _database.getBackupRestoreReceipt(
+              preview.archiveDigest,
+            );
+            if (confirmed == null) {
+              if (error is BackupRestoreException) rethrow;
+              throw const BackupRestoreException('备份恢复未完成，请重新预览后重试');
+            }
+            receipt = confirmed;
+          }
+          if (!receipt.preferencesPending) return receipt;
+          return _resumeJournal(access, preview.archiveDigest, lease);
+        }),
+      );
     } on BackupRestoreException {
       rethrow;
     } catch (_) {
@@ -177,17 +211,119 @@ final class BackupRestoreService {
   Future<BackupRestoreReceipt?> recoverPending() async {
     _beginOperation();
     try {
-      return await _preferences.withRestoreAccess((access) async {
-        final pending = await _database.getPendingBackupRestore();
-        if (pending == null) return null;
-        return _applyJournal(access, pending);
-      });
+      // Ordinary startup with no pending restore must not consume durable
+      // maintenance identities or manufacture a maintenance interval.
+      final state = await _database.getBackupRestoreMaintenance();
+      if (state.pendingDigest == null) {
+        final attempted = _acquisitionNonce;
+        final active = state.activeLease;
+        if (attempted != null &&
+            active != null &&
+            active.bootId == _processBootId &&
+            active.connectionId == _connectionId &&
+            active.nonce == attempted) {
+          _ownedMaintenance = active;
+          _acquisitionNonce = null;
+        }
+        if (_ownedMaintenance != null) {
+          await _releaseOwnedMaintenance();
+          return null;
+        }
+        final external = _maintenanceLease;
+        if (external != null) {
+          await _database.requireBackupRestoreMaintenance(external);
+        } else if (state.activeLease != null) {
+          throw const BackupRestoreException('恢复维护尚未结束，请先由原维护连接完成或释放');
+        }
+        return null;
+      }
+      return await _withMaintenance(
+        (lease) => _preferences.withRestoreAccess((access) async {
+          final pending = await _database.getPendingBackupRestore();
+          if (pending == null) return null;
+          return _applyJournal(access, pending, lease);
+        }),
+      );
     } on BackupRestoreException {
       rethrow;
     } catch (_) {
       throw const BackupRestoreException('上次备份恢复尚未完成，请重试恢复');
     } finally {
       _active = false;
+    }
+  }
+
+  static String _randomIdentity() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
+  Future<T> _withMaintenance<T>(
+    Future<T> Function(BackupRestoreMaintenanceLease lease) operation,
+  ) async {
+    final external = _maintenanceLease;
+    if (external != null) {
+      await _database.requireBackupRestoreMaintenance(external);
+      return operation(external);
+    }
+    var lease = _ownedMaintenance;
+    if (lease != null) {
+      final state = await _database.getBackupRestoreMaintenance();
+      if (state.activeLease != lease) {
+        _ownedMaintenance = null;
+        lease = null;
+      }
+    }
+    if (lease == null) {
+      // Retain the attempt before the first await. Both the acquire response
+      // and its confirmation read can fail after the durable write succeeds.
+      final nonce = _acquisitionNonce ??= _randomIdentity();
+      try {
+        lease = await _database.acquireBackupRestoreMaintenance(
+          bootId: _processBootId,
+          connectionId: _connectionId,
+          nonce: nonce,
+        );
+      } catch (_) {
+        // Acquisition can commit before its response is lost. Inspect the
+        // exact attempt rather than creating or stealing another capability.
+        final active =
+            (await _database.getBackupRestoreMaintenance()).activeLease;
+        if (active == null ||
+            active.bootId != _processBootId ||
+            active.connectionId != _connectionId ||
+            active.nonce != nonce) {
+          _acquisitionNonce = null;
+          rethrow;
+        }
+        lease = active;
+      }
+      _ownedMaintenance = lease;
+      _acquisitionNonce = null;
+    }
+    try {
+      return await operation(lease);
+    } finally {
+      await _releaseOwnedMaintenance();
+    }
+  }
+
+  Future<void> _releaseOwnedMaintenance() async {
+    final lease = _ownedMaintenance;
+    if (lease == null) return;
+    try {
+      await _database.releaseBackupRestoreMaintenance(lease);
+      _ownedMaintenance = null;
+    } catch (_) {
+      // A lost release response is confirmed by the durable state. Retain
+      // our capability on uncertainty so this service can retry cleanup;
+      // never release a newer owner's lease or clear a pending journal.
+      final state = await _database.getBackupRestoreMaintenance();
+      if (state.activeLease == lease) rethrow;
+      _ownedMaintenance = null;
     }
   }
 
@@ -201,6 +337,7 @@ final class BackupRestoreService {
   Future<BackupRestoreReceipt> _resumeJournal(
     AppPreferencesRestoreAccess access,
     String digest,
+    BackupRestoreMaintenanceLease lease,
   ) async {
     final pending = await _database.getPendingBackupRestore();
     if (pending == null || pending.receipt.archiveDigest != digest) {
@@ -210,20 +347,25 @@ final class BackupRestoreService {
       if (receipt != null && !receipt.preferencesPending) return receipt;
       throw const BackupRestoreException('恢复状态无法确认，请重新启动应用后重试');
     }
-    return _applyJournal(access, pending);
+    return _applyJournal(access, pending, lease);
   }
 
   Future<BackupRestoreReceipt> _applyJournal(
     AppPreferencesRestoreAccess access,
     BackupRestoreJournal journal,
+    BackupRestoreMaintenanceLease lease,
   ) async {
     final target = BackupArchiveCodec.decodePreferences(
       journal.preferencesPayload,
     );
-    await access.apply(target);
     try {
       return await _database.completeBackupRestore(
         journal.receipt.archiveDigest,
+        maintenanceLease: lease,
+        // Hold the database write transaction while confirming the target.
+        // Another connection cannot revoke this lease or begin a newer
+        // preference recovery while the accepted writes are still in flight.
+        applyPreferences: () => access.apply(target),
       );
     } catch (_) {
       final receipt = await _database.getBackupRestoreReceipt(

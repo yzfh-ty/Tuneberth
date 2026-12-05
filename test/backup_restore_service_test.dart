@@ -445,8 +445,14 @@ void main() {
       final archive = _archive(settings: settings);
       final plan = await service.preview(archive);
       // Model a caller losing its response after the authoritative COMMIT.
+      final lease = await database.acquireBackupRestoreMaintenance(
+        bootId: 'fixture-boot',
+        connectionId: 'fixture-connection',
+        nonce: 'lost-commit-response',
+      );
       await database.commitBackupRestore(
         BackupRestoreDatabaseRequest(
+          maintenanceLease: lease,
           archiveDigest: plan.archiveDigest,
           sourceLibraryId: archive.sourceLibraryId,
           incoming: archive.database,
@@ -455,6 +461,7 @@ void main() {
           preferencesPayload: BackupArchiveCodec.encodePreferences(settings),
         ),
       );
+      await database.releaseBackupRestoreMaintenance(lease);
       final committed = await database.getBackupSnapshot();
       await preferences.setVolume(0.8);
       final receipt = await service.apply(plan);
