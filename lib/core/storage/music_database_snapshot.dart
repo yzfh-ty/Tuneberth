@@ -1,0 +1,110 @@
+import '../../features/library/domain/music_track.dart';
+
+/// One transaction-consistent, immutable copy of user data stored in SQLite.
+///
+/// This is a data snapshot, not a restore authorization or a portable media
+/// grant. In particular, existing cloud rows have no persisted account scope;
+/// neither their IDs nor the account signed in at export time proves ownership.
+/// File paths, content URIs and pinned IDs also retain their existing meaning
+/// and must not be rebound to other files merely by importing this snapshot.
+/// Invalid or unknown stored values fail export; the backup reader does not
+/// apply playback's tolerant defaults or silently normalize stored metadata.
+final class MusicDatabaseBackupSnapshot {
+  MusicDatabaseBackupSnapshot({
+    required this.catalogRevision,
+    required this.localRevision,
+    required Iterable<BackupTrackRecord> tracks,
+    required Iterable<BackupFavoriteRecord> favorites,
+    required Iterable<BackupPlaylistRecord> playlists,
+    required Iterable<BackupPlaylistItemRecord> playlistItems,
+    required Iterable<BackupHistoryRecord> history,
+    required Iterable<String>? localRoots,
+    required Iterable<String> reservedIdentityIds,
+  }) : tracks = List.unmodifiable(tracks),
+       favorites = List.unmodifiable(favorites),
+       playlists = List.unmodifiable(playlists),
+       playlistItems = List.unmodifiable(playlistItems),
+       history = List.unmodifiable(history),
+       localRoots = localRoots == null ? null : List.unmodifiable(localRoots),
+       reservedIdentityIds = Set.unmodifiable(reservedIdentityIds);
+
+  final int catalogRevision;
+  final int localRevision;
+  final List<BackupTrackRecord> tracks;
+  final List<BackupFavoriteRecord> favorites;
+  final List<BackupPlaylistRecord> playlists;
+
+  /// Original stored positions are retained, including gaps and ties. Export
+  /// must not silently normalize them to a UI list's consecutive indexes.
+  final List<BackupPlaylistItemRecord> playlistItems;
+
+  /// Every stored history row, independent of recent-history UI page limits.
+  final List<BackupHistoryRecord> history;
+
+  /// Null means legacy sources have not been initialized. An empty initialized
+  /// list is authoritative and must not fall back to old preference roots.
+  final List<String>? localRoots;
+
+  /// Includes tombstones whose music row was deleted. Reservations prevent
+  /// later scans from assigning another file an old opaque business identity.
+  final Set<String> reservedIdentityIds;
+}
+
+final class BackupTrackRecord {
+  const BackupTrackRecord({required this.track, required this.updatedAtMillis});
+
+  /// MusicTrack and all of its values are immutable. No account provenance is
+  /// added here; cloud ownership remains unknown in the current DB schema.
+  final MusicTrack track;
+  final int updatedAtMillis;
+}
+
+final class BackupFavoriteRecord {
+  const BackupFavoriteRecord({
+    required this.trackId,
+    required this.createdAtMillis,
+  });
+
+  final String trackId;
+  final int createdAtMillis;
+}
+
+final class BackupPlaylistRecord {
+  const BackupPlaylistRecord({
+    required this.id,
+    required this.name,
+    required this.createdAtMillis,
+    required this.updatedAtMillis,
+  });
+
+  final int id;
+  final String name;
+  final int createdAtMillis;
+  final int updatedAtMillis;
+}
+
+final class BackupPlaylistItemRecord {
+  const BackupPlaylistItemRecord({
+    required this.playlistId,
+    required this.trackId,
+    required this.position,
+  });
+
+  final int playlistId;
+  final String trackId;
+  final int position;
+}
+
+final class BackupHistoryRecord {
+  const BackupHistoryRecord({
+    required this.trackId,
+    required this.lastPositionMs,
+    required this.playCount,
+    required this.lastPlayedAtMillis,
+  });
+
+  final String trackId;
+  final int lastPositionMs;
+  final int playCount;
+  final int lastPlayedAtMillis;
+}

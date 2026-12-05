@@ -39,6 +39,14 @@ enum PlaybackMode {
   }
 }
 
+/// Native audio changed successfully; only its durable preferences failed.
+/// The UI may retry saving the current state without toggling audio again.
+final class PlaybackAudioSettingsSaveException implements Exception {
+  const PlaybackAudioSettingsSaveException();
+
+  String get message => '音量与静音状态已生效，但设置未能保存，请重试。';
+}
+
 /// Central playback coordinator owning the queue, request generation guard,
 /// short-lived 115 URL recovery, lyrics sync, and history persistence.
 class PlaybackCoordinator extends ChangeNotifier {
@@ -1490,15 +1498,50 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> setVolume(double value) async {
-    _volume = value.clamp(0.0, 1.0);
-    if (_volume > 0 && _muted) {
-      _muted = false;
-      await _engine.setMuted(false);
-      await _preferences?.setMuted(false);
+    if (!value.isFinite) throw ArgumentError.value(value, 'value');
+    final target = value.clamp(0.0, 1.0);
+    final unmute = target > 0 && _muted;
+    try {
+      if (unmute) {
+        await _engine.setMuted(false);
+        _muted = false;
+      }
+      await _engine.setVolume(target);
+      _volume = target;
+    } finally {
+      // A partial native change (unmute followed by a rejected volume) is
+      // still real. Storage failure must never suppress its UI notification.
+      notifyListeners();
     }
-    await _engine.setVolume(_volume);
-    await _preferences?.setVolume(_volume);
-    notifyListeners();
+    // Also save a confirmed unmute from an earlier partially failed command.
+    await _saveAudioLevels(volume: target, muted: _muted);
+  }
+
+  Future<void> _saveAudioLevels({double? volume, bool? muted}) async {
+    var failed = false;
+    if (muted != null) {
+      try {
+        await _preferences?.setMuted(muted);
+      } catch (_) {
+        failed = true;
+      }
+    }
+    if (volume != null) {
+      try {
+        await _preferences?.setVolume(volume);
+      } catch (_) {
+        failed = true;
+      }
+    }
+    if (failed) throw const PlaybackAudioSettingsSaveException();
+  }
+
+  /// Saving again must not replay toggleMute or alter the audible state.
+  Future<void> retryAudioSettingsSave() {
+    if (_disposed || _closeRequested) {
+      return Future.error(StateError('播放器已关闭'));
+    }
+    return _saveAudioLevels(volume: _volume, muted: _muted);
   }
 
   /// Serializes native mutations and folds rapid selections into the latest.
@@ -1574,10 +1617,11 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> toggleMute() async {
-    _muted = !_muted;
-    await _engine.setMuted(_muted);
-    await _preferences?.setMuted(_muted);
+    final target = !_muted;
+    await _engine.setMuted(target);
+    _muted = target;
     notifyListeners();
+    await _saveAudioLevels(muted: target);
   }
 
   Future<void> cyclePlaybackMode() =>
@@ -1589,11 +1633,16 @@ class PlaybackCoordinator extends ChangeNotifier {
     _mode = values[(values.indexOf(_mode) + 1) % values.length];
     _resetShuffle();
     if (currentTrack != null) _rememberShuffle(currentTrack!.id);
-    await _preferences?.setPlaybackMode(_mode.name);
-    await _persistSession();
-    await _publishMediaState();
-    notifyListeners();
-    _maybePrepareSuccessor();
+    try {
+      await _preferences?.setPlaybackMode(_mode.name);
+    } finally {
+      // The runtime mode has already changed. A rejected settings write must
+      // not leave its session, media controls or visible state at the old mode.
+      await _persistSession();
+      await _publishMediaState();
+      notifyListeners();
+      _maybePrepareSuccessor();
+    }
   }
 
   Future<void> setAudioDevice(String deviceId) {

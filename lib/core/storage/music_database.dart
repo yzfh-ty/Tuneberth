@@ -10,6 +10,7 @@ import '../../features/library/domain/music_track.dart';
 import '../../features/library/domain/library_catalog_snapshot.dart';
 import '../../features/library/domain/local_folder_relocation.dart';
 import '../../features/library/data/local_path_identity.dart';
+import 'music_database_snapshot.dart';
 
 /// SQLite storage for library tracks, favorites, playlists, and play history.
 ///
@@ -788,6 +789,194 @@ class MusicDatabase {
       ],
       playlists: _decodePlaylists(data.playlists.rows, data.playlists.items),
     );
+  }
+
+  /// Reads all SQLite user data through one transaction executor. Live DB/WAL
+  /// files are never copied, and recent-history or UI projection limits do not
+  /// truncate the export. Revisions describe this exact committed row set.
+  Future<MusicDatabaseBackupSnapshot> getBackupSnapshot() async {
+    final data = await _transaction((txn) async {
+      final catalogRevision = await _readCatalogRevision(txn);
+      final localStates = await txn.query('local_library_state');
+      if (localStates.length != 1 ||
+          _backupInteger(localStates.single, 'singleton') != 1) {
+        throw _invalidBackupData();
+      }
+      final localState = localStates.single;
+      final tracks = await txn.query('music_track', orderBy: 'id ASC');
+      final favorites = await txn.query('favorite', orderBy: 'track_id ASC');
+      final playlists = await txn.query('playlist', orderBy: 'id ASC');
+      final playlistItems = await txn.query(
+        'playlist_item',
+        orderBy: 'playlist_id ASC, position ASC, track_id ASC',
+      );
+      final history = await txn.query('play_history', orderBy: 'track_id ASC');
+      final reservations = await txn.query(
+        'local_identity_reservation',
+        orderBy: 'track_id ASC',
+      );
+      return (
+        catalogRevision: catalogRevision,
+        localState: localState,
+        tracks: tracks,
+        favorites: favorites,
+        playlists: playlists,
+        playlistItems: playlistItems,
+        history: history,
+        reservations: reservations,
+      );
+    }, exclusive: false);
+    // Build/copy immutable values after releasing the SQLite transaction.
+    return MusicDatabaseBackupSnapshot(
+      catalogRevision: data.catalogRevision,
+      localRevision: _backupNonnegativeInteger(data.localState, 'revision'),
+      tracks: [
+        for (final row in data.tracks)
+          BackupTrackRecord(
+            track: _backupTrackFromRow(row),
+            updatedAtMillis: _backupInteger(row, 'updated_at'),
+          ),
+      ],
+      favorites: [
+        for (final row in data.favorites)
+          BackupFavoriteRecord(
+            trackId: _backupText(row, 'track_id'),
+            createdAtMillis: _backupInteger(row, 'created_at'),
+          ),
+      ],
+      playlists: [
+        for (final row in data.playlists)
+          BackupPlaylistRecord(
+            id: _backupInteger(row, 'id'),
+            name: _backupText(row, 'name'),
+            createdAtMillis: _backupInteger(row, 'created_at'),
+            updatedAtMillis: _backupInteger(row, 'updated_at'),
+          ),
+      ],
+      playlistItems: [
+        for (final row in data.playlistItems)
+          BackupPlaylistItemRecord(
+            playlistId: _backupInteger(row, 'playlist_id'),
+            trackId: _backupText(row, 'track_id'),
+            position: _backupInteger(row, 'position'),
+          ),
+      ],
+      history: [
+        for (final row in data.history)
+          BackupHistoryRecord(
+            trackId: _backupText(row, 'track_id'),
+            lastPositionMs: _backupInteger(row, 'last_position_ms'),
+            playCount: _backupInteger(row, 'play_count'),
+            lastPlayedAtMillis: _backupInteger(row, 'last_played_at'),
+          ),
+      ],
+      localRoots: _backupRoots(data.localState['roots_json']),
+      reservedIdentityIds: [
+        for (final row in data.reservations) _backupText(row, 'track_id'),
+      ],
+    );
+  }
+
+  static FormatException _invalidBackupData() =>
+      const FormatException('曲库备份数据无效，请修复数据后重试');
+
+  static String _backupText(Map<String, Object?> row, String column) {
+    final value = row[column];
+    if (value is! String) throw _invalidBackupData();
+    return value;
+  }
+
+  static int _backupInteger(Map<String, Object?> row, String column) {
+    final value = row[column];
+    if (value is! int) throw _invalidBackupData();
+    return value;
+  }
+
+  static int _backupNonnegativeInteger(
+    Map<String, Object?> row,
+    String column,
+  ) {
+    final value = _backupInteger(row, column);
+    if (value < 0) throw _invalidBackupData();
+    return value;
+  }
+
+  static List<String>? _backupRoots(Object? value) {
+    if (value == null) return null;
+    if (value is! String) throw _invalidBackupData();
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is! List || decoded.any((root) => root is! String)) {
+        throw _invalidBackupData();
+      }
+      return decoded.cast<String>();
+    } on FormatException {
+      throw _invalidBackupData();
+    }
+  }
+
+  static MusicTrack _backupTrackFromRow(Map<String, Object?> row) {
+    // Playback's tolerant decoder intentionally accepts some legacy/corrupt
+    // values. Backup must fail explicitly rather than export their meaning as
+    // a different source, duration, flag or normalized artwork URI.
+    for (final column in const [
+      'id',
+      'source_id',
+      'source_type',
+      'title',
+      'artist',
+      'album',
+      'album_artist',
+      'genre',
+      'artwork_uri',
+      'file_name',
+      'extension',
+      'sha1',
+      'pick_code',
+      'parent_id',
+      'file_path',
+      'lyrics',
+      'cover_path',
+    ]) {
+      _backupText(row, column);
+    }
+    for (final column in const [
+      'year',
+      'track_number',
+      'disc_number',
+      'duration_ms',
+      'file_size',
+      'modified_at',
+      'file_modified_micros',
+      'bitrate',
+      'sample_rate',
+      'channels',
+      'metadata_loaded',
+      'local_identity_pinned',
+      'updated_at',
+    ]) {
+      _backupInteger(row, column);
+    }
+    final source = _backupText(row, 'source_type');
+    if (!MusicSourceType.values.any((value) => value.name == source)) {
+      throw _invalidBackupData();
+    }
+    final durationMs = _backupNonnegativeInteger(row, 'duration_ms');
+    if (Duration(milliseconds: durationMs).inMilliseconds != durationMs) {
+      throw _invalidBackupData();
+    }
+    for (final column in const ['metadata_loaded', 'local_identity_pinned']) {
+      final flag = _backupInteger(row, column);
+      if (flag != 0 && flag != 1) throw _invalidBackupData();
+    }
+    final rawArtwork = _backupText(row, 'artwork_uri');
+    if (rawArtwork.isNotEmpty) {
+      final artwork = Uri.tryParse(rawArtwork);
+      if (artwork == null || artwork.toString() != rawArtwork) {
+        throw _invalidBackupData();
+      }
+    }
+    return _trackFromRow(row);
   }
 
   Future<List<MusicTrack>> getTracksBySource(MusicSourceType sourceType) async {

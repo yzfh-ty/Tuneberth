@@ -5,6 +5,7 @@ import '../../../shared/widgets/track_list_tile.dart';
 import '../../library/presentation/library_controller.dart';
 import 'now_playing_sheet.dart';
 import 'playback_coordinator.dart';
+import 'playback_audio_action.dart';
 
 class PlayerBar extends StatefulWidget {
   const PlayerBar({
@@ -236,7 +237,11 @@ class _PlayerBarState extends State<PlayerBar> {
                           ),
                         ),
                         IconButton(
-                          onPressed: playback.toggleMute,
+                          onPressed: () => runPlaybackAudioAction(
+                            context,
+                            playback,
+                            playback.toggleMute,
+                          ),
                           tooltip: playback.muted ? '取消静音' : '静音',
                           icon: Icon(
                             playback.muted || playback.volume == 0
@@ -249,7 +254,11 @@ class _PlayerBarState extends State<PlayerBar> {
                           width: 96,
                           child: Slider(
                             value: playback.muted ? 0.0 : playback.volume,
-                            onChanged: playback.setVolume,
+                            onChanged: (value) => runPlaybackAudioAction(
+                              context,
+                              playback,
+                              () => playback.setVolume(value),
+                            ),
                           ),
                         ),
                       ],

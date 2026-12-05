@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,10 +11,12 @@ import '../../features/playback/domain/crossfade_control.dart';
 import '../../features/playback/domain/equalizer_settings.dart';
 import '../../features/playback/domain/playback_engine.dart';
 import '../../features/playback/domain/replay_gain_settings.dart';
+import 'app_preferences_snapshot.dart';
 
 /// Persistent application settings backed by [SharedPreferences].
 class AppPreferences {
-  AppPreferences._(this._prefs);
+  AppPreferences._(this._prefs)
+    : _access = _sharedAccess[_prefs] ??= _PreferenceAccess();
 
   factory AppPreferences.fromSharedPreferences(SharedPreferences prefs) {
     return AppPreferences._(prefs);
@@ -24,8 +28,106 @@ class AppPreferences {
   }
 
   final SharedPreferences _prefs;
-  String? _audioOutputDeviceFallback;
+  // Wrappers of the same optimistic platform cache share serialization and
+  // failure fallback, so read-modify-write updates cannot overtake one another.
+  static final _sharedAccess = Expando<_PreferenceAccess>();
+  final _PreferenceAccess _access;
   Future<void> Function(String)? _open115AppIdWriter;
+
+  Object? _read(String key) => _access.fallbacks.containsKey(key)
+      ? _access.fallbacks[key]
+      : _prefs.get(key);
+
+  Future<void> _reload() async {
+    await _prefs.reload();
+    _access.fallbacks.clear();
+  }
+
+  Future<T> _serialized<T>(
+    Future<T> Function() action,
+  ) => _access.run(() async {
+    // An unavailable reload after a failed write leaves the commit uncertain.
+    // Recover before any later read-modify-write; never replay a failed write.
+    if (_access.fallbacks.isNotEmpty) await _reload();
+    return action();
+  });
+
+  Future<void> _writeConfirmed(String key, Object? value) async {
+    final previous = _read(key);
+    try {
+      final bool saved;
+      if (value == null) {
+        saved = await _prefs.remove(key);
+      } else if (value is bool) {
+        saved = await _prefs.setBool(key, value);
+      } else if (value is int) {
+        saved = await _prefs.setInt(key, value);
+      } else if (value is double) {
+        saved = await _prefs.setDouble(key, value);
+      } else if (value is String) {
+        saved = await _prefs.setString(key, value);
+      } else if (value is List<String>) {
+        saved = await _prefs.setStringList(key, value);
+      } else {
+        throw ArgumentError('Unsupported preference value');
+      }
+      if (!saved) throw StateError(_writeFailureMessage(key));
+      await _reload();
+      final actual = _read(key);
+      final matches = value is List<String>
+          ? actual is List && listEquals(actual, value)
+          : value is double
+          ? actual is double && actual == value
+          : value is int
+          ? actual is int && actual == value
+          : actual == value;
+      if (!matches) throw StateError('设置未能确认，请重试');
+    } catch (_) {
+      try {
+        await _reload();
+      } catch (_) {
+        // Readers keep the prior value rather than the plugin's optimistic
+        // cache. A later write/export must confirm storage is readable again.
+        _access.fallbacks[key] = previous;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _set(String key, Object? value) =>
+      _serialized(() => _writeConfirmed(key, value));
+
+  static String _writeFailureMessage(String key) => switch (key) {
+    _keyLocalFolders => '本地文件夹设置未能保存，请重试',
+    _keyAudioDevice => '音频输出设备设置未能保存',
+    _keyOfflineDirectory => '离线目录设置未能保存',
+    _keyOfflineStorageQuota => '离线存储限额未能保存',
+    _keyCrossfade => '交叉淡化设置未能保存',
+    _keyReplayGain => '响度均衡设置未能保存',
+    _keyPlaybackRate => '播放倍速未能保存',
+    _keyEqualizer => 'Equalizer preferences could not be saved',
+    _keyOpen115AppId => '115 AppID 未能保存',
+    _ => '设置未能保存，请重试',
+  };
+
+  /// Captures a portable whitelist from durable storage. Earlier writes drain
+  /// first and later writes wait behind this capture. Other engines must not
+  /// write this whitelist; account and download settings are excluded.
+  Future<AppPreferencesSnapshot> exportSnapshot() => _serialized(() async {
+    await _reload();
+    return AppPreferencesSnapshot(
+      themeMode: themeMode,
+      volume: volume,
+      muted: muted,
+      playbackMode: playbackMode,
+      playbackRate: playbackRate,
+      equalizer: equalizer,
+      replayGain: replayGain,
+      crossfade: crossfade,
+      lyricOffsetsMs: _readLyricOffsets(),
+      playbackSession: playbackSession,
+    );
+  });
 
   /// Android composition routes UI settings to the sole account owner. The
   /// headless preferences instance keeps its own confirmed native writer.
@@ -55,7 +157,7 @@ class AppPreferences {
   /// The location, pending migration and retained roots share one durable
   /// record. Invalid storage must not fall back to a new empty download store.
   String? get offlineDirectoryJson {
-    final raw = _prefs.get(_keyOfflineDirectory);
+    final raw = _read(_keyOfflineDirectory);
     if (raw == null) return null;
     if (raw is! String || raw.isEmpty) {
       throw StateError('离线目录设置损坏，请恢复设置后重试');
@@ -63,26 +165,12 @@ class AppPreferences {
     return raw;
   }
 
-  Future<void> setOfflineDirectoryJson(String value) async {
-    try {
-      if (!await _prefs.setString(_keyOfflineDirectory, value)) {
-        throw StateError('离线目录设置未能保存');
-      }
-      await _prefs.reload();
-      if (_prefs.get(_keyOfflineDirectory) != value) {
-        throw StateError('离线目录设置未能确认');
-      }
-    } catch (_) {
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
-  }
+  Future<void> setOfflineDirectoryJson(String value) =>
+      _set(_keyOfflineDirectory, value);
 
   /// Absent/invalid values preserve the existing unlimited-storage behavior.
   int? get offlineStorageQuotaBytes {
-    final raw = _prefs.get(_keyOfflineStorageQuota);
+    final raw = _read(_keyOfflineStorageQuota);
     return raw is int && raw > 0 ? raw : null;
   }
 
@@ -90,97 +178,48 @@ class AppPreferences {
     if (value != null && value <= 0) {
       throw ArgumentError.value(value, 'value', 'Must be positive or null');
     }
-    try {
-      final saved = value == null
-          ? await _prefs.remove(_keyOfflineStorageQuota)
-          : await _prefs.setInt(_keyOfflineStorageQuota, value);
-      if (!saved) throw StateError('离线存储限额未能保存');
-    } catch (_) {
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
+    await _set(_keyOfflineStorageQuota, value);
   }
 
   CrossfadeSettings get crossfade {
-    final raw = _prefs.get(_keyCrossfade);
+    final raw = _read(_keyCrossfade);
     return CrossfadeSettings.tryDecode(raw is String ? raw : null);
   }
 
-  Future<void> setCrossfade(CrossfadeSettings settings) async {
-    final encoded = settings.encode();
-    try {
-      if (!await _prefs.setString(_keyCrossfade, encoded)) {
-        throw StateError('交叉淡化设置未能保存');
-      }
-    } catch (_) {
-      // SharedPreferences updates its local cache before the platform result.
-      // Restore the durable value after a rejected write before another read.
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
-  }
+  Future<void> setCrossfade(CrossfadeSettings settings) async =>
+      _set(_keyCrossfade, settings.encode());
 
   ReplayGainSettings get replayGain {
-    final raw = _prefs.get(_keyReplayGain);
+    final raw = _read(_keyReplayGain);
     return ReplayGainSettings.tryDecode(raw is String ? raw : null);
   }
 
-  Future<void> setReplayGain(ReplayGainSettings settings) async {
-    try {
-      if (!await _prefs.setString(_keyReplayGain, settings.encode())) {
-        throw StateError('响度均衡设置未能保存');
-      }
-    } catch (_) {
-      // The plugin updates its cache before the platform confirms the write.
-      // Reconcile a rejected write before another settings screen reads it.
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
-  }
+  Future<void> setReplayGain(ReplayGainSettings settings) async =>
+      _set(_keyReplayGain, settings.encode());
 
   double get playbackRate {
-    final raw = _prefs.get(_keyPlaybackRate);
+    final raw = _read(_keyPlaybackRate);
     if (raw is! num || !raw.isFinite) return 1;
     return raw.toDouble().clamp(PlaybackRates.minimum, PlaybackRates.maximum);
   }
 
   Future<void> setPlaybackRate(double value) async {
     PlaybackRates.validate(value);
-    try {
-      if (!await _prefs.setDouble(_keyPlaybackRate, value)) {
-        throw StateError('播放倍速未能保存');
-      }
-    } catch (_) {
-      // The legacy plugin updates its local cache before the platform write.
-      // Re-read durable storage so a failed write is not reported as saved.
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
+    await _set(_keyPlaybackRate, value);
   }
 
   EqualizerSettings get equalizer {
-    final raw = _prefs.get(_keyEqualizer);
+    final raw = _read(_keyEqualizer);
     return EqualizerSettings.tryDecode(raw is String ? raw : null);
   }
 
-  Future<void> setEqualizer(EqualizerSettings settings) async {
-    if (!await _prefs.setString(_keyEqualizer, settings.encode())) {
-      throw StateError('Equalizer preferences could not be saved');
-    }
-  }
+  Future<void> setEqualizer(EqualizerSettings settings) async =>
+      _set(_keyEqualizer, settings.encode());
 
   Map<String, int> _readLyricOffsets() {
     try {
-      final raw = _prefs.getString(_keyLyricOffsets);
-      if (raw == null || raw.length > 512 * 1024) return {};
+      final raw = _read(_keyLyricOffsets);
+      if (raw is! String || raw.length > 512 * 1024) return {};
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return {};
       return {
@@ -196,19 +235,20 @@ class AppPreferences {
   Duration lyricOffsetFor(String trackId) =>
       Duration(milliseconds: _readLyricOffsets()[trackId] ?? 0);
 
-  Future<void> setLyricOffset(String trackId, Duration offset) async {
-    final offsets = _readLyricOffsets()..remove(trackId);
-    if (offset != Duration.zero) {
-      offsets[trackId] = offset.inMilliseconds.clamp(-30000, 30000);
-    }
-    while (offsets.length > 2000) {
-      offsets.remove(offsets.keys.first);
-    }
-    await _prefs.setString(_keyLyricOffsets, jsonEncode(offsets));
-  }
+  Future<void> setLyricOffset(String trackId, Duration offset) =>
+      _serialized(() async {
+        final offsets = _readLyricOffsets()..remove(trackId);
+        if (offset != Duration.zero) {
+          offsets[trackId] = offset.inMilliseconds.clamp(-30000, 30000);
+        }
+        while (offsets.length > 2000) {
+          offsets.remove(offsets.keys.first);
+        }
+        await _writeConfirmed(_keyLyricOffsets, jsonEncode(offsets));
+      });
 
   ThemeMode get themeMode {
-    return switch (_prefs.getString(_keyThemeMode)) {
+    return switch (_read(_keyThemeMode)) {
       'system' => ThemeMode.system,
       'light' => ThemeMode.light,
       'dark' => ThemeMode.dark,
@@ -217,11 +257,12 @@ class AppPreferences {
   }
 
   Future<void> setThemeMode(ThemeMode mode) {
-    return _prefs.setString(_keyThemeMode, mode.name);
+    return _set(_keyThemeMode, mode.name);
   }
 
   String get open115AppId {
-    final saved = (_prefs.getString(_keyOpen115AppId) ?? '').trim();
+    final raw = _read(_keyOpen115AppId);
+    final saved = raw is String ? raw.trim() : '';
     return saved.isEmpty ? Open115Config.defaultAppId : saved;
   }
 
@@ -229,30 +270,21 @@ class AppPreferences {
     final trimmed = value.trim();
     final normalized = trimmed.isEmpty ? Open115Config.defaultAppId : trimmed;
     final writer = _open115AppIdWriter;
+    // Owner directives fence subsequent RPCs synchronously when invoked.
+    // Do not defer that authority barrier behind unrelated settings writes.
     if (writer != null) return writer(normalized);
-    try {
-      if (!await _prefs.setString(_keyOpen115AppId, normalized)) {
-        throw StateError('115 AppID 未能保存');
-      }
-      await _prefs.reload();
-      if (_prefs.get(_keyOpen115AppId) != normalized) {
-        throw StateError('115 AppID 未能确认');
-      }
-    } catch (_) {
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
+    await _set(_keyOpen115AppId, normalized);
   }
 
   String get open115RootCid {
-    final saved = (_prefs.getString(_keyOpen115RootCid) ?? '').trim();
+    final raw = _read(_keyOpen115RootCid);
+    final saved = raw is String ? raw.trim() : '';
     return saved.isEmpty ? '0' : saved;
   }
 
   String get open115RootName {
-    final saved = (_prefs.getString(_keyOpen115RootName) ?? '').trim();
+    final raw = _read(_keyOpen115RootName);
+    final saved = raw is String ? raw.trim() : '';
     return saved.isEmpty ? '根目录' : saved;
   }
 
@@ -262,81 +294,94 @@ class AppPreferences {
   }) async {
     final cleanCid = cid.trim().isEmpty ? '0' : cid.trim();
     final cleanName = name.trim().isEmpty ? '根目录' : name.trim();
-    await _prefs.setString(_keyOpen115RootCid, cleanCid);
-    await _prefs.setString(_keyOpen115RootName, cleanName);
+    await _serialized(() async {
+      await _writeConfirmed(_keyOpen115RootCid, cleanCid);
+      await _writeConfirmed(_keyOpen115RootName, cleanName);
+    });
   }
 
-  List<String> get localFolders =>
-      List<String>.unmodifiable(_prefs.getStringList(_keyLocalFolders) ?? []);
-
-  Future<void> setLocalFolders(List<String> folders) async {
-    try {
-      if (!await _prefs.setStringList(_keyLocalFolders, folders)) {
-        throw StateError('本地文件夹设置未能保存，请重试');
-      }
-    } catch (_) {
-      // The plugin updates its cache before the platform confirms the write.
-      // Restore the durable folders after a rejected write.
-      try {
-        await _prefs.reload();
-      } catch (_) {}
-      rethrow;
-    }
+  List<String> get localFolders {
+    final raw = _read(_keyLocalFolders);
+    return raw is List && raw.every((item) => item is String)
+        ? List<String>.unmodifiable(raw.cast<String>())
+        : const [];
   }
 
-  double get volume => (_prefs.getDouble(_keyVolume) ?? 0.7).clamp(0.0, 1.0);
+  Future<void> setLocalFolders(List<String> folders) =>
+      _set(_keyLocalFolders, List<String>.unmodifiable(folders));
 
-  Future<void> setVolume(double value) {
-    return _prefs.setDouble(_keyVolume, value.clamp(0.0, 1.0));
+  double get volume {
+    final raw = _read(_keyVolume);
+    return raw is num && raw.isFinite ? raw.toDouble().clamp(0.0, 1.0) : 0.7;
   }
 
-  bool get muted => _prefs.getBool(_keyMuted) ?? false;
+  Future<void> setVolume(double value) async {
+    if (!value.isFinite) throw ArgumentError.value(value, 'value');
+    await _set(_keyVolume, value.clamp(0.0, 1.0));
+  }
+
+  bool get muted => _read(_keyMuted) == true;
 
   Future<void> setMuted(bool value) {
-    return _prefs.setBool(_keyMuted, value);
+    return _set(_keyMuted, value);
   }
 
-  String get playbackMode => _prefs.getString(_keyPlaybackMode) ?? 'repeatAll';
+  static const _playbackModes = {
+    'sequence',
+    'repeatAll',
+    'repeatOne',
+    'shuffle',
+  };
+  String get playbackMode {
+    final raw = _read(_keyPlaybackMode);
+    return raw is String && _playbackModes.contains(raw) ? raw : 'repeatAll';
+  }
 
-  Future<void> setPlaybackMode(String mode) {
-    return _prefs.setString(_keyPlaybackMode, mode);
+  Future<void> setPlaybackMode(String mode) async {
+    if (!_playbackModes.contains(mode)) throw ArgumentError.value(mode, 'mode');
+    await _set(_keyPlaybackMode, mode);
   }
 
   String get audioOutputDevice {
-    final raw = _audioOutputDeviceFallback ?? _prefs.get(_keyAudioDevice);
+    final raw = _read(_keyAudioDevice);
     return raw is String ? raw.trim() : '';
   }
 
-  Future<void> setAudioOutputDevice(String deviceName) async {
-    final previous = audioOutputDevice;
-    try {
-      if (!await _prefs.setString(_keyAudioDevice, deviceName)) {
-        throw StateError('音频输出设备设置未能保存');
-      }
-      _audioOutputDeviceFallback = null;
-    } catch (_) {
-      // SharedPreferences mutates its cache before a platform write is
-      // acknowledged. Reconcile rejected writes with durable storage.
-      try {
-        await _prefs.reload();
-        _audioOutputDeviceFallback = null;
-      } catch (_) {
-        // A storage outage may also reject reload. Do not expose the plugin's
-        // optimistic cache as a durable choice in that case.
-        _audioOutputDeviceFallback = previous;
-      }
-      rethrow;
-    }
+  Future<void> setAudioOutputDevice(String deviceName) =>
+      _set(_keyAudioDevice, deviceName);
+
+  PlaybackSessionSnapshot? get playbackSession {
+    final raw = _read(_keyPlaybackSession);
+    return PlaybackSessionSnapshot.tryDecode(raw is String ? raw : null);
   }
 
-  PlaybackSessionSnapshot? get playbackSession =>
-      PlaybackSessionSnapshot.tryDecode(_prefs.getString(_keyPlaybackSession));
+  Future<void> setPlaybackSession(PlaybackSessionSnapshot? snapshot) =>
+      _set(_keyPlaybackSession, snapshot?.encode());
+}
 
-  Future<void> setPlaybackSession(PlaybackSessionSnapshot? snapshot) async {
-    if (snapshot == null) {
-      await _prefs.remove(_keyPlaybackSession);
-    } else {
-      await _prefs.setString(_keyPlaybackSession, snapshot.encode());
+final class _PreferenceAccess {
+  Future<void>? _tail;
+  final fallbacks = <String, Object?>{};
+
+  Future<T> run<T>(Future<T> Function() action) {
+    final previous = _tail;
+    // Reserve the slot before invoking action, including synchronous reentry.
+    final settled = Completer<void>();
+    _tail = settled.future;
+    final result = previous == null
+        ? Future<T>.sync(action)
+        : previous.then((_) => action());
+    // Failure belongs to its original caller, not to subsequent operations.
+    // Release a settled tail too: an idle cache may next be used from another
+    // async zone (e.g. a UI callback following initialization in runAsync).
+    void release() {
+      if (identical(_tail, settled.future)) _tail = null;
+      settled.complete();
     }
+
+    unawaited(
+      result.then<void>((_) => release(), onError: (Object _) => release()),
+    );
+    return result;
   }
 }

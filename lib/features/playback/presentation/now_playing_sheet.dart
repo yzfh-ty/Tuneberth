@@ -6,6 +6,7 @@ import '../../../shared/widgets/track_list_tile.dart';
 import '../../library/presentation/library_controller.dart';
 import '../domain/playback_engine.dart';
 import 'playback_coordinator.dart';
+import 'playback_audio_action.dart';
 import 'playback_failure_notice.dart';
 import 'synced_lyrics_view.dart';
 
@@ -26,16 +27,21 @@ Future<void> showNowPlayingSheet(
     ),
     builder: (sheetContext) => FractionallySizedBox(
       heightFactor: 0.88,
-      child: NowPlayingSheet(
-        coordinator: coordinator,
-        libraryController: libraryController,
-        onManageSources: onManageSources == null
-            ? null
-            : () {
-                Navigator.of(sheetContext).pop();
-                onManageSources();
-              },
-        initialTab: initialTab,
+      child: ScaffoldMessenger(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: NowPlayingSheet(
+            coordinator: coordinator,
+            libraryController: libraryController,
+            onManageSources: onManageSources == null
+                ? null
+                : () {
+                    Navigator.of(sheetContext).pop();
+                    onManageSources();
+                  },
+            initialTab: initialTab,
+          ),
+        ),
       ),
     ),
   );
@@ -325,7 +331,11 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                   ),
                   const SizedBox(width: 12),
                   IconButton(
-                    onPressed: playback.toggleMute,
+                    onPressed: () => runPlaybackAudioAction(
+                      context,
+                      playback,
+                      playback.toggleMute,
+                    ),
                     tooltip: playback.muted ? '取消静音' : '静音',
                     icon: Icon(
                       playback.muted || playback.volume == 0
