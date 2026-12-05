@@ -113,9 +113,18 @@ class AppPreferences {
   /// Captures a portable whitelist from durable storage. Earlier writes drain
   /// first and later writes wait behind this capture. Other engines must not
   /// write this whitelist; account and download settings are excluded.
-  Future<AppPreferencesSnapshot> exportSnapshot() => _serialized(() async {
+  Future<AppPreferencesSnapshot> exportSnapshot() =>
+      withExportSnapshot((snapshot) async => snapshot);
+
+  /// Holds the shared preference queue until [capture] finishes, so a database
+  /// snapshot read inside it has a common durable point with these settings.
+  /// The callback must not await another queued preference operation. Android's
+  /// account owner only writes excluded keys and need not stop downloading.
+  Future<T> withExportSnapshot<T>(
+    Future<T> Function(AppPreferencesSnapshot snapshot) capture,
+  ) => _serialized(() async {
     await _reload();
-    return AppPreferencesSnapshot(
+    final snapshot = AppPreferencesSnapshot(
       themeMode: themeMode,
       volume: volume,
       muted: muted,
@@ -127,6 +136,7 @@ class AppPreferences {
       lyricOffsetsMs: _readLyricOffsets(),
       playbackSession: playbackSession,
     );
+    return capture(snapshot);
   });
 
   /// Android composition routes UI settings to the sole account owner. The

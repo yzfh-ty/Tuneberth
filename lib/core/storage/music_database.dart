@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -61,7 +62,7 @@ class MusicDatabase {
         final db = await factory.openDatabase(
           path,
           options: OpenDatabaseOptions(
-            version: 4,
+            version: 5,
             // Native sqflite shares database IDs across engines by default,
             // but does not reference-count their closes. Each owner closes
             // only its own connection after draining its operations.
@@ -214,6 +215,41 @@ class MusicDatabase {
     ''');
     await _createLocalIdentityState(db);
     await _createCatalogState(db);
+    await _createBackupOrigin(db);
+  }
+
+  static Future<void> _createBackupOrigin(Database db) async {
+    await db.execute('''
+      CREATE TABLE backup_origin (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        library_id TEXT NOT NULL CHECK(
+          typeof(library_id) = 'text' AND length(library_id) = 32
+          AND library_id NOT GLOB '*[^0-9a-f]*'
+        )
+      )
+    ''');
+    final random = Random.secure();
+    final id = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    await db.insert('backup_origin', {'singleton': 1, 'library_id': id});
+  }
+
+  /// Stable library provenance for imported playlist mapping, never an account
+  /// identity. A restore keeps the destination's own origin. Missing/corrupt
+  /// state must fail rather than silently assigning an existing library a new
+  /// identity and duplicating imports from later backups.
+  Future<String> getBackupLibraryId() async {
+    final rows = await _db.query('backup_origin');
+    if (rows.length != 1 ||
+        rows.single['singleton'] != 1 ||
+        rows.single['library_id'] is! String ||
+        !RegExp(r'^[0-9a-f]{32}$')
+            .hasMatch(rows.single['library_id'] as String)) {
+      throw StateError('曲库备份标识无效，请修复数据后重试');
+    }
+    return rows.single['library_id'] as String;
   }
 
   static Future<void> _createCatalogState(Database db) async {
@@ -288,6 +324,9 @@ class MusicDatabase {
       // Initial zero describes the complete migrated catalog. Existing rows
       // and their associations are preserved; no source is re-synchronized.
       await _createCatalogState(db);
+    }
+    if (oldVersion < 5) {
+      await _createBackupOrigin(db);
     }
   }
 

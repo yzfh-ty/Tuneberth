@@ -172,7 +172,7 @@ void main() {
 
   for (final versionThree in [false, true]) {
     test(
-      'simultaneous independent opens establish schema four on ${versionThree ? 'a version three' : 'an empty'} file',
+      'simultaneous independent opens establish schema five on ${versionThree ? 'a version three' : 'an empty'} file',
       () async {
         final savedTrack = _track('parallel-migration');
         Map<String, Object?>? preservedRows;
@@ -202,6 +202,7 @@ void main() {
               await txn.execute('DROP TRIGGER "$name"');
             }
             await txn.execute('DROP TABLE library_catalog_state');
+            await txn.execute('DROP TABLE backup_origin');
             await txn.execute('PRAGMA user_version = 3');
           });
           await old.close();
@@ -214,7 +215,13 @@ void main() {
         first = opened[0];
         second = opened[1];
         final raw = await rawConnection();
-        expect(await raw.getVersion(), 4);
+        expect(await raw.getVersion(), 5);
+        final origin = await first.getBackupLibraryId();
+        expect(origin, matches(RegExp(r'^[0-9a-f]{32}$')));
+        expect(await second.getBackupLibraryId(), origin);
+        expect(await raw.query('backup_origin'), [
+          {'singleton': 1, 'library_id': origin},
+        ]);
         expect(await raw.query('library_catalog_state'), hasLength(1));
         expect(
           (await raw.query('library_catalog_state')).single['singleton'],
@@ -527,83 +534,90 @@ void main() {
     _expectLinked(after);
   });
 
-  test('v3 to v4 migration preserves the complete native schema and saved associations', () async {
-    final local = _track(
-      'pinned-local',
-      type: MusicSourceType.local,
-    ).copyWith(localIdentityPinned: true);
-    final cloud = _track('cloud', type: MusicSourceType.cloud115);
-    final offline = _track('download');
-    await first.initializeLocalSources(['/catalog']);
-    await first.upsertTracks([local, cloud, offline]);
-    await first.setFavorites([local.id, offline.id], true);
-    await first.createPlaylistWithTracks('Before migration', [
-      cloud.id,
-      offline.id,
-      local.id,
-    ]);
-    await first.recordPlayback(
-      local.id,
-      positionMs: 23456,
-      incrementPlayCount: true,
-    );
-    await first.recordPlayback(
-      offline.id,
-      positionMs: 34567,
-      incrementPlayCount: true,
-    );
-    await closeConnection(first);
-    await closeConnection(second);
-    final raw = await rawConnection();
-    final beforeRows = await allRows(raw);
-    final triggers = await raw.rawQuery(
-      "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
-    );
-    expect(triggers, hasLength(15));
-    await raw.transaction((txn) async {
-      for (final trigger in triggers) {
-        final name = (trigger['name'] as String).replaceAll('"', '""');
-        await txn.execute('DROP TRIGGER "$name"');
-      }
-      await txn.execute('DROP TABLE library_catalog_state');
-      await txn.execute('PRAGMA user_version = 3');
-    });
-    expect(await raw.getVersion(), 3);
-    expect(await allRows(raw), beforeRows);
-    await raw.close();
-    rawConnections.remove(raw);
-    first = await openConnection();
-    second = await openConnection();
-    final inspect = await rawConnection();
-    expect(await inspect.getVersion(), 4);
-    expect(
-      (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
-      'wal',
-    );
-    expect(
-      (await inspect.query('library_catalog_state')).single['singleton'],
-      1,
-    );
-    expect(await allRows(inspect), beforeRows);
-    final migrated = await second.getCatalogSnapshot();
-    expect(migrated.revision, greaterThanOrEqualTo(0));
-    expect(migrated.favoriteIds, {local.id, offline.id});
-    expect(migrated.playlists.single.trackIds, [
-      cloud.id,
-      offline.id,
-      local.id,
-    ]);
-    expect(await first.getLastPositionMs(local.id), 23456);
-    expect(await second.getLastPositionMs(offline.id), 34567);
-    expect(
-      (await first.getLocalLibrarySnapshot()).reservedIdentityIds,
-      contains(local.id),
-    );
-    await first.renamePlaylist(migrated.playlists.single.id, 'After migration');
-    expect(await second.getCatalogRevision(), greaterThan(migrated.revision));
-    expect(await inspect.rawQuery('PRAGMA foreign_key_check'), isEmpty);
-    _expectLinked(migrated);
-  });
+  test(
+    'v3 migration preserves the complete native schema and saved associations',
+    () async {
+      final local = _track(
+        'pinned-local',
+        type: MusicSourceType.local,
+      ).copyWith(localIdentityPinned: true);
+      final cloud = _track('cloud', type: MusicSourceType.cloud115);
+      final offline = _track('download');
+      await first.initializeLocalSources(['/catalog']);
+      await first.upsertTracks([local, cloud, offline]);
+      await first.setFavorites([local.id, offline.id], true);
+      await first.createPlaylistWithTracks('Before migration', [
+        cloud.id,
+        offline.id,
+        local.id,
+      ]);
+      await first.recordPlayback(
+        local.id,
+        positionMs: 23456,
+        incrementPlayCount: true,
+      );
+      await first.recordPlayback(
+        offline.id,
+        positionMs: 34567,
+        incrementPlayCount: true,
+      );
+      await closeConnection(first);
+      await closeConnection(second);
+      final raw = await rawConnection();
+      final beforeRows = await allRows(raw);
+      final triggers = await raw.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
+      );
+      expect(triggers, hasLength(15));
+      await raw.transaction((txn) async {
+        for (final trigger in triggers) {
+          final name = (trigger['name'] as String).replaceAll('"', '""');
+          await txn.execute('DROP TRIGGER "$name"');
+        }
+        await txn.execute('DROP TABLE library_catalog_state');
+        await txn.execute('DROP TABLE backup_origin');
+        await txn.execute('PRAGMA user_version = 3');
+      });
+      expect(await raw.getVersion(), 3);
+      expect(await allRows(raw), beforeRows);
+      await raw.close();
+      rawConnections.remove(raw);
+      first = await openConnection();
+      second = await openConnection();
+      final inspect = await rawConnection();
+      expect(await inspect.getVersion(), 5);
+      expect(
+        (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
+        'wal',
+      );
+      expect(
+        (await inspect.query('library_catalog_state')).single['singleton'],
+        1,
+      );
+      expect(await allRows(inspect), beforeRows);
+      final migrated = await second.getCatalogSnapshot();
+      expect(migrated.revision, greaterThanOrEqualTo(0));
+      expect(migrated.favoriteIds, {local.id, offline.id});
+      expect(migrated.playlists.single.trackIds, [
+        cloud.id,
+        offline.id,
+        local.id,
+      ]);
+      expect(await first.getLastPositionMs(local.id), 23456);
+      expect(await second.getLastPositionMs(offline.id), 34567);
+      expect(
+        (await first.getLocalLibrarySnapshot()).reservedIdentityIds,
+        contains(local.id),
+      );
+      await first.renamePlaylist(
+        migrated.playlists.single.id,
+        'After migration',
+      );
+      expect(await second.getCatalogRevision(), greaterThan(migrated.revision));
+      expect(await inspect.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+      _expectLinked(migrated);
+    },
+  );
 
   test('concurrent independent favorite edits and offline sync retain stable associations', () async {
     final cloud = _track('cloud-kept', type: MusicSourceType.cloud115);

@@ -259,6 +259,53 @@ void main() {
   });
 
   test(
+    'common capture keeps later writers outside its durable point',
+    () async {
+      final prefs = await AppPreferences.load();
+      final alias = AppPreferences.fromSharedPreferences(
+        await SharedPreferences.getInstance(),
+      );
+      await prefs.setVolume(0.3);
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      final capture = prefs.withExportSnapshot((snapshot) async {
+        entered.complete();
+        await release.future; // Represents the database snapshot read.
+        expect(prefs.volume, 0.3);
+        return snapshot;
+      });
+      await entered.future;
+      var writerFinished = false;
+      final writer = alias.setVolume(0.8).then((_) => writerFinished = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(writerFinished, isFalse);
+      expect(store.writes, hasLength(1));
+      release.complete();
+      expect((await capture).volume, 0.3);
+      await writer;
+      expect((await alias.exportSnapshot()).volume, 0.8);
+    },
+  );
+
+  test('a failed common capture releases the queue without replay', () async {
+    final prefs = await AppPreferences.load();
+    var attempts = 0;
+    await expectLater(
+      prefs.withExportSnapshot<void>((_) async {
+        attempts++;
+        throw StateError('snapshot failed');
+      }),
+      throwsStateError,
+    );
+    await prefs.setVolume(0.2);
+    expect((await prefs.exportSnapshot()).volume, 0.2);
+    expect(attempts, 1);
+  });
+
+  test(
     'AppID delegation fences immediately while another setting is pending',
     () async {
       final prefs = await AppPreferences.load();

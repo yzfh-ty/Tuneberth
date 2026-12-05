@@ -1,0 +1,170 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:tuneberth/core/backup/backup_export_service.dart';
+import 'package:tuneberth/core/storage/app_preferences.dart';
+import 'package:tuneberth/core/storage/music_database.dart';
+import 'package:tuneberth/features/library/domain/music_track.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory directory;
+  late String path;
+  final connections = <MusicDatabase>[];
+  final rawConnections = <Database>[];
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    directory = await Directory.systemTemp.createTemp('tuneberth-capture-');
+    path = p.join(directory.path, 'library.db');
+  });
+
+  tearDown(() async {
+    for (final connection in rawConnections.reversed) {
+      await connection.close();
+    }
+    rawConnections.clear();
+    for (final connection in connections.reversed) {
+      await connection.close();
+    }
+    connections.clear();
+    await directory.delete(recursive: true);
+  });
+
+  Future<MusicDatabase> open() async {
+    final db = await MusicDatabase.open(customPath: path);
+    connections.add(db);
+    return db;
+  }
+
+  Future<Database> raw() async {
+    final db = await databaseFactoryFfi.openDatabase(
+      path,
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    rawConnections.add(db);
+    return db;
+  }
+
+  test(
+    'origin survives reopens and is shared by independent engines',
+    () async {
+      final first = await open();
+      final id = await first.getBackupLibraryId();
+      expect(id, matches(RegExp(r'^[0-9a-f]{32}$')));
+      final second = await open();
+      expect(await second.getBackupLibraryId(), id);
+      await first.close();
+      connections.remove(first);
+      final third = await open();
+      expect(await third.getBackupLibraryId(), id);
+      final separate = await MusicDatabase.openInMemory();
+      connections.add(separate);
+      expect(await separate.getBackupLibraryId(), isNot(id));
+    },
+  );
+
+  test(
+    'v4 upgrade adds origin without changing catalog or associations',
+    () async {
+      final previous = await open();
+      await previous.upsertTracks(const [
+        MusicTrack(
+          id: 'local:kept',
+          sourceId: '/kept.flac',
+          sourceType: MusicSourceType.local,
+          title: '保留曲目',
+        ),
+      ]);
+      await previous.setFavorite('local:kept', true);
+      final playlistId = await previous.createPlaylist('原歌单');
+      await previous.addTracksToPlaylist(playlistId, ['local:kept']);
+      final before = await previous.getBackupSnapshot();
+      await previous.close();
+      connections.remove(previous);
+      final old = await raw();
+      await old.execute('DROP TABLE backup_origin');
+      await old.execute('PRAGMA user_version = 4');
+      await old.close();
+      rawConnections.remove(old);
+      final upgraded = await open();
+      final after = await upgraded.getBackupSnapshot();
+      expect(after.catalogRevision, before.catalogRevision);
+      expect(after.localRevision, before.localRevision);
+      expect(after.tracks.single.track.title, '保留曲目');
+      expect(after.favorites.single.trackId, 'local:kept');
+      expect(after.playlists.single.id, playlistId);
+      expect(after.playlistItems.single.trackId, 'local:kept');
+      final id = await upgraded.getBackupLibraryId();
+      expect(await (await open()).getBackupLibraryId(), id);
+      expect(
+        (await (await raw()).rawQuery('PRAGMA user_version')).single.values,
+        [5],
+      );
+    },
+  );
+
+  test('missing origin fails without assigning a replacement', () async {
+    final db = await open();
+    final sql = await raw();
+    await sql.delete('backup_origin');
+    await expectLater(db.getBackupLibraryId(), throwsStateError);
+    expect(await sql.query('backup_origin'), isEmpty);
+  });
+
+  test('corrupt origin fails without exposing its raw stored value', () async {
+    final db = await open();
+    final sql = await raw();
+    await sql.execute('PRAGMA ignore_check_constraints = ON');
+    await sql.update('backup_origin', {'library_id': 'private-invalid-origin'});
+    await expectLater(
+      db.getBackupLibraryId(),
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.toString(),
+          'safe message',
+          isNot(contains('private-invalid-origin')),
+        ),
+      ),
+    );
+    expect(
+      (await sql.query('backup_origin')).single['library_id'],
+      'private-invalid-origin',
+    );
+  });
+
+  test(
+    'capture combines persistent logical settings and full database',
+    () async {
+      final db = await open();
+      final preferences = await AppPreferences.load();
+      await preferences.setVolume(0.4);
+      await db.upsertTracks(const [
+        MusicTrack(
+          id: 'local:a',
+          sourceId: '/a.flac',
+          sourceType: MusicSourceType.local,
+          title: '快照',
+        ),
+      ]);
+      await db.createPlaylist('空歌单');
+      final capture = await BackupExportService(
+        database: db,
+        preferences: preferences,
+        clock: () => DateTime.fromMillisecondsSinceEpoch(123456),
+      ).capture();
+      expect(capture.sourceLibraryId, await db.getBackupLibraryId());
+      expect(capture.createdAtMillis, 123456);
+      expect(capture.preferences.volume, 0.4);
+      expect(capture.database.tracks.single.track.title, '快照');
+      expect(capture.database.playlists.single.name, '空歌单');
+      await preferences.setVolume(0.6);
+      await db.createPlaylist('后来的歌单');
+      expect(capture.preferences.volume, 0.4);
+      expect(capture.database.playlists, hasLength(1));
+    },
+  );
+}
