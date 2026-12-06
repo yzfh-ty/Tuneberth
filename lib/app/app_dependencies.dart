@@ -15,12 +15,12 @@ import '../core/network/open115_client.dart';
 import '../core/network/open115_config.dart';
 import '../core/network/open115_gateway.dart';
 import '../core/network/cloud115_gateway.dart';
-import '../core/platform/desktop_instance.dart';
 import '../core/storage/app_preferences.dart';
 import '../core/storage/music_database.dart';
 import '../features/library/data/cloud_audio_metadata_reader.dart';
 import '../features/library/data/local_library_scanner.dart';
 import '../features/library/data/android_saf_library.dart';
+import '../features/library/data/android_audio_open.dart';
 import '../features/library/data/local_metadata_reader.dart';
 import '../features/library/data/tuneberth_library_repository.dart';
 import '../features/library/domain/local_folder_relocation.dart';
@@ -32,7 +32,6 @@ import '../features/offline/data/offline_directory_coordinator.dart';
 import '../features/offline/domain/offline_downloads.dart';
 import '../features/offline/presentation/offline_directory_controller.dart';
 import '../features/playback/data/audio_focus_playback_engine.dart';
-import '../features/playback/data/audio_service_media_session.dart';
 import '../features/playback/data/audio_session_focus.dart';
 import '../features/playback/data/composite_audio_settings.dart';
 import '../features/playback/data/crossfade_playback_engine.dart';
@@ -51,6 +50,8 @@ import '../features/playback/presentation/equalizer_controller.dart';
 import '../features/playback/presentation/replay_gain_controller.dart';
 import '../features/playback/presentation/playback_coordinator.dart';
 import 'android_ui_owner.dart';
+import 'app_process_services.dart';
+import 'app_graph_cleanup.dart';
 
 /// Holds wired application services and manages graceful resource disposal.
 class AppDependencies {
@@ -75,10 +76,10 @@ class AppDependencies {
     this.invalidateCloudPlaybackSources,
     this.closePlaybackSettings,
     this.closeOwnerConnection,
-    this.desktopInstance,
     void Function()? disposeAuthSession,
     void Function()? disposeCloudGateway,
     AudioFilesPicker? audioFilesPicker,
+    AndroidAudioOpenConnection? audioFilesAndroidOpen,
   }) : _disposeAuthSession =
            disposeAuthSession ??
            (authSession is AuthSession ? authSession.dispose : null),
@@ -100,6 +101,7 @@ class AppDependencies {
       playback: playbackCoordinator,
       safLibrary: safLibrary,
       picker: audioFilesPicker,
+      androidOpen: audioFilesAndroidOpen,
     );
     libraryController.addListener(_refreshPlaybackMetadata);
     _authSessionEpoch = authSession.sessionEpoch;
@@ -135,11 +137,14 @@ class AppDependencies {
 
   /// Shared Android UI lease. Release after all RPC consumers have drained.
   final Future<void> Function()? closeOwnerConnection;
-  final DesktopInstance? desktopInstance;
   int _playbackLibraryRevision = -1;
   late int _authSessionEpoch;
   Future<void>? _disposal;
   bool _resourcesReleased = false;
+
+  /// Native players, readers, settings and graph stores are confirmed closed.
+  /// An optional media-lease clear may still need the process owner's retry.
+  bool get hasReleasedGraphResources => _resourcesReleased;
 
   void _onAuthSessionChanged() {
     if (_authSessionEpoch == authSession.sessionEpoch) return;
@@ -187,14 +192,15 @@ class AppDependencies {
 
   /// Creates the full production dependency graph for Windows/Linux/Android.
   static Future<AppDependencies> createLive({
-    DesktopInstance? desktopInstance,
+    required AppProcessServices process,
   }) async {
-    MediaKitPlaybackEngine.ensureInitialized();
-    final preferences = await AppPreferences.load();
-    final database = await MusicDatabase.open();
-    final cleanup = _InitializationCleanup();
-    cleanup.database = database.close;
+    final cleanup = AppGraphCleanup();
+    final construction = process.retainGraphConstruction(cleanup.close);
     try {
+      MediaKitPlaybackEngine.ensureInitialized();
+      final preferences = await AppPreferences.load();
+      final database = await MusicDatabase.open();
+      cleanup.database = database.close;
       // A partially confirmed restore must finish before settings, session,
       // catalog and Owner consumers can observe or overwrite its target.
       await BackupRestoreService(
@@ -415,14 +421,7 @@ class AppDependencies {
           session: await AudioSessionFocus.create(),
         );
       }
-      SystemMediaSession mediaSession;
-      try {
-        mediaSession = await AudioServiceMediaSession.initialize();
-      } catch (error, stackTrace) {
-        // A missing desktop session bus must not make the library inaccessible.
-        debugPrint('系统媒体控制初始化失败：$error\n$stackTrace');
-        mediaSession = const UnavailableSystemMediaSession();
-      }
+      final mediaSession = await process.acquireMediaSession();
       cleanup.mediaSession = mediaSession.dispose;
       final playbackCoordinator = PlaybackCoordinator(
         engine: engine,
@@ -433,6 +432,8 @@ class AppDependencies {
         offlineDownloads: offlineDownloads,
       );
       cleanup.playback = playbackCoordinator.close;
+      cleanup.playbackDrainConfirmed = () =>
+          playbackCoordinator.hasDrainedNonMediaOperations;
       cleanup.mediaSession =
           null; // The coordinator now owns the media session.
       final crossfade = CrossfadeController(
@@ -448,6 +449,8 @@ class AppDependencies {
       cleanup.crossfade = crossfade.close;
       await crossfade.initialize();
 
+      final audioInbox = process.acquireAndroidAudioOpen();
+      cleanup.audioInbox = audioInbox?.dispose;
       final deps = AppDependencies(
         preferences: preferences,
         database: database,
@@ -469,8 +472,9 @@ class AppDependencies {
         closeOwnerConnection: androidOwner?.close,
         disposeAuthSession: androidOwner?.account.dispose,
         disposeCloudGateway: androidOwner?.gateway.dispose,
-        desktopInstance: desktopInstance,
+        audioFilesAndroidOpen: audioInbox,
       );
+      cleanup.audioInbox = deps.audioFiles.close;
 
       try {
         await playbackCoordinator.restoreSession();
@@ -492,9 +496,16 @@ class AppDependencies {
         );
       }
 
+      construction.complete();
       return deps;
     } catch (_) {
-      await cleanup.close();
+      try {
+        await construction.rollback();
+      } catch (_) {
+        // The process retains this exact rollback owner. Failed native cleanup
+        // cannot release its desktop election lock or create another graph.
+        debugPrint('播放器初始化失败后的资源收尾未确认');
+      }
       rethrow;
     }
   }
@@ -519,6 +530,7 @@ class AppDependencies {
     Future<void> Function()? closePlaybackSettings,
     Future<void> Function()? closeOwnerConnection,
     AudioFilesPicker? audioFilesPicker,
+    AndroidAudioOpenConnection? audioFilesAndroidOpen,
   }) {
     final client = open115Client ?? Open115Client();
     final authSession = AuthSession(
@@ -597,6 +609,7 @@ class AppDependencies {
       closePlaybackSettings: closePlaybackSettings,
       closeOwnerConnection: closeOwnerConnection,
       audioFilesPicker: audioFilesPicker,
+      audioFilesAndroidOpen: audioFilesAndroidOpen,
       closeOfflineDownloads: closeOfflineDownloads,
       onOfflineSessionChanged: onOfflineSessionChanged,
     );
@@ -622,7 +635,6 @@ class AppDependencies {
 
   Future<void> _dispose() async {
     authSession.removeListener(_onAuthSessionChanged);
-    await desktopInstance?.stopAcceptingAndDrain();
     await audioFiles.close();
     try {
       await _closeOfflineDownloads?.call();
@@ -639,6 +651,7 @@ class AppDependencies {
     try {
       await playbackCoordinator.close();
     } catch (error, stackTrace) {
+      if (!playbackCoordinator.hasDrainedNonMediaOperations) rethrow;
       // Optional OS controls must not leave the actual player running during
       // shutdown. Preserve the failure for the owner after releasing audio.
       mediaSessionCloseError = error;
@@ -662,62 +675,11 @@ class AppDependencies {
     await closeOwnerConnection?.call();
     await database?.close();
     _resourcesReleased = true;
-    await desktopInstance?.close();
     if (mediaSessionCloseError != null) {
       Error.throwWithStackTrace(
         mediaSessionCloseError,
         mediaSessionCloseStack!,
       );
-    }
-  }
-}
-
-/// Rollback remains active until the complete graph is returned. Every acquired
-/// resource registers immediately, including those opened before native audio.
-final class _InitializationCleanup {
-  FutureOr<void> Function()? database;
-  FutureOr<void> Function()? client;
-  FutureOr<void> Function()? account;
-  FutureOr<void> Function()? gateway;
-  FutureOr<void> Function()? owner;
-  FutureOr<void> Function()? library;
-  FutureOr<void> Function()? downloads;
-  FutureOr<void> Function()? offlineDirectory;
-  FutureOr<void> Function()? saf;
-  FutureOr<void> Function()? engine;
-  FutureOr<void> Function()? nativeAudio;
-  FutureOr<void> Function()? equalizer;
-  FutureOr<void> Function()? replayGain;
-  FutureOr<void> Function()? crossfade;
-  FutureOr<void> Function()? playback;
-  FutureOr<void> Function()? mediaSession;
-
-  Future<void> close() async {
-    for (final release in [
-      downloads,
-      library,
-      playback,
-      mediaSession,
-      crossfade,
-      equalizer,
-      replayGain,
-      engine,
-      nativeAudio,
-      offlineDirectory,
-      saf,
-      gateway,
-      account,
-      client,
-      owner,
-      database,
-    ]) {
-      if (release == null) continue;
-      try {
-        await Future<void>.sync(release);
-      } catch (_) {
-        // Preserve the startup failure while still releasing other resources.
-        debugPrint('播放器初始化失败后的资源收尾未完成');
-      }
     }
   }
 }
@@ -797,15 +759,19 @@ final class _NativePlaybackAudio {
   }
 
   Future<void> closeAfterInitializationFailure() async {
+    Object? failure;
+    StackTrace? failureStack;
     for (final deck in _players.keys.toList()) {
       try {
         await deck.dispose();
         await onDeckDisposed(deck);
-      } catch (_) {
+      } catch (error, stack) {
         // Do not claim retirement or unregister a native owner that failed.
-        debugPrint('播放器初始化失败后的原生资源收尾未完成');
+        failure ??= error;
+        failureStack ??= stack;
       }
     }
     if (_players.isEmpty) await settings?.close();
+    if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
   }
 }

@@ -27,7 +27,7 @@ class AudioFileOpenController extends ChangeNotifier {
     required LibraryController library,
     required PlaybackCoordinator playback,
     AndroidSafLibrary? safLibrary,
-    AndroidAudioOpen? androidOpen,
+    AndroidAudioOpenConnection? androidOpen,
     AudioFilesPicker? picker,
     // Keep public dependency names available for embedding and tests.
     // ignore: prefer_initializing_formals
@@ -45,15 +45,17 @@ class AudioFileOpenController extends ChangeNotifier {
   final LibraryController _library;
   final PlaybackCoordinator _playback;
   final AndroidSafLibrary? _safLibrary;
-  final AndroidAudioOpen? _androidOpen;
+  final AndroidAudioOpenConnection? _androidOpen;
   final AudioFilesPicker _picker;
   StreamSubscription<AndroidAudioOpenRequest>? _requests;
   Future<void>? _initialization;
   Future<void> _pending = Future.value();
+  Future<void>? _pickerOperation;
   Future<void>? _closing;
   final _acceptedRequestIds = <String>{};
   var _pendingCount = 0;
   var _picking = false;
+  var _accepting = true;
   var _closed = false;
   var _noticeSequence = 0;
   AudioFileOpenNotice? _notice;
@@ -66,10 +68,10 @@ class AudioFileOpenController extends ChangeNotifier {
   /// Foreground recovery retries durable receipts and pulls retained requests;
   /// it never replays the audio for an already handled delivery.
   Future<void> refreshExternalRequests() async {
-    if (_closed || _initialization == null || _androidOpen == null) return;
+    if (!_accepting || _initialization == null || _androidOpen == null) return;
     try {
       await _initialization;
-      if (!_closed) await _androidOpen.refresh();
+      if (_accepting) await _androidOpen.refresh();
     } catch (_) {
       _report('音频收件箱暂时无法读取，请检查应用存储空间后重试。');
     }
@@ -91,12 +93,12 @@ class AudioFileOpenController extends ChangeNotifier {
       _initialization ??= _initialize(initialPaths);
 
   Future<void> _initialize(List<String> initialPaths) async {
-    if (_closed) return;
+    if (!_accepting) return;
     final android = _androidOpen;
     if (android != null) {
       _requests = android.requests.listen(
         (request) {
-          if (_closed || !_acceptedRequestIds.add(request.id)) return;
+          if (!_accepting || !_acceptedRequestIds.add(request.id)) return;
           while (_acceptedRequestIds.length > 512) {
             _acceptedRequestIds.remove(_acceptedRequestIds.first);
           }
@@ -122,15 +124,27 @@ class AudioFileOpenController extends ChangeNotifier {
         _report('无法接收外部音频，请从“打开音频文件”重新选择。');
       }
     }
-    if (!_closed && initialPaths.isNotEmpty) await openPaths(initialPaths);
+    if (_accepting && initialPaths.isNotEmpty) await openPaths(initialPaths);
   }
 
-  Future<void> pickAndOpen() async {
-    if (_closed || isOpening) return;
+  Future<void> pickAndOpen() {
+    if (!_accepting || isOpening) return Future.value();
+    final completion = Completer<void>();
+    _pickerOperation = completion.future;
     _picking = true;
+    unawaited(
+      _pickAndOpen().then(
+        completion.complete,
+        onError: completion.completeError,
+      ),
+    );
+    return completion.future;
+  }
+
+  Future<void> _pickAndOpen() async {
     notifyListeners();
     try {
-      if (_closed) return;
+      if (!_accepting) return;
       final android = _androidOpen;
       if (android != null) {
         // The picker emits the same acknowledged request format as external
@@ -138,19 +152,19 @@ class AudioFileOpenController extends ChangeNotifier {
         await android.pickAudioFiles();
       } else {
         final paths = await _picker();
-        if (!_closed && paths.isNotEmpty) await openPaths(paths);
+        if (_accepting && paths.isNotEmpty) await openPaths(paths);
       }
     } catch (_) {
       _report('无法打开文件选择器，请稍后重试。');
     } finally {
       _picking = false;
-      if (!_closed) notifyListeners();
+      if (_accepting) notifyListeners();
     }
   }
 
   Future<void> openPaths(List<String> paths) {
     final selected = List<String>.unmodifiable(paths);
-    if (_closed || selected.isEmpty) return Future.value();
+    if (!_accepting || selected.isEmpty) return Future.value();
     return _schedule(() async {
       final result = await _library.importLocalFiles(selected);
       if (_closed) return;
@@ -249,7 +263,7 @@ class AudioFileOpenController extends ChangeNotifier {
   }
 
   Future<void> _schedule(Future<void> Function() operation) {
-    if (_closed) return Future.value();
+    if (!_accepting) return Future.value();
     _pendingCount++;
     final task = _pending.then((_) async {
       if (_closed) return;
@@ -261,7 +275,7 @@ class AudioFileOpenController extends ChangeNotifier {
     });
     _pending = task.whenComplete(() {
       _pendingCount--;
-      if (!_closed) notifyListeners();
+      if (_accepting) notifyListeners();
     });
     // Publish only after registering this task. A synchronous listener can
     // enqueue another open or start shutdown from the very first busy event.
@@ -270,18 +284,22 @@ class AudioFileOpenController extends ChangeNotifier {
   }
 
   void _report(String message) {
-    if (_closed) return;
+    if (!_accepting) return;
     _notice = AudioFileOpenNotice(++_noticeSequence, message);
     notifyListeners();
   }
 
-  /// Revoke publication first, then drain actual imports before the DB closes.
+  /// Stop new admission first, then finish the actual handling and receipts of
+  /// accepted requests before their graph and database can be closed.
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    _closed = true;
+    _accepting = false;
     await _requests?.cancel();
+    await _initialization?.catchError((Object _) {});
+    await _pickerOperation?.catchError((Object _) {});
     await _pending;
+    _closed = true;
     await _androidOpen?.dispose();
     super.dispose();
   }

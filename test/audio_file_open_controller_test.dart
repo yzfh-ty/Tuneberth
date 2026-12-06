@@ -8,9 +8,11 @@ import 'package:tuneberth/app/app_dependencies.dart';
 import 'package:tuneberth/core/storage/app_preferences.dart';
 import 'package:tuneberth/core/storage/music_database.dart';
 import 'package:tuneberth/features/library/data/android_audio_open.dart';
+import 'package:tuneberth/features/library/data/android_audio_inbox_host.dart';
 import 'package:tuneberth/features/library/data/android_saf_library.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
 import 'package:tuneberth/features/library/presentation/audio_file_open_controller.dart';
+import 'package:tuneberth/features/playback/data/media_kit_playback_engine.dart';
 
 const _permanent = MusicTrack(
   id: 'local:saf:permanent',
@@ -37,6 +39,7 @@ class _Inbox extends AndroidAudioOpen {
   int picks = 0;
   bool failAcknowledgement = false;
   int refreshes = 0;
+  int disposals = 0;
 
   @override
   Stream<AndroidAudioOpenRequest> get requests => inbox.stream;
@@ -63,6 +66,7 @@ class _Inbox extends AndroidAudioOpen {
 
   @override
   Future<void> dispose() async {
+    disposals++;
     await inbox.close();
     await super.dispose();
   }
@@ -77,6 +81,20 @@ class _Inbox extends AndroidAudioOpen {
         recovered: recovered,
       ),
     );
+  }
+}
+
+class _Engine extends NoopPlaybackEngine {
+  int playCalls = 0;
+  Completer<void>? playGate;
+  Completer<void>? playReached;
+
+  @override
+  Future<void> play() async {
+    playCalls++;
+    if (!(playReached?.isCompleted ?? true)) playReached!.complete();
+    await playGate?.future;
+    await super.play();
   }
 }
 
@@ -111,6 +129,7 @@ void main() {
   late Directory directory;
   late MusicDatabase database;
   late AppDependencies deps;
+  late _Engine engine;
 
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('tuneberth-file-open-');
@@ -119,13 +138,18 @@ void main() {
     final preferences = AppPreferences.fromSharedPreferences(
       await SharedPreferences.getInstance(),
     );
+    engine = _Engine();
     deps = AppDependencies.createInMemory(
       database: database,
       preferences: preferences,
+      playbackEngine: engine,
     );
   });
 
   tearDown(() async {
+    if (engine.playGate != null && !engine.playGate!.isCompleted) {
+      engine.playGate!.complete();
+    }
     await deps.dispose();
     await directory.delete(recursive: true);
   });
@@ -371,7 +395,7 @@ void main() {
     },
   );
 
-  test('closing while document metadata is pending prevents late import and playback', () async {
+  test('closing while accepted metadata is pending drains import, playback and receipt', () async {
     final inbox = _Inbox();
     final documents = _Documents()..hold = Completer<void>();
     final opener = AudioFileOpenController(
@@ -390,8 +414,114 @@ void main() {
     expect(closed, isFalse);
     documents.hold!.complete();
     await closing;
+    expect(inbox.acknowledged, ['closing']);
+    expect(deps.playbackCoordinator.queue.single.id, _permanent.id);
+    expect((await database.getAllTracks()).single.id, _permanent.id);
+  });
+
+  test('handled but unconfirmed audio survives graph replacement without another play', () async {
+    final inbox = _Inbox()..failAcknowledgement = true;
+    final host = AndroidAudioInboxHost(connection: inbox);
+    addTearDown(host.close);
+    final documents = _Documents();
+    final first = AudioFileOpenController(
+      library: deps.libraryController,
+      playback: deps.playbackCoordinator,
+      androidOpen: host.acquire(),
+      safLibrary: documents,
+    );
+    await first.initialize();
+    inbox.send('handled-before-rebuild', [_permanent]);
+    await first.waitForIdle();
+    expect(engine.playCalls, 1);
+    expect(first.notice!.message, contains('收件确认暂未保存'));
+    await first.close();
+    expect(inbox.disposals, 0);
+
+    final second = AudioFileOpenController(
+      library: deps.libraryController,
+      playback: deps.playbackCoordinator,
+      androidOpen: host.acquire(),
+      safLibrary: documents,
+    );
+    addTearDown(second.close);
+    await second.initialize();
+    inbox.send('handled-before-rebuild', [_permanent]);
+    await second.waitForIdle();
+    expect(documents.read, hasLength(1));
+    expect(engine.playCalls, 1);
+    inbox.failAcknowledgement = false;
+    await second.refreshExternalRequests();
+    expect(inbox.acknowledged, ['handled-before-rebuild']);
+    expect(engine.playCalls, 1);
+    await second.close();
+    await host.close();
+    expect(inbox.disposals, 1);
+  });
+
+  test('closing drains accepted playback while new inbox work waits for the replacement', () async {
+    final inbox = _Inbox();
+    final host = AndroidAudioInboxHost(connection: inbox);
+    addTearDown(host.close);
+    final documents = _Documents();
+    final first = AudioFileOpenController(
+      library: deps.libraryController,
+      playback: deps.playbackCoordinator,
+      androidOpen: host.acquire(),
+      safLibrary: documents,
+    );
+    await first.initialize();
+    engine.playGate = Completer<void>();
+    engine.playReached = Completer<void>();
+    inbox.send('accepted-play', [_permanent]);
+    await engine.playReached!.future;
+    var closed = false;
+    final closing = first.close().then((_) => closed = true);
+    inbox.send('arrived-during-maintenance', [_temporary]);
+    await Future<void>.delayed(Duration.zero);
+    expect(closed, isFalse);
     expect(inbox.acknowledged, isEmpty);
-    expect(deps.playbackCoordinator.queue, isEmpty);
+    expect(documents.read, hasLength(1));
+    expect(host.acquire, throwsStateError);
+    engine.playGate!.complete();
+    await closing;
+    expect(inbox.acknowledged, ['accepted-play']);
+    expect(inbox.disposals, 0);
+    expect(engine.playCalls, 1);
+
+    engine.playGate = null;
+    final second = AudioFileOpenController(
+      library: deps.libraryController,
+      playback: deps.playbackCoordinator,
+      androidOpen: host.acquire(),
+      safLibrary: documents,
+    );
+    addTearDown(second.close);
+    await second.initialize();
+    await second.waitForIdle();
+    expect(inbox.acknowledged, ['accepted-play', 'arrived-during-maintenance']);
+    expect(documents.read, hasLength(2));
+    expect(engine.playCalls, 2);
+    expect(deps.playbackCoordinator.currentTrack!.id, _temporary.id);
+  });
+
+  test('a desktop picker completing after close cannot import into the retired graph', () async {
+    final picked = Completer<List<String>>();
+    final file = await File('${directory.path}/late.wav').writeAsBytes([1]);
+    final opener = AudioFileOpenController(
+      library: deps.libraryController,
+      playback: deps.playbackCoordinator,
+      picker: () => picked.future,
+    );
+    final picking = opener.pickAndOpen();
+    var closed = false;
+    final closing = opener.close().then((_) => closed = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(closed, isFalse);
+    picked.complete([file.path]);
+    await picking;
+    await closing;
     expect(await database.getAllTracks(), isEmpty);
+    expect(engine.playCalls, 0);
   });
 }

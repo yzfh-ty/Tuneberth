@@ -464,31 +464,37 @@ void main() {
     },
   );
 
-  test('coordinator close preserves a playing session disposal failure for its owner', () async {
-    final failure = StateError('media session release was not confirmed');
-    final session = _DiagnosticSession()..disposeError = failure;
-    final f = await _fixture(session, expectedDisposeError: failure);
-    final coordinator = f.deps.playbackCoordinator;
-    await coordinator.playQueue([_track]);
-    await Future<void>.delayed(Duration.zero);
-    expect(coordinator.isPlaying, isTrue);
-    final audioBefore = List<String>.of(f.engine.audioActions);
+  test(
+    'explicit coordinator retry preserves a sticky native session failure',
+    () async {
+      final failure = StateError('media session release was not confirmed');
+      final session = _DiagnosticSession()..disposeError = failure;
+      final f = await _fixture(session, expectedDisposeError: failure);
+      final coordinator = f.deps.playbackCoordinator;
+      await coordinator.playQueue([_track]);
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.isPlaying, isTrue);
+      final audioBefore = List<String>.of(f.engine.audioActions);
 
-    final closing = coordinator.close();
-    await expectLater(closing, throwsA(same(failure)));
+      final closing = coordinator.close();
+      await expectLater(closing, throwsA(same(failure)));
 
-    expect(coordinator.close(), same(closing));
-    await expectLater(coordinator.close(), throwsA(same(failure)));
-    expect(session.disposeCalls, 1);
-    expect(session.cancellations, 1);
-    expect(session.hasHealthListener, isFalse);
-    expect(f.engine.audioActions, audioBefore);
-    // The coordinator owns the media session; AppDependencies owns audio.
-    expect(f.engine.disposeCalls, 0);
-    await expectLater(f.deps.dispose(), throwsA(same(failure)));
-    expect(f.engine.disposed, isTrue);
-    expect(f.engine.disposeCalls, 1);
-  });
+      expect(coordinator.hasDrainedNonMediaOperations, isTrue);
+      // A completed optional-lease failure allows an explicit retry. A sticky
+      // native delegate must still report the original uncertainty; it is not
+      // permission to replay controls or declare physical release successful.
+      await expectLater(coordinator.close(), throwsA(same(failure)));
+      expect(session.disposeCalls, 1);
+      expect(session.cancellations, 1);
+      expect(session.hasHealthListener, isFalse);
+      expect(f.engine.audioActions, audioBefore);
+      // The coordinator owns the media session; AppDependencies owns audio.
+      expect(f.engine.disposeCalls, 0);
+      await expectLater(f.deps.dispose(), throwsA(same(failure)));
+      expect(f.engine.disposed, isTrue);
+      expect(f.engine.disposeCalls, 1);
+    },
+  );
 
   test('dependency shutdown waits for audio release then retains the same media failure', () async {
     final failure = StateError('media session release was not confirmed');

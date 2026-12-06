@@ -5,7 +5,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'app/app.dart';
-import 'app/app_dependencies.dart';
+import 'app/app_process_services.dart';
+import 'app/app_runtime_host.dart';
 import 'core/owner/android_owner_runtime.dart';
 import 'core/platform/desktop_instance.dart';
 import 'core/platform/desktop_window.dart';
@@ -37,12 +38,18 @@ Future<void> main(List<String> arguments) async {
       await _failDesktopStartup(window, message);
     }
   }
-  final AppDependencies dependencies;
+  final process = AppProcessServices.live(desktopInstance: desktop);
+  final runtime = AppRuntimeHost(
+    process: process,
+    activateWindow: desktop == null ? null : window.activate,
+    initialAudioPaths: initialPaths,
+  );
+  if (desktop != null) window.setCloseHandler(runtime.close);
   try {
-    dependencies = await AppDependencies.createLive(desktopInstance: desktop);
+    await runtime.start();
   } catch (_) {
     try {
-      await desktop?.close();
+      await runtime.close();
     } catch (_) {
       debugPrint('播放器初始化失败，实例收尾未完成');
     }
@@ -51,21 +58,7 @@ Future<void> main(List<String> arguments) async {
     }
     rethrow;
   }
-  if (desktop != null) {
-    window.setCloseHandler(dependencies.dispose);
-    desktop.attach((paths) async {
-      try {
-        await window.activate();
-      } catch (_) {
-        // Focus restrictions do not revoke an already accepted file request.
-      }
-      await dependencies.audioFiles.initialize(initialPaths: initialPaths);
-      if (paths.isNotEmpty) await dependencies.audioFiles.openPaths(paths);
-    });
-  }
-  runApp(
-    TuneberthApp(dependencies: dependencies, initialAudioPaths: initialPaths),
-  );
+  runApp(TuneberthApp(dependencies: runtime.current));
 }
 
 Future<Never> _failDesktopStartup(DesktopWindow window, String message) async {

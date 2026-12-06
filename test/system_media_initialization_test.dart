@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
 import 'package:tuneberth/features/playback/data/audio_service_media_session.dart';
 import 'package:tuneberth/features/playback/data/recoverable_audio_service_platform.dart';
+import 'package:tuneberth/features/playback/data/system_media_session_host.dart';
 import 'package:tuneberth/features/playback/domain/playback_engine.dart';
 import 'package:tuneberth/features/playback/domain/system_media_health.dart';
 import 'package:tuneberth/features/playback/domain/system_media_session.dart';
@@ -110,7 +111,8 @@ void main() {
       final concurrent = AudioServiceMediaSession.initialize();
       expect(identical(first, concurrent), isTrue);
       final session = await first;
-      addTearDown(session.dispose);
+      final host = SystemMediaSessionHost(session: session);
+      addTearDown(host.close);
       expect(await concurrent, same(session));
       expect(await AudioServiceMediaSession.initialize(), same(session));
       expect(delegate.configurations, 1);
@@ -126,7 +128,8 @@ void main() {
       );
 
       var plays = 0;
-      session.bindControls(
+      final firstGraph = await host.acquire();
+      firstGraph.bindControls(
         SystemMediaControls(
           play: () async => plays++,
           pause: () async {},
@@ -143,9 +146,9 @@ void main() {
         sourceType: MusicSourceType.local,
         title: 'Observer check',
       );
-      await session.updateQueueMetadata([track], 0);
-      await session.updateMetadata(track);
-      await session.updatePlaybackState(
+      await firstGraph.updateQueueMetadata([track], 0);
+      await firstGraph.updateMetadata(track);
+      await firstGraph.updatePlaybackState(
         PlaybackState(status: PlaybackStatus.playing, trackId: track.id),
       );
       await _drainUntil(
@@ -158,11 +161,59 @@ void main() {
       // A plugin without an OS health probe cannot establish Windows readiness.
       expect(session.health.status, SystemMediaStatus.unconfirmed);
 
-      // Closing a still-playing handler must itself clear the native UI; a
-      // caller must not need to pre-publish null/idle to make cleanup work.
-      await session.dispose();
+      await firstGraph.dispose();
       await delegate.callbacks!.play(const PlayRequest());
       expect(plays, 1);
+      expect(session.health.status, isNot(SystemMediaStatus.closed));
+      expect(session.mediaItem.isClosed, isFalse);
+      expect(session.queue.isClosed, isFalse);
+      expect(session.playbackState.isClosed, isFalse);
+      expect(session.mediaItem.value, isNull);
+      expect(session.queue.value, isEmpty);
+      var nextGraphPlays = 0;
+      final secondGraph = await host.acquire();
+      secondGraph.bindControls(
+        SystemMediaControls(
+          play: () async => nextGraphPlays++,
+          pause: () async {},
+          stop: () async {},
+          next: () async {},
+          previous: () async {},
+          seek: (_) async {},
+          skipToQueueItem: (_) async {},
+        ),
+      );
+      final nextTrack = MusicTrack(
+        id: 'local:rebuilt-observer-check',
+        sourceId: 'rebuilt-observer-check',
+        sourceType: MusicSourceType.local,
+        title: 'Rebuilt observer check',
+      );
+      await secondGraph.updateQueueMetadata([nextTrack], 0);
+      await secondGraph.updateMetadata(nextTrack);
+      await secondGraph.updatePlaybackState(
+        PlaybackState(status: PlaybackStatus.playing, trackId: nextTrack.id),
+      );
+      await _drainUntil(
+        () =>
+            delegate.items.any((item) => item.id == nextTrack.id) &&
+            delegate.states.last.playing,
+      );
+      await delegate.callbacks!.play(const PlayRequest());
+      expect(nextGraphPlays, 1);
+      expect(plays, 1);
+      await firstGraph.updateMetadata(track);
+      expect(session.mediaItem.value?.id, nextTrack.id);
+      expect(await AudioServiceMediaSession.initialize(), same(session));
+      expect(delegate.configurations, 1);
+      expect(delegate.callbackBindings, 1);
+
+      // Closing a still-playing handler must itself clear the native UI; a
+      // caller must not need to pre-publish null/idle to make cleanup work.
+      await host.close();
+      await delegate.callbacks!.play(const PlayRequest());
+      expect(plays, 1);
+      expect(nextGraphPlays, 1);
       expect(session.health.status, SystemMediaStatus.closed);
       expect(delegate.states.last.playing, isFalse);
       expect(

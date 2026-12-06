@@ -1,0 +1,209 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../core/platform/desktop_instance.dart';
+import '../features/library/data/android_audio_inbox_host.dart';
+import '../features/library/data/android_audio_open.dart';
+import '../features/playback/data/audio_service_media_session.dart';
+import '../features/playback/data/system_media_session_host.dart';
+import '../features/playback/domain/system_media_session.dart';
+
+/// Resources whose ownership survives closing an individual player graph.
+/// A graph borrows leases; only the process owner releases native services and
+/// the desktop election lock after its last graph has actually drained.
+final class AppProcessServices {
+  AppProcessServices({
+    required this._createMediaSession,
+    this._createAndroidAudioOpen,
+    DesktopInstance? desktopInstance,
+  }) : _desktop = desktopInstance;
+
+  factory AppProcessServices.live({DesktopInstance? desktopInstance}) =>
+      AppProcessServices(
+        desktopInstance: desktopInstance,
+        createMediaSession: () async {
+          try {
+            return await AudioServiceMediaSession.initialize();
+          } catch (_) {
+            debugPrint('系统媒体控制暂不可用，应用内播放仍可使用');
+            return const UnavailableSystemMediaSession();
+          }
+        },
+        createAndroidAudioOpen: Platform.isAndroid
+            ? AndroidAudioOpen.new
+            : null,
+      );
+
+  final Future<SystemMediaSession> Function() _createMediaSession;
+  final AndroidAudioOpenConnection Function()? _createAndroidAudioOpen;
+  final DesktopInstance? _desktop;
+  Future<SystemMediaSessionHost>? _media;
+  AndroidAudioInboxHost? _inbox;
+  Future<void>? _creatingInbox;
+  Future<void>? _closing;
+  bool _closedToAcquisition = false;
+  final _constructions = <AppGraphConstruction>{};
+
+  /// Installed before graph-native acquisition. Even a throwing factory keeps
+  /// an exact, awaitable rollback owner until all its resources confirm release.
+  AppGraphConstruction retainGraphConstruction(
+    Future<void> Function() rollback,
+  ) {
+    _checkOpen();
+    if (_constructions.isNotEmpty) {
+      throw StateError('上一播放器的启动资源尚未释放');
+    }
+    final construction = AppGraphConstruction._(this, rollback);
+    _constructions.add(construction);
+    return construction;
+  }
+
+  void _checkOpen() {
+    if (_closedToAcquisition) throw StateError('播放器进程服务正在关闭');
+  }
+
+  Future<SystemMediaSessionLease> acquireMediaSession({
+    bool activate = true,
+  }) async {
+    _checkOpen();
+    final pending = _media ?? _initializeMedia();
+    final media = await pending;
+    _checkOpen();
+    final lease = await media.acquire(activate: activate);
+    _checkOpen();
+    return lease;
+  }
+
+  Future<SystemMediaSessionHost> _initializeMedia() {
+    final completion = Completer<SystemMediaSessionHost>();
+    _media = completion.future;
+    unawaited(() async {
+      try {
+        completion.complete(
+          SystemMediaSessionHost(session: await _createMediaSession()),
+        );
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+
+  AndroidAudioOpenConnection? acquireAndroidAudioOpen() {
+    _checkOpen();
+    final create = _createAndroidAudioOpen;
+    if (create == null) return null;
+    if (_creatingInbox != null) throw StateError('音频收件箱正在初始化');
+    var inbox = _inbox;
+    if (inbox == null) {
+      // A native factory can synchronously reenter shutdown. Register its
+      // creation first so final close cannot overlook the returned channel.
+      final completion = Completer<void>();
+      _creatingInbox = completion.future;
+      try {
+        inbox = AndroidAudioInboxHost(connection: create());
+        _inbox = inbox;
+      } finally {
+        _creatingInbox = null;
+        completion.complete();
+      }
+    }
+    _checkOpen();
+    return inbox.acquire();
+  }
+
+  void attachDesktop(DesktopOpenRequest handler) {
+    _checkOpen();
+    _desktop?.attach(handler);
+  }
+
+  Future<void> stopDesktopRequests() =>
+      _desktop?.stopAcceptingAndDrain() ?? Future<void>.value();
+
+  /// Call only after graph/native-player cleanup has been confirmed. Failed
+  /// service cleanup retains the desktop lock; another graph cannot acquire.
+  Future<void> close() {
+    final existing = _closing;
+    if (existing != null) return existing;
+    _closedToAcquisition = true;
+    final completion = Completer<void>();
+    _closing = completion.future;
+    unawaited(() async {
+      try {
+        await _close();
+        completion.complete();
+      } catch (error, stack) {
+        if (identical(_closing, completion.future)) _closing = null;
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+
+  Future<void> _close() async {
+    await stopDesktopRequests();
+    for (final construction in _constructions.toList()) {
+      await construction._rollbackAfterConstruction();
+    }
+    // Await initialization already accepted before close, without initializing
+    // either optional service solely for shutdown.
+    SystemMediaSessionHost? media;
+    try {
+      media = await _media;
+    } catch (_) {
+      // A factory that throws has not transferred a session to this owner.
+      // Keep its failed result during acquisition, but do not let it prevent
+      // releasing unrelated process resources at final shutdown.
+    }
+    await _creatingInbox;
+    await _inbox?.close();
+    await media?.close();
+    await _desktop?.close();
+  }
+}
+
+final class AppGraphConstruction {
+  AppGraphConstruction._(this._process, this._rollback);
+  final AppProcessServices _process;
+  final Future<void> Function() _rollback;
+  Future<void>? _rollingBack;
+  final _finishedBuilding = Completer<void>();
+  bool _complete = false;
+
+  void complete() {
+    if (_rollingBack != null || _complete) throw StateError('播放器构建已结束');
+    _process._checkOpen();
+    _complete = true;
+    _process._constructions.remove(this);
+    _finishedBuilding.complete();
+  }
+
+  Future<void> _rollbackAfterConstruction() async {
+    // The builder must stop acquiring before final process cleanup starts.
+    await _finishedBuilding.future;
+    await rollback();
+  }
+
+  Future<void> rollback() {
+    if (_complete) return Future.value();
+    final existing = _rollingBack;
+    if (existing != null) return existing;
+    if (!_finishedBuilding.isCompleted) _finishedBuilding.complete();
+    final completion = Completer<void>();
+    _rollingBack = completion.future;
+    unawaited(() async {
+      try {
+        await _rollback();
+        _complete = true;
+        _process._constructions.remove(this);
+        completion.complete();
+      } catch (error, stack) {
+        _rollingBack = null;
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+}

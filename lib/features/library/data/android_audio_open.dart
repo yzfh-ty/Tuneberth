@@ -33,13 +33,25 @@ final class AndroidAudioOpenRequest {
   );
 }
 
+/// A graph may borrow an inbox connection without owning the process channel.
+/// Acknowledgement means handling has finished, even when its durable receipt
+/// fails and must later be retried without replaying the audio.
+abstract interface class AndroidAudioOpenConnection {
+  Stream<AndroidAudioOpenRequest> get requests;
+  Future<void> initialize();
+  Future<void> refresh();
+  Future<void> acknowledge(String requestId);
+  Future<bool> pickAudioFiles();
+  Future<void> dispose();
+}
+
 /// One app-wide consumer of Android's acknowledged intent inbox.
 ///
 /// The single-subscription stream buffers cold-start requests even when
 /// initialize precedes listen. A wake-up only pulls the native inbox; it never
 /// delivers a second copy of an already-emitted request. Acknowledge after the
 /// app has handled the request (including a visible metadata/playback failure).
-class AndroidAudioOpen {
+class AndroidAudioOpen implements AndroidAudioOpenConnection {
   AndroidAudioOpen({MethodChannel channel = const MethodChannel(channelName)})
     // Keep the public injection parameter stable.
     // ignore: prefer_initializing_formals
@@ -68,14 +80,17 @@ class AndroidAudioOpen {
   bool _refreshAgain = false;
   bool _disposed = false;
 
+  @override
   Stream<AndroidAudioOpenRequest> get requests => _requests.stream;
 
+  @override
   Future<void> initialize() {
     _ensureOpen();
     _started = true;
     return _initializing ??= refresh();
   }
 
+  @override
   Future<void> refresh() {
     _ensureOpen();
     _started = true;
@@ -134,6 +149,7 @@ class AndroidAudioOpen {
     return completion.future;
   }
 
+  @override
   Future<void> acknowledge(String requestId) {
     _ensureOpen();
     if (requestId.isEmpty || requestId.length > 128) {
@@ -162,6 +178,7 @@ class AndroidAudioOpen {
 
   /// Uses ACTION_OPEN_DOCUMENT. The selected batch is delivered through the
   /// same requests stream, avoiding a second playback path for picker results.
+  @override
   Future<bool> pickAudioFiles() async {
     _ensureOpen();
     final selected = await _invoke<Object?>('pickAudioFiles');
@@ -298,6 +315,7 @@ class AndroidAudioOpen {
     if (_disposed) throw StateError('AndroidAudioOpen is disposed');
   }
 
+  @override
   Future<void> dispose() => _disposing ??= _dispose();
 
   Future<void> _dispose() async {

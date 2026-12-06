@@ -141,6 +141,12 @@ class PlaybackCoordinator extends ChangeNotifier {
   DateTime _lastHistorySave = DateTime.fromMillisecondsSinceEpoch(0);
   bool _disposed = false;
   Future<void>? _closing;
+  bool _nonMediaCloseConfirmed = false;
+
+  /// True only after accepted controls, persistence, history and native event
+  /// subscriptions have drained. A later optional OS-session failure is safe
+  /// to report after the graph owner closes its actual player resources.
+  bool get hasDrainedNonMediaOperations => _nonMediaCloseConfirmed;
   Future<void> _pendingPersistence = Future.value();
   Future<void> _pendingHistory = Future.value();
   Future<void> _pendingSourcePause = Future.value();
@@ -2539,9 +2545,15 @@ class PlaybackCoordinator extends ChangeNotifier {
     // ChangeNotifier callers cannot await dispose, but an explicit close owner
     // must still receive an unconfirmed native-session release failure.
     unawaited(
-      _closing!.then<void>(
+      completion.future.then<void>(
         (_) {},
         onError: (Object error, StackTrace _) {
+          // Only a final optional session failure can be retried here. An
+          // earlier unconfirmed drain must keep its original failure fence.
+          if (_nonMediaCloseConfirmed &&
+              identical(_closing, completion.future)) {
+            _closing = null;
+          }
           debugPrint('系统媒体控制释放未确认：${error.runtimeType}');
         },
       ),
@@ -2567,7 +2579,20 @@ class PlaybackCoordinator extends ChangeNotifier {
   /// Allows the application owner to await native session resource cleanup.
   Future<void> close() {
     dispose();
-    return _closing!;
+    final existing = _closing;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _closing = completion.future;
+    unawaited(() async {
+      try {
+        await _mediaSession.dispose();
+        completion.complete();
+      } catch (error, stack) {
+        if (identical(_closing, completion.future)) _closing = null;
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
   }
 
   Future<void> _closeMediaSession() async {
@@ -2595,12 +2620,13 @@ class PlaybackCoordinator extends ChangeNotifier {
     await _drainOperations();
     await Future.wait([
       _pendingSuccessorCleanup,
-      Future<void>.sync(_mediaSession.dispose),
       _pendingPersistence,
       _pendingHistory,
       _pendingSourcePause,
       if (_playbackRateOperation != null)
         _playbackRateOperation!.catchError((Object _) {}),
     ]);
+    _nonMediaCloseConfirmed = true;
+    await _mediaSession.dispose();
   }
 }
