@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:tuneberth/core/auth/auth_session.dart';
 import 'package:tuneberth/core/auth/token_store.dart';
+import 'package:tuneberth/core/lifecycle/runtime_graph_lifecycle.dart';
 import 'package:tuneberth/core/network/open115_client.dart';
 import 'package:tuneberth/core/network/open115_gateway.dart';
 import 'package:tuneberth/core/storage/app_preferences.dart';
@@ -55,6 +56,7 @@ void main() {
   late Open115Gateway gateway;
   late TuneberthLibraryRepository repository;
   late LibraryController library;
+  late RuntimeGraphLifecycle lifecycle;
   late AppPreferences preferences;
   late _FolderStore store;
   late List<MusicTrack> originalTracks;
@@ -89,10 +91,12 @@ void main() {
       cloudGateway: gateway,
       localScanner: LocalLibraryScanner(metadataReader: LocalMetadataReader()),
     );
+    lifecycle = RuntimeGraphLifecycle.active();
     library = LibraryController(
       authSession: auth,
       repository: repository,
       preferences: preferences,
+      lifecycle: lifecycle,
     );
     await library.initialize();
     await library.syncLocal();
@@ -131,6 +135,53 @@ void main() {
     expect(history.playCount, 1);
     expect(history.lastPositionMs, 42000);
   }
+
+  test(
+    'admitted relocation retains its private transaction after retirement',
+    () async {
+      final picker = Completer<void>();
+      addTearDown(() {
+        if (!picker.isCompleted) picker.complete();
+      });
+      final reached = Completer<void>();
+      late LibraryContinuation saved;
+      final relocating = library.withAcceptedContinuation((continuation) async {
+        saved = continuation;
+        reached.complete();
+        await picker.future;
+        return continuation.relocateLocalFolder(
+          oldRoot.path,
+          newRoot.path,
+          runWithPlayback: _withoutPlayback,
+        );
+      });
+      await reached.future;
+      lifecycle.retire();
+      library.beginRetirement();
+      var drained = false;
+      final drain = library.drainForRetirement().then((_) => drained = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(drained, isFalse);
+      picker.complete();
+      final outcome = await relocating;
+      await drain;
+      expect(outcome, isNotNull);
+      expect(outcome!.warning, isNull);
+      expect((await database.getLocalLibrarySnapshot()).roots, [newRoot.path]);
+      expect(preferences.localFolders, [newRoot.path]);
+      expect(library.localFolders, [newRoot.path]);
+      await preservedAssociations();
+      expect(
+        () => saved.relocateLocalFolder(
+          newRoot.path,
+          oldRoot.path,
+          runWithPlayback: _withoutPlayback,
+        ),
+        throwsStateError,
+      );
+      expect((await database.getLocalLibrarySnapshot()).roots, [newRoot.path]);
+    },
+  );
 
   test('successful relocation publishes committed roots and preserves associations', () async {
     final outcome = await library.relocateLocalFolder(

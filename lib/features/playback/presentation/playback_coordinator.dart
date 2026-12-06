@@ -48,6 +48,62 @@ final class PlaybackAudioSettingsSaveException implements Exception {
   String get message => '音量与静音状态已生效，但设置未能保存，请重试。';
 }
 
+/// A producer admitted before retirement may finish only these exact playback
+/// handoffs. It expires with its owning callback and cannot reopen admission.
+final class PlaybackContinuation {
+  PlaybackContinuation._(this._owner);
+
+  final PlaybackCoordinator _owner;
+  bool _valid = true;
+
+  void _check() {
+    if (!_valid || _owner._disposed || _owner._retirementEventsDrained) {
+      throw StateError('播放操作的已接受继续权限已结束');
+    }
+  }
+
+  Future<void> playQueue(
+    List<MusicTrack> tracks, {
+    int startIndex = 0,
+    bool resumeLastPosition = false,
+  }) {
+    _check();
+    final snapshot = List<MusicTrack>.of(tracks);
+    return _owner._runAcceptedSelectionCommand(
+      () => _owner._playQueueCommand(
+        snapshot,
+        startIndex: startIndex,
+        resumeLastPosition: resumeLastPosition,
+      ),
+    );
+  }
+
+  Future<T> withLocalSourceRelocation<T>({
+    required Set<String> affectedTrackIds,
+    required Future<({T value, List<MusicTrack> tracks})> Function() commit,
+  }) {
+    _check();
+    return _owner._trackOperation(
+      () => _owner._withAcceptedLocalSourceRelocation(
+        affectedTrackIds: affectedTrackIds,
+        commit: commit,
+      ),
+    );
+  }
+
+  Future<void> setCrossfadeSettings(CrossfadeSettings settings) {
+    _check();
+    if (_owner._localSourceRelocation != null) {
+      return _owner._runAcceptedSelectionCommand(
+        () => _owner._setCrossfadeSettingsCommand(settings),
+      );
+    }
+    return _owner._trackOperation(
+      () => _owner._setCrossfadeSettingsCommand(settings),
+    );
+  }
+}
+
 /// Central playback coordinator owning the queue, request generation guard,
 /// short-lived 115 URL recovery, lyrics sync, and history persistence.
 class PlaybackCoordinator extends ChangeNotifier {
@@ -190,7 +246,108 @@ class PlaybackCoordinator extends ChangeNotifier {
   bool _relocationSourceFrozen = false;
   bool _closeRequested = false;
   bool _preparedHydrated = false;
+  bool _retirementAdmission = false;
+  bool _retirementEventsDrained = false;
+  Future<void>? _retirementCancellation;
+  Future<void>? _retirementDrain;
+  final _historyPersistenceFailures =
+      <String, ({Object error, StackTrace stack, bool increment})>{};
   int _notificationDepth = 0;
+
+  /// Stops new graph-local commands synchronously while retaining the right of
+  /// already accepted work to finish its native and durable acknowledgements.
+  /// This never restores an old selection or replays a relocation snapshot.
+  void beginRetirement() {
+    if (_retirementAdmission || _disposed) return;
+    _retirementAdmission = true;
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepDeadline = null;
+    _sleepAfterTrack = false;
+    final completion = Completer<void>();
+    _retirementCancellation = completion.future;
+    completion.future.ignore();
+    // Install the shared cancellation before invoking a reentrant native API.
+    Future<void>.sync(() => _invalidateSuccessor(throwOnFailure: true))
+        .then(completion.complete, onError: completion.completeError);
+  }
+
+  /// Confirms the old graph has no remaining playback writers. The engine and
+  /// its media lease are intentionally retained until ordinary graph disposal.
+  Future<void> drainForRetirement() {
+    final existing = _retirementDrain;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _retirementDrain = completion.future;
+    completion.future.ignore();
+    beginRetirement();
+    unawaited(
+      _drainForRetirement().then(
+        completion.complete,
+        onError: completion.completeError,
+      ),
+    );
+    return completion.future;
+  }
+
+  Future<void> _drainForRetirement() async {
+    await _initialEngineConfig.catchError((Object _) {});
+    // The relocation owns its queued, already admitted private commands. Keep
+    // its gate intact rather than replaying those controls through admission.
+    await _localSourceRelocation;
+    await _drainOperations();
+    await _retirementCancellation;
+    await _pendingCrossfadeSettings;
+    await _audioDeviceOperation?.catchError((Object _) {});
+    await _audioDeviceRefreshOperation;
+    await _playbackRateOperation?.catchError((Object _) {});
+    await _pendingSourcePause;
+    // Accepted selections may have loaded or resumed while they drained. Only
+    // now withdraw audible intent, after their last native acknowledgement.
+    _wantPlaying = false;
+    if (_lifecycle.canPersist && currentTrack != null && !_selectionNeedsLoad) {
+      await _engine.pause();
+    }
+    await _crossfadeControl?.finishOutgoingPlayback();
+    await _drainOperations();
+    await Future.wait([
+      if (_engineSub != null) _engineSub!.cancel(),
+      if (_transitionSub != null) _transitionSub!.cancel(),
+      if (_outgoingSub != null) _outgoingSub!.cancel(),
+      if (_mediaHealthSub != null) _mediaHealthSub!.cancel(),
+    ]);
+    _engineSub = null;
+    _transitionSub = null;
+    _outgoingSub = null;
+    _mediaHealthSub = null;
+    _retirementEventsDrained = true;
+    await _drainOperations();
+    _saveCurrentHistory();
+    await Future.wait([
+      _persistSession(requireConfirmation: true),
+      _pendingHistory,
+      _pendingSuccessorCleanup,
+      _pendingSourcePause,
+    ]);
+    if (_historyPersistenceFailures.isNotEmpty) {
+      final failure = _historyPersistenceFailures.values.first;
+      Error.throwWithStackTrace(failure.error, failure.stack);
+    }
+  }
+
+  /// Register at the producer's synchronous acceptance boundary, before any
+  /// file picker, import or settings queue await. Retirement owns this complete
+  /// callback, including a delayed handoff to the private playback commands.
+  Future<T> withAcceptedContinuation<T>(
+    Future<T> Function(PlaybackContinuation continuation) work,
+  ) => _acceptOperation(() async {
+    final continuation = PlaybackContinuation._(this);
+    try {
+      return await work(continuation);
+    } finally {
+      continuation._valid = false;
+    }
+  });
 
   /// Reserves the selection synchronously while a short library transaction
   /// changes local paths. Accepted controls run in order after the new sources
@@ -199,12 +356,22 @@ class PlaybackCoordinator extends ChangeNotifier {
     required Set<String> affectedTrackIds,
     required Future<({T value, List<MusicTrack> tracks})> Function() commit,
   }) {
-    if (!_lifecycle.isActive) {
+    if (!_lifecycle.isActive || _retirementAdmission) {
       return Future<T>.error(StateError('播放器运行图尚未激活或正在关闭'));
     }
     if (_disposed || _closeRequested) {
       return Future<T>.error(StateError('播放器已关闭'));
     }
+    return _withAcceptedLocalSourceRelocation(
+      affectedTrackIds: affectedTrackIds,
+      commit: commit,
+    );
+  }
+
+  Future<T> _withAcceptedLocalSourceRelocation<T>({
+    required Set<String> affectedTrackIds,
+    required Future<({T value, List<MusicTrack> tracks})> Function() commit,
+  }) {
     if (_localSourceRelocation != null) {
       return Future<T>.error(StateError('已有音乐目录正在重新定位'));
     }
@@ -374,10 +541,17 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> _runSelectionCommand(FutureOr<void> Function() command) {
+    if (_disposed || _closeRequested) return Future<void>.value();
+    if (_retirementAdmission) {
+      return Future<void>.error(StateError('播放器正在退休，不能接收新的播放操作'));
+    }
     if (!_lifecycle.isActive) {
       return Future<void>.error(StateError('播放器运行图尚未激活或正在关闭'));
     }
-    if (_disposed || _closeRequested) return Future<void>.value();
+    return _runAcceptedSelectionCommand(command);
+  }
+
+  Future<void> _runAcceptedSelectionCommand(FutureOr<void> Function() command) {
     if (_localSourceRelocation != null) {
       final completion = Completer<void>();
       _deferredRelocationCommands.add(() async {
@@ -421,7 +595,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<T> _acceptOperation<T>(Future<T> Function() command) {
-    if (!_lifecycle.isActive) {
+    if (!_lifecycle.isActive || _retirementAdmission) {
       return Future<T>.error(StateError('播放器运行图尚未激活或正在关闭'));
     }
     if (_disposed || _closeRequested) {
@@ -465,6 +639,8 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _runSynchronousSelectionCommand(void Function() command) {
+    if (_disposed || _closeRequested) return;
+    if (_retirementAdmission) throw StateError('播放器正在退休，不能接收新的播放操作');
     _lifecycle.requireActive();
     unawaited(
       _runSelectionCommand(command).catchError((Object error) {
@@ -677,8 +853,10 @@ class PlaybackCoordinator extends ChangeNotifier {
       try {
         if (trackId == null) {
           await repo.clearHistory();
+          _historyPersistenceFailures.clear();
         } else {
           await repo.removeHistory(trackId);
+          _historyPersistenceFailures.remove(trackId);
         }
         _finishHistoryRemoval(removal, committed: true);
       } catch (_) {
@@ -744,8 +922,22 @@ class PlaybackCoordinator extends ChangeNotifier {
             positionMs: position.inMilliseconds.clamp(0, 31536000000),
             incrementPlayCount: increment,
           );
+          // A later absolute progress assignment supersedes old progress, but
+          // cannot prove whether an earlier additive play-count COMMIT landed.
+          // Never replay that increment or certify it through a different write.
+          if (_historyPersistenceFailures[track.id]?.increment != true) {
+            _historyPersistenceFailures.remove(track.id);
+          }
         })
-        .catchError((Object error) {
+        .catchError((Object error, StackTrace stack) {
+          final previous = _historyPersistenceFailures[track.id];
+          if (previous?.increment != true) {
+            _historyPersistenceFailures[track.id] = (
+              error: error,
+              stack: stack,
+              increment: increment,
+            );
+          }
           debugPrint('播放历史保存失败：${error.runtimeType}');
         });
   }
@@ -781,10 +973,13 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> seekLyric(Duration timestamp) => seek(timestamp + _lyricOffset);
 
   Future<void> refreshAudioDevices() {
+    if (_disposed || _closeRequested) return Future.value();
+    if (_retirementAdmission) {
+      return Future.error(StateError('播放器正在退休，不能刷新音频设备'));
+    }
     if (!_lifecycle.isActive) {
       return Future.error(StateError('播放器运行图尚未激活或正在关闭'));
     }
-    if (_disposed || _closeRequested) return Future.value();
     return _trackOperation(_refreshAudioDevicesCommand);
   }
 
@@ -967,7 +1162,10 @@ class PlaybackCoordinator extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> _persistSession({bool throttled = false}) {
+  Future<void> _persistSession({
+    bool throttled = false,
+    bool requireConfirmation = false,
+  }) {
     if (!_lifecycle.canPersist) return _pendingPersistence;
     if (_relocationPersistenceSuspended) return _pendingPersistence;
     final prefs = _preferences;
@@ -998,12 +1196,13 @@ class PlaybackCoordinator extends ChangeNotifier {
             nextUpIds: _nextUp.where(durableIds.contains).toList(),
             shuffle: selectedIsDurable ? _sessionShuffle(durableIds) : null,
           );
-    _pendingPersistence = _pendingPersistence
-        .then((_) => prefs.setPlaybackSession(snapshot))
-        .catchError((Object error) {
-          debugPrint('播放会话保存失败：${error.runtimeType}');
-        });
-    return _pendingPersistence;
+    final saving = _pendingPersistence.then(
+      (_) => prefs.setPlaybackSession(snapshot),
+    );
+    _pendingPersistence = saving.catchError((Object error) {
+      debugPrint('播放会话保存失败：${error.runtimeType}');
+    });
+    return requireConfirmation ? saving : _pendingPersistence;
   }
 
   PlaybackShuffleSnapshot? _sessionShuffle(Set<String> durableIds) {
@@ -1114,13 +1313,17 @@ class PlaybackCoordinator extends ChangeNotifier {
     unawaited(_invalidateSuccessor());
     _sleepTimer?.cancel();
     _sleepDeadline = null;
+    if (_retirementAdmission) {
+      _sleepAfterTrack = false;
+      return;
+    }
     _sleepAfterTrack = afterCurrentTrack;
     if (after != null && after > Duration.zero && !afterCurrentTrack) {
       _sleepDeadline = DateTime.now().add(after);
       _sleepTimer = Timer(after, () {
         _sleepDeadline = null;
-        if (!_disposed) {
-          unawaited(pause());
+        if (!_disposed && !_retirementAdmission && _lifecycle.isActive) {
+          unawaited(_runSelectionCommand(_pauseCommand));
           notifyListeners();
         }
       });
@@ -1835,7 +2038,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> retryAudioDevice() {
-    if (!_lifecycle.isActive) {
+    if (!_lifecycle.isActive || _retirementAdmission) {
       return Future.error(StateError('播放器运行图尚未激活或正在关闭'));
     }
     if (_disposed || _closeRequested) {
@@ -1843,7 +2046,12 @@ class PlaybackCoordinator extends ChangeNotifier {
     }
     final requested = _lastRequestedAudioDevice;
     if (requested == null) return Future.value();
-    return setAudioDevice(requested);
+    if (_localSourceRelocation != null) {
+      return _runSelectionCommand(
+        () => _setAudioDevice(requested, persist: true),
+      );
+    }
+    return _acceptOperation(() => _setAudioDevice(requested, persist: true));
   }
 
   /// Serializes native changes and replaces selections not yet started. The
@@ -2183,14 +2391,16 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   /// A new account/session must never inherit a signed, prepared cloud source.
   void invalidateCloudSuccessor() {
-    _lifecycle.requireActive();
     if (_disposed || _closeRequested) return;
+    if (_retirementAdmission) throw StateError('播放器正在退休，不能更新下一首');
+    _lifecycle.requireActive();
     unawaited(_invalidateSuccessor());
   }
 
   void _maybePrepareSuccessor() {
     final control = _successorControl;
     if (!_lifecycle.isActive ||
+        _retirementAdmission ||
         _disposed ||
         _localSourceRelocation != null ||
         _closeRequested ||
@@ -2248,6 +2458,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     final epoch = _cloudGateway.sessionEpoch;
     bool isCurrent() =>
         _lifecycle.isActive &&
+        !_retirementAdmission &&
         !_disposed &&
         generation == _successorGeneration &&
         playbackGeneration == _requestGeneration &&
@@ -2302,7 +2513,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleNativeTransition(PlaybackTransition transition) {
-    if (!_lifecycle.canPersist || _disposed) return;
+    if (!_lifecycle.canPersist || _disposed || _retirementEventsDrained) return;
     if (_retiredRelocationOccurrences.any(
       (token) =>
           identical(token, transition.fromOccurrence.token) ||
@@ -2374,7 +2585,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleOutgoingPlaybackEnded(OutgoingPlaybackEnded ended) {
-    if (!_lifecycle.canPersist) return;
+    if (!_lifecycle.canPersist || _retirementEventsDrained) return;
     final pending = _outgoingHistory.remove(ended.occurrence.token);
     if (pending == null || pending.track.id != ended.occurrence.trackId) return;
     _recordHistory(
@@ -2458,7 +2669,12 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleEngineState(PlaybackState incoming) {
-    if (!_lifecycle.canPersist || _disposed || _relocationSourceFrozen) return;
+    if (!_lifecycle.canPersist ||
+        _disposed ||
+        _relocationSourceFrozen ||
+        _retirementEventsDrained) {
+      return;
+    }
     final track = currentTrack;
     if (_selectionNeedsLoad || track == null) return;
     final occurrence = incoming.occurrenceToken;
@@ -2504,6 +2720,7 @@ class PlaybackCoordinator extends ChangeNotifier {
         ? _classifyFailure(StateError('Playback failed'))
         : null;
     if (_lifecycle.isActive &&
+        !_retirementAdmission &&
         incoming.status == PlaybackStatus.error &&
         track.isCloud &&
         (failure?.refreshCloudSource ?? false) &&
@@ -2557,13 +2774,15 @@ class PlaybackCoordinator extends ChangeNotifier {
       _maybePrepareSuccessor();
     }
 
-    if (_lifecycle.isActive && incoming.status == PlaybackStatus.completed) {
+    if (_lifecycle.isActive &&
+        !_retirementAdmission &&
+        incoming.status == PlaybackStatus.completed) {
       _saveCurrentHistory();
       if (_sleepAfterTrack) {
-        setSleepTimer();
+        _setSleepTimerCommand();
         _wantPlaying = false;
       } else {
-        unawaited(next(autoAdvance: true));
+        unawaited(_runSelectionCommand(() => _nextCommand(autoAdvance: true)));
       }
     }
 
@@ -2587,15 +2806,23 @@ class PlaybackCoordinator extends ChangeNotifier {
     MusicTrack? track,
     required bool clearMetadata,
   }) async {
-    if (!_lifecycle.isActive || _disposed) return;
+    if (!_lifecycle.isActive || _disposed || _retirementAdmission) return;
     final generation = _requestGeneration;
     try {
       await _mediaSession.updateQueueMetadata(_queue, _queueIndex);
-      if (_disposed || generation != _requestGeneration) return;
+      if (_disposed ||
+          _retirementAdmission ||
+          generation != _requestGeneration) {
+        return;
+      }
       await _mediaSession.updateMetadata(
         clearMetadata ? null : track ?? currentTrack,
       );
-      if (_disposed || generation != _requestGeneration) return;
+      if (_disposed ||
+          _retirementAdmission ||
+          generation != _requestGeneration) {
+        return;
+      }
       await _publishMediaState();
     } catch (error) {
       // A failed optional OS integration must not prevent audio playback.
@@ -2607,7 +2834,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       _trackOperation(_publishMediaStateCommand);
 
   Future<void> _publishMediaStateCommand() async {
-    if (!_lifecycle.isActive || _disposed) return;
+    if (!_lifecycle.isActive || _disposed || _retirementAdmission) return;
     try {
       await _mediaSession.updatePlaybackState(
         _state.copyWith(playbackRate: _playbackRate),
@@ -2653,7 +2880,9 @@ class PlaybackCoordinator extends ChangeNotifier {
     _sleepTimer?.cancel();
     final relocation = _localSourceRelocation;
     final operation = Future<void>.sync(
-      () => relocation == null
+      () => _retirementAdmission
+          ? _disposeAfterRetirement()
+          : relocation == null
           ? _disposeNow()
           : _disposeAfterRelocation(relocation),
     );
@@ -2683,6 +2912,13 @@ class PlaybackCoordinator extends ChangeNotifier {
     // accepted transaction, source reload, or already queued user control.
     await relocation;
     await _disposeNow();
+  }
+
+  Future<void> _disposeAfterRetirement() async {
+    await drainForRetirement();
+    _disposed = true;
+    _requestGeneration++;
+    await _closeMediaSession();
   }
 
   Future<void> _disposeNow() {
@@ -2723,10 +2959,12 @@ class PlaybackCoordinator extends ChangeNotifier {
     await _pendingCrossfadeSettings;
     await _audioDeviceOperation?.catchError((Object _) {});
     await _audioDeviceRefreshOperation;
-    try {
-      await _crossfadeControl?.finishOutgoingPlayback();
-    } catch (error) {
-      debugPrint('旧曲尾部收尾失败：${error.runtimeType}');
+    if (!_retirementEventsDrained) {
+      try {
+        await _crossfadeControl?.finishOutgoingPlayback();
+      } catch (error) {
+        debugPrint('旧曲尾部收尾失败：${error.runtimeType}');
+      }
     }
     await Future.wait([
       if (_engineSub != null) _engineSub!.cancel(),

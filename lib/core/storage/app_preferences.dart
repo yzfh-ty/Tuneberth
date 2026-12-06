@@ -15,7 +15,7 @@ import 'app_preferences_snapshot.dart';
 
 /// Persistent application settings backed by [SharedPreferences].
 class AppPreferences {
-  AppPreferences._(this._prefs)
+  AppPreferences._(this._prefs, {this._writeAdmission})
     : _access = _sharedAccess[_prefs] ??= _PreferenceAccess();
 
   factory AppPreferences.fromSharedPreferences(SharedPreferences prefs) {
@@ -28,6 +28,35 @@ class AppPreferences {
   }
 
   final SharedPreferences _prefs;
+  final void Function()? _writeAdmission;
+
+  /// A graph-facing view shares the durable queue/cache, while stale UI
+  /// references cannot start a write once that graph retires. Internal accepted
+  /// controller work keeps the original writer until its actual drain finishes.
+  AppPreferences withWriteAdmission(void Function() requireWritable) {
+    final view = AppPreferences._(
+      _prefs,
+      writeAdmission: () {
+        _writeAdmission?.call();
+        requireWritable();
+      },
+    );
+    view._open115AppIdWriter = _open115AppIdWriter;
+    return view;
+  }
+
+  Future<T> _serializedWrite<T>(Future<T> Function() action) {
+    try {
+      _writeAdmission?.call();
+    } catch (error, stack) {
+      return Future<T>.error(error, stack);
+    }
+    // Check when the operation is accepted, not after its queue wait. A write
+    // admitted before retirement still owns its final durable acknowledgement.
+    return _serialized(action);
+  }
+
+  Future<void> drainAcceptedWrites() => _serialized(() async {});
   // Wrappers of the same optimistic platform cache share serialization and
   // failure fallback, so read-modify-write updates cannot overtake one another.
   static final _sharedAccess = Expando<_PreferenceAccess>();
@@ -95,7 +124,7 @@ class AppPreferences {
   }
 
   Future<void> _set(String key, Object? value) =>
-      _serialized(() => _writeConfirmed(key, value));
+      _serializedWrite(() => _writeConfirmed(key, value));
 
   static String _writeFailureMessage(String key) => switch (key) {
     _keyLocalFolders => '本地文件夹设置未能保存，请重试',
@@ -149,7 +178,7 @@ class AppPreferences {
   /// before exposing ordinary application controllers or settings again.
   Future<T> withRestoreAccess<T>(
     Future<T> Function(AppPreferencesRestoreAccess access) restore,
-  ) => _serialized(() async {
+  ) => _serializedWrite(() async {
     await _reload();
     final access = AppPreferencesRestoreAccess._(this);
     try {
@@ -254,6 +283,7 @@ class AppPreferences {
   /// Android composition routes UI settings to the sole account owner. The
   /// headless preferences instance keeps its own confirmed native writer.
   void delegateOpen115AppIdWrites(Future<void> Function(String) writer) {
+    _writeAdmission?.call();
     _open115AppIdWriter = writer;
   }
 
@@ -358,7 +388,7 @@ class AppPreferences {
       Duration(milliseconds: _readLyricOffsets()[trackId] ?? 0);
 
   Future<void> setLyricOffset(String trackId, Duration offset) =>
-      _serialized(() async {
+      _serializedWrite(() async {
         final offsets = _readLyricOffsets()..remove(trackId);
         if (offset != Duration.zero) {
           offsets[trackId] = offset.inMilliseconds.clamp(-30000, 30000);
@@ -389,6 +419,7 @@ class AppPreferences {
   }
 
   Future<void> setOpen115AppId(String value) async {
+    _writeAdmission?.call();
     final trimmed = value.trim();
     final normalized = trimmed.isEmpty ? Open115Config.defaultAppId : trimmed;
     final writer = _open115AppIdWriter;
@@ -416,7 +447,7 @@ class AppPreferences {
   }) async {
     final cleanCid = cid.trim().isEmpty ? '0' : cid.trim();
     final cleanName = name.trim().isEmpty ? '根目录' : name.trim();
-    await _serialized(() async {
+    await _serializedWrite(() async {
       await _writeConfirmed(_keyOpen115RootCid, cleanCid);
       await _writeConfirmed(_keyOpen115RootName, cleanName);
     });

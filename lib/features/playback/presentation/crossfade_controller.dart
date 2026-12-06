@@ -2,6 +2,11 @@ import 'package:flutter/foundation.dart';
 
 import '../domain/crossfade_control.dart';
 
+typedef CrossfadeOperationAdmission = Future<void> Function(
+  Future<void> Function(Future<void> Function(CrossfadeSettings) apply)
+  operation,
+);
+
 /// Serializes settings changes and persistence without claiming an unconfirmed
 /// change has taken effect. Capability describes the current source/output;
 /// [supported] describes whether this host can configure the feature at all.
@@ -11,6 +16,7 @@ final class CrossfadeController extends ChangeNotifier {
     CrossfadeSettings? initialSettings,
     this.saveSettings,
     this.applySettings,
+    this.acceptOperation,
   }) : _initialSettings = _validated(initialSettings),
        _settings = _validated(initialSettings).copyWith(enabled: false),
        _requested = _validated(initialSettings);
@@ -21,6 +27,7 @@ final class CrossfadeController extends ChangeNotifier {
   /// Allows the coordinator to invalidate and rebuild its successor plan in
   /// the same operation. The backend still confirms the resulting settings.
   final Future<void> Function(CrossfadeSettings)? applySettings;
+  final CrossfadeOperationAdmission? acceptOperation;
   final CrossfadeSettings _initialSettings;
   CrossfadeSettings _settings;
   CrossfadeSettings _requested;
@@ -72,6 +79,20 @@ final class CrossfadeController extends ChangeNotifier {
   }
 
   Future<void> _submit(CrossfadeSettings target, {required bool persist}) {
+    final admission = acceptOperation;
+    if (admission != null) {
+      return admission(
+        (apply) => _enqueue(target, persist: persist, apply: apply),
+      );
+    }
+    return _enqueue(target, persist: persist);
+  }
+
+  Future<void> _enqueue(
+    CrossfadeSettings target, {
+    required bool persist,
+    Future<void> Function(CrossfadeSettings)? apply,
+  }) {
     _requested = target;
     final targetBackend = backend;
     if (targetBackend == null) {
@@ -81,11 +102,12 @@ final class CrossfadeController extends ChangeNotifier {
     }
     final generation = ++_generation;
     _pending++;
-    _notify();
     final operation = _tail.then((_) async {
       if (generation != _generation) return;
       try {
-        await (applySettings ?? targetBackend.setCrossfadeSettings)(target);
+        await (apply ?? applySettings ?? targetBackend.setCrossfadeSettings)(
+          target,
+        );
         if (targetBackend.crossfadeSettings != target) {
           throw StateError('Crossfade settings were not confirmed');
         }
@@ -107,22 +129,34 @@ final class CrossfadeController extends ChangeNotifier {
         }
       }
     });
-    _tail = operation.whenComplete(() {
+    final accepted = operation.whenComplete(() {
       _pending--;
       _notify();
     });
-    return _tail;
+    // Publish busy only after installing the actual drain. A listener may
+    // synchronously retire the graph or enqueue another setting here.
+    _tail = accepted;
+    _notify();
+    return accepted;
   }
 
   void _notify() {
     if (!_disposed) notifyListeners();
   }
 
+  void beginRetirement() {
+    _accepting = false;
+  }
+
+  Future<void> drainForRetirement() {
+    beginRetirement();
+    return _tail;
+  }
+
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    _accepting = false;
-    await _tail;
+    await drainForRetirement();
     dispose();
   }
 

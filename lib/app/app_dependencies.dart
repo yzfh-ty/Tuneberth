@@ -61,7 +61,7 @@ import 'prepared_app_graph.dart';
 /// Holds wired application services and manages graceful resource disposal.
 class AppDependencies {
   AppDependencies({
-    required this.preferences,
+    required AppPreferences? preferences,
     required this.database,
     this._open115Client,
     required this.authSession,
@@ -86,7 +86,8 @@ class AppDependencies {
     AudioFilesPicker? audioFilesPicker,
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
     RuntimeGraphLifecycle? lifecycle,
-  }) : _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
+  }) : _preferencesWriter = preferences,
+       _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
        _disposeAuthSession =
            disposeAuthSession ??
            (authSession is AuthSession ? authSession.dispose : null),
@@ -103,6 +104,9 @@ class AppDependencies {
            (offlineDownloads is OfflineDownloadManager
                ? offlineDownloads.cancelForSessionChange
                : null) {
+    this.preferences = preferences?.withWriteAdmission(
+      _requireInteractiveActive,
+    );
     audioFiles = AudioFileOpenController(
       library: libraryController,
       playback: playbackCoordinator,
@@ -116,7 +120,8 @@ class AppDependencies {
     authSession.addListener(_onAuthSessionChanged);
   }
 
-  final AppPreferences? preferences;
+  late final AppPreferences? preferences;
+  final AppPreferences? _preferencesWriter;
   final RuntimeGraphLifecycle _lifecycle;
   final MusicDatabase? database;
   final Open115Client? _open115Client;
@@ -151,6 +156,61 @@ class AppDependencies {
   Future<void>? _disposal;
   AppGraphResidence? _processResidence;
   bool _resourcesReleased = false;
+  bool _interactiveRetirementStarted = false;
+  Future<void>? _interactiveRetirementDrain;
+
+  void _requireInteractiveActive() {
+    _lifecycle.requireActive();
+    if (_interactiveRetirementStarted || _disposal != null) {
+      throw StateError('播放器交互操作正在关闭');
+    }
+  }
+
+  /// Synchronously fence interactive controls and their automatic successors.
+  /// This is a player-work boundary, not yet an account/download maintenance
+  /// capability: the host must separately drain those external producers before
+  /// installing the durable database fence.
+  void beginInteractiveRetirement() {
+    if (_interactiveRetirementStarted) return;
+    _requireInteractiveActive();
+    _interactiveRetirementStarted = true;
+    _lifecycle.retire();
+    // Close every plain admission flag before library/native callbacks can
+    // synchronously reenter another exposed settings controller.
+    crossfade?.beginRetirement();
+    equalizer?.beginRetirement();
+    replayGain?.beginRetirement();
+    audioFiles.beginRetirement();
+    libraryController.beginRetirement();
+    playbackCoordinator.beginRetirement();
+  }
+
+  Future<void> drainInteractiveForRetirement() {
+    beginInteractiveRetirement();
+    final existing = _interactiveRetirementDrain;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _interactiveRetirementDrain = completion.future;
+    unawaited(() async {
+      try {
+        await Future.wait([
+          audioFiles.drainForRetirement(),
+          libraryController.drainForRetirement(),
+          playbackCoordinator.drainForRetirement(),
+          if (crossfade != null) crossfade!.drainForRetirement(),
+          if (equalizer != null) equalizer!.drainForRetirement(),
+          if (replayGain != null) replayGain!.drainForRetirement(),
+        ]);
+        await _preferencesWriter?.drainAcceptedWrites();
+        completion.complete();
+      } catch (error, stack) {
+        // Keep the same failed retirement. Native/writer uncertainty is not
+        // permission to reactivate this graph or begin a database merge.
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
 
   /// Native players, readers, settings and graph stores are confirmed closed.
   /// An optional media-lease clear may still need the process owner's retry.
@@ -190,15 +250,18 @@ class AppDependencies {
         const LocalFolderRelocationException('离线目录计划正在保存，请稍后重新定位音乐文件夹'),
       );
     }
-    return libraryController.relocateLocalFolder(
-      oldRoot,
-      newRoot,
-      runWithPlayback: (affectedTrackIds, commit) async {
-        await playbackCoordinator.withLocalSourceRelocation<int>(
-          affectedTrackIds: affectedTrackIds,
-          commit: () async => (value: 0, tracks: await commit()),
-        );
-      },
+    _requireInteractiveActive();
+    return playbackCoordinator.withAcceptedContinuation(
+      (playback) => libraryController.relocateLocalFolder(
+        oldRoot,
+        newRoot,
+        runWithPlayback: (affectedTrackIds, commit) async {
+          await playback.withLocalSourceRelocation<int>(
+            affectedTrackIds: affectedTrackIds,
+            commit: () async => (value: 0, tracks: await commit()),
+          );
+        },
+      ),
     );
   }
 
@@ -561,6 +624,11 @@ class AppDependencies {
         applySettings: prepared
             ? null
             : playbackCoordinator.setCrossfadeSettings,
+        acceptOperation: prepared
+            ? null
+            : (operation) => playbackCoordinator.withAcceptedContinuation(
+                (playback) => operation(playback.setCrossfadeSettings),
+              ),
       );
       cleanup.crossfade = crossfade.close;
       await crossfade.initialize();
@@ -668,6 +736,7 @@ class AppDependencies {
     PlaybackEngine? playbackEngine,
     AppPreferences? preferences,
     MusicDatabase? database,
+    AndroidSafLibrary? safLibrary,
     CloudAudioMetadataReader? cloudMetadataReader,
     SystemMediaSession mediaSession = const NoopSystemMediaSession(),
     OfflineDownloads? offlineDownloads,
@@ -682,6 +751,7 @@ class AppDependencies {
     AudioFilesPicker? audioFilesPicker,
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
   }) {
+    final lifecycle = RuntimeGraphLifecycle.active();
     final client = open115Client ?? Open115Client();
     final authSession = AuthSession(
       tokenStore: tokenStore ?? InMemoryTokenStore(),
@@ -708,6 +778,7 @@ class AppDependencies {
       authSession: authSession,
       repository: repository,
       preferences: preferences,
+      lifecycle: lifecycle,
     );
     final engine = playbackEngine ?? NoopPlaybackEngine();
     final equalizer = equalizerBackend == null
@@ -724,6 +795,7 @@ class AppDependencies {
       preferences: preferences,
       mediaSession: mediaSession,
       offlineDownloads: offlineDownloads,
+      lifecycle: lifecycle,
     );
 
     final replayGain = replayGainBackend == null
@@ -738,6 +810,10 @@ class AppDependencies {
       initialSettings: preferences?.crossfade,
       saveSettings: preferences?.setCrossfade,
       applySettings: playbackCoordinator.setCrossfadeSettings,
+      acceptOperation: (operation) =>
+          playbackCoordinator.withAcceptedContinuation(
+            (playback) => operation(playback.setCrossfadeSettings),
+          ),
     );
 
     return AppDependencies(
@@ -760,8 +836,10 @@ class AppDependencies {
       closeOwnerConnection: closeOwnerConnection,
       audioFilesPicker: audioFilesPicker,
       audioFilesAndroidOpen: audioFilesAndroidOpen,
+      safLibrary: safLibrary,
       closeOfflineDownloads: closeOfflineDownloads,
       onOfflineSessionChanged: onOfflineSessionChanged,
+      lifecycle: lifecycle,
     );
   }
 
@@ -784,6 +862,7 @@ class AppDependencies {
   }
 
   Future<void> _dispose() async {
+    if (_interactiveRetirementStarted) await drainInteractiveForRetirement();
     authSession.removeListener(_onAuthSessionChanged);
     await audioFiles.close();
     try {
@@ -825,6 +904,7 @@ class AppDependencies {
     await closeOwnerConnection?.call();
     await database?.close();
     _resourcesReleased = true;
+    if (_interactiveRetirementStarted) _lifecycle.finishRetirement();
     _processResidence?.release();
     if (mediaSessionCloseError != null) {
       Error.throwWithStackTrace(

@@ -9,6 +9,7 @@ import '../features/library/data/android_audio_open.dart';
 import '../features/playback/data/audio_service_media_session.dart';
 import '../features/playback/data/system_media_session_host.dart';
 import '../features/playback/domain/system_media_session.dart';
+import 'app_owner_maintenance.dart';
 
 /// Resources whose ownership survives closing an individual player graph.
 /// A graph borrows leases; only the process owner releases native services and
@@ -17,6 +18,7 @@ final class AppProcessServices {
   AppProcessServices({
     required this._createMediaSession,
     this._createAndroidAudioOpen,
+    this._createOwnerMaintenance,
     DesktopInstance? desktopInstance,
   }) : _desktop = desktopInstance;
 
@@ -34,14 +36,21 @@ final class AppProcessServices {
         createAndroidAudioOpen: Platform.isAndroid
             ? AndroidAudioOpen.new
             : null,
+        createOwnerMaintenance: Platform.isAndroid
+            ? () async => AppOwnerMaintenance.live()
+            : null,
       );
 
   final Future<SystemMediaSession> Function() _createMediaSession;
   final AndroidAudioOpenConnection Function()? _createAndroidAudioOpen;
+  final Future<AppOwnerMaintenance> Function()? _createOwnerMaintenance;
   final DesktopInstance? _desktop;
   Future<SystemMediaSessionHost>? _media;
   AndroidAudioInboxHost? _inbox;
   Future<void>? _creatingInbox;
+  Future<AppOwnerMaintenance>? _creatingOwnerMaintenance;
+  Future<AppOwnerMaintenance>? _ensuringOwnerMaintenance;
+  AppOwnerMaintenance? _ownerMaintenance;
   Future<void>? _closing;
   bool _closedToAcquisition = false;
   final _constructions = <AppGraphConstruction>{};
@@ -115,6 +124,57 @@ final class AppProcessServices {
     return inbox.acquire();
   }
 
+  /// Attach before detaching the old UI graph, retaining the same maintenance
+  /// connection across every graph and explicit acquire/release retry.
+  Future<AppOwnerMaintenance> ensureOwnerMaintenance() {
+    try {
+      _checkOpen();
+      if (_createOwnerMaintenance == null) {
+        throw StateError('此进程没有 Android Owner 维护连接');
+      }
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final existing = _ensuringOwnerMaintenance;
+    if (existing != null) return existing;
+    final completion = Completer<AppOwnerMaintenance>();
+    _ensuringOwnerMaintenance = completion.future;
+    unawaited(() async {
+      try {
+        final owner =
+            _ownerMaintenance ??
+            await (_creatingOwnerMaintenance ?? _initializeOwnerMaintenance());
+        _checkOpen();
+        await owner.ensureConnected();
+        _checkOpen();
+        completion.complete(owner);
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        if (identical(_ensuringOwnerMaintenance, completion.future)) {
+          _ensuringOwnerMaintenance = null;
+        }
+      }
+    }());
+    return completion.future;
+  }
+
+  Future<AppOwnerMaintenance> _initializeOwnerMaintenance() {
+    final completion = Completer<AppOwnerMaintenance>();
+    _creatingOwnerMaintenance = completion.future;
+    unawaited(() async {
+      try {
+        final owner = await _createOwnerMaintenance!();
+        _ownerMaintenance = owner;
+        if (_closedToAcquisition) owner.stopAdmission();
+        completion.complete(owner);
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+
   void attachDesktop(DesktopOpenRequest handler) {
     _checkOpen();
     _desktop?.attach(handler);
@@ -129,6 +189,7 @@ final class AppProcessServices {
     final existing = _closing;
     if (existing != null) return existing;
     _closedToAcquisition = true;
+    _ownerMaintenance?.stopAdmission();
     final completion = Completer<void>();
     _closing = completion.future;
     unawaited(() async {
@@ -151,6 +212,13 @@ final class AppProcessServices {
     for (final resident in _residents.toList()) {
       await resident._close();
     }
+    AppOwnerMaintenance? maintenance = _ownerMaintenance;
+    try {
+      maintenance ??= await _creatingOwnerMaintenance;
+    } catch (_) {
+      // A throwing factory has not transferred a connection to this owner.
+    }
+    await maintenance?.close();
     // Await initialization already accepted before close, without initializing
     // either optional service solely for shutdown.
     SystemMediaSessionHost? media;

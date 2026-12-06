@@ -80,7 +80,6 @@ final class EqualizerController extends ChangeNotifier {
     }
     final generation = ++_generation;
     _pending++;
-    _notify();
     final operation = _tail.then((_) async {
       // Intermediate slider values waiting behind a native call have never
       // become audible. Skip them and apply the newest requested curve.
@@ -112,11 +111,15 @@ final class EqualizerController extends ChangeNotifier {
         }
       }
     });
-    _tail = operation.whenComplete(() {
+    final accepted = operation.whenComplete(() {
       _pending--;
       _notify();
     });
-    return _tail;
+    // Publish busy only after installing the actual drain. A listener may
+    // synchronously retire the graph or enqueue another setting here.
+    _tail = accepted;
+    _notify();
+    return accepted;
   }
 
   void _notify() {
@@ -145,11 +148,19 @@ final class EqualizerController extends ChangeNotifier {
   }
 
   /// Finish the last user request before its player and preferences are closed.
+  void beginRetirement() {
+    _accepting = false;
+  }
+
+  Future<void> drainForRetirement() {
+    beginRetirement();
+    return _tail;
+  }
+
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    _accepting = false;
-    await _tail;
+    await drainForRetirement();
     await _stopHealthListening();
     dispose();
   }

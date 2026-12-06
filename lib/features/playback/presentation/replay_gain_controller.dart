@@ -66,7 +66,6 @@ final class ReplayGainController extends ChangeNotifier {
     }
     final generation = ++_generation;
     _pending++;
-    _notify();
     final operation = _tail.then((_) async {
       if (generation != _generation) return;
       try {
@@ -94,21 +93,33 @@ final class ReplayGainController extends ChangeNotifier {
         }
       }
     });
-    _tail = operation.whenComplete(() {
+    final accepted = operation.whenComplete(() {
       _pending--;
       _notify();
     });
-    return _tail;
+    // Publish busy only after installing the actual drain. A listener may
+    // synchronously retire the graph or enqueue another setting here.
+    _tail = accepted;
+    _notify();
+    return accepted;
   }
 
   void _notify() {
     if (!_disposed) notifyListeners();
   }
 
+  void beginRetirement() {
+    _accepting = false;
+  }
+
+  Future<void> drainForRetirement() {
+    beginRetirement();
+    return _tail;
+  }
+
   Future<void> close() => _closing ??= _close();
   Future<void> _close() async {
-    _accepting = false;
-    await _tail;
+    await drainForRetirement();
     dispose();
   }
 

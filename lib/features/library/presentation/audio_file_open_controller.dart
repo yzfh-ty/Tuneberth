@@ -53,6 +53,7 @@ class AudioFileOpenController extends ChangeNotifier {
   Future<void> _pending = Future.value();
   Future<void>? _pickerOperation;
   Future<void>? _closing;
+  Future<void>? _retirementDrain;
   final _acceptedRequestIds = <String>{};
   var _pendingCount = 0;
   var _picking = false;
@@ -103,11 +104,16 @@ class AudioFileOpenController extends ChangeNotifier {
           while (_acceptedRequestIds.length > 512) {
             _acceptedRequestIds.remove(_acceptedRequestIds.first);
           }
-          unawaited(_schedule(() => _openAndroidRequest(request)));
+          unawaited(
+            _schedule(
+              (library, playback) =>
+                  _openAndroidRequest(request, library, playback),
+            ),
+          );
         },
         onError: (Object error) {
           unawaited(
-            _schedule(() async {
+            _schedule((library, playback) async {
               _report(
                 error is AndroidAudioOpenException &&
                         (error.code == 'INBOX_FULL' ||
@@ -166,14 +172,14 @@ class AudioFileOpenController extends ChangeNotifier {
   Future<void> openPaths(List<String> paths) {
     final selected = List<String>.unmodifiable(paths);
     if (!_accepting || selected.isEmpty) return Future.value();
-    return _schedule(() async {
-      final result = await _library.importLocalFiles(selected);
+    return _schedule((library, playback) async {
+      final result = await library.importLocalFiles(selected);
       if (_closed) return;
       if (result.tracks.isEmpty) {
         _report(result.message);
         return;
       }
-      await _playback.playQueue(result.tracks);
+      await playback.playQueue(result.tracks);
       if (_closed) return;
       _report(
         result.failedCount + result.unsupportedCount + result.skippedCount > 0
@@ -183,7 +189,11 @@ class AudioFileOpenController extends ChangeNotifier {
     });
   }
 
-  Future<void> _openAndroidRequest(AndroidAudioOpenRequest request) async {
+  Future<void> _openAndroidRequest(
+    AndroidAudioOpenRequest request,
+    LibraryContinuation library,
+    PlaybackContinuation playback,
+  ) async {
     final saf = _safLibrary;
     if (saf == null) {
       _report('此设备无法读取外部音频。');
@@ -222,7 +232,7 @@ class AudioFileOpenController extends ChangeNotifier {
     }
     final persisted = persistent.isEmpty
         ? const <MusicTrack>[]
-        : (await _library.importLocalTracks(persistent)).tracks;
+        : (await library.importLocalTracks(persistent)).tracks;
     if (_closed) return;
     final byId = {for (final track in persisted) track.id: track};
     final queue = <MusicTrack>[
@@ -241,7 +251,7 @@ class AudioFileOpenController extends ChangeNotifier {
             : '恢复的音频无法读取或权限已失效，请从“打开音频文件”重新选择。',
       );
     } else if (queue.isNotEmpty) {
-      await _playback.playQueue(queue);
+      await playback.playQueue(queue);
       if (_closed) return;
       final parts = <String>[
         '已打开 ${queue.length} 首音频。',
@@ -263,17 +273,27 @@ class AudioFileOpenController extends ChangeNotifier {
     }
   }
 
-  Future<void> _schedule(Future<void> Function() operation) {
+  Future<void> _schedule(
+    Future<void> Function(LibraryContinuation, PlaybackContinuation) operation,
+  ) {
     if (!_accepting) return Future.value();
     _pendingCount++;
-    final task = _pending.then((_) async {
-      if (_closed) return;
-      try {
-        await operation();
-      } catch (_) {
-        _report('打开音频失败，原有文件与曲库已保留，请检查后重试。');
-      }
-    });
+    final previous = _pending;
+    // Reserve both downstream continuations before any asynchronous document
+    // read or queue wait. Retirement drains the complete accepted producer,
+    // including its later import/play handoff, rather than just today's tails.
+    final task = _library.withAcceptedContinuation(
+      (library) => _playback.withAcceptedContinuation(
+        (playback) => previous.then((_) async {
+          if (_closed) return;
+          try {
+            await operation(library, playback);
+          } catch (_) {
+            _report('打开音频失败，原有文件与曲库已保留，请检查后重试。');
+          }
+        }),
+      ),
+    );
     _pending = task.whenComplete(() {
       _pendingCount--;
       if (_accepting) notifyListeners();
@@ -294,12 +314,27 @@ class AudioFileOpenController extends ChangeNotifier {
   /// accepted requests before their graph and database can be closed.
   Future<void> close() => _closing ??= _close();
 
-  Future<void> _close() async {
+  void beginRetirement() {
     _accepting = false;
+  }
+
+  /// Withdraw request admission without releasing the process inbox lease.
+  /// Already accepted requests retain their exact import/play/receipt work;
+  /// new native deliveries stay unacknowledged for the next graph.
+  Future<void> drainForRetirement() {
+    beginRetirement();
+    return _retirementDrain ??= _drainForRetirement();
+  }
+
+  Future<void> _drainForRetirement() async {
     await _requests?.cancel();
     await _initialization?.catchError((Object _) {});
     await _pickerOperation?.catchError((Object _) {});
     await _pending;
+  }
+
+  Future<void> _close() async {
+    await drainForRetirement();
     _closed = true;
     await _androidOpen?.dispose();
     super.dispose();
