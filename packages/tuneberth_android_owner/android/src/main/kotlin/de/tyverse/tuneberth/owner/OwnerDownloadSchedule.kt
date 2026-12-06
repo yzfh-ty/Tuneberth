@@ -165,6 +165,29 @@ internal object OwnerDownloadSchedule {
         }
     }
 
+    fun rearm(context: Context, arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *> ?: return invalidRequest(result)
+        if (args.keys != setOf("snapshot") || args["snapshot"] !is String) return invalidRequest(result)
+        operation(result) {
+            val next = OwnerScheduleRecord.parse(args["snapshot"] as String)
+            val previous = read(context)
+            next.validateReplacement(previous)
+            if (next != previous) write(context, next)
+            // A just-finished Job can still appear in getPendingJob with this
+            // same revision. Explicitly replace it with ordinary scheduling.
+            // Rearm never clears the user STOP fence or fabricates visibility.
+            deliver(context, next, false, forceOrdinaryRearm = true)
+        }
+    }
+
+    fun rearmLatest(context: Context, result: MethodChannel.Result) = operation(result) {
+        // Opening the gate is a second delivery boundary: the OS may already
+        // have consumed the registration made while the gate was still closed.
+        // Read after preceding schedule IO, never reuse the acquire snapshot.
+        val latest = read(context)
+        if (latest != null) deliver(context, latest, false, forceOrdinaryRearm = true)
+    }
+
     fun start(context: Context, params: JobParameters, host: OwnerScheduledHost) {
         io.execute {
             try {
@@ -192,16 +215,29 @@ internal object OwnerDownloadSchedule {
         }
     }
 
-    private fun deliver(context: Context, record: OwnerScheduleRecord, visible: Boolean) {
+    private fun deliver(
+        context: Context,
+        record: OwnerScheduleRecord,
+        visible: Boolean,
+        forceOrdinaryRearm: Boolean = false,
+    ) {
         val scheduler = scheduler(context)
-        if (record.targets.isEmpty() || blocked(context)) {
-            scheduler.cancel(TRANSFER_JOB_ID)
-            return
-        }
         // Same-revision delivery is idempotent even when its ACK was lost. A
-        // missing registration is reinstalled; an active one is not restarted.
-        val pending = scheduler.getPendingJob(TRANSFER_JOB_ID)
-        if (pending != null && pending.extras.getLong("revision", -1) == record.revision) return
+        // missing registration is reinstalled; an active one is not restarted,
+        // unless maintenance explicitly requests an ordinary rearm.
+        val hasTargets = record.targets.isNotEmpty()
+        val userStopped = blocked(context)
+        val decision = OwnerScheduleDelivery.decide(
+            revision = record.revision,
+            hasTargets = hasTargets,
+            userStopped = userStopped,
+            pendingRevision = if (forceOrdinaryRearm || !hasTargets || userStopped) null else
+                scheduler.getPendingJob(TRANSFER_JOB_ID)?.extras?.getLong("revision", -1),
+            visibleInteraction = visible,
+            forceOrdinaryRearm = forceOrdinaryRearm,
+        )
+        if (decision.cancelTransfer) scheduler.cancel(TRANSFER_JOB_ID)
+        if (!decision.scheduleTransfer) return
         val extras = PersistableBundle().apply { putLong("revision", record.revision) }
         fun build(userInitiated: Boolean): JobInfo {
             val builder = JobInfo.Builder(TRANSFER_JOB_ID, component(context))
@@ -212,7 +248,7 @@ internal object OwnerDownloadSchedule {
             if (Build.VERSION.SDK_INT >= 34 && userInitiated) builder.setUserInitiated(true)
             return builder.build()
         }
-        val uidt = Build.VERSION.SDK_INT >= 34 && visible && scheduler.canRunUserInitiatedJobs()
+        val uidt = Build.VERSION.SDK_INT >= 34 && decision.allowUserInitiated && scheduler.canRunUserInitiatedJobs()
         val outcome = try { scheduler.schedule(build(uidt)) } catch (failure: RuntimeException) {
             if (!uidt) throw failure
             JobScheduler.RESULT_FAILURE

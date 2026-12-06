@@ -81,6 +81,7 @@ class OfflineDownloadManager extends ChangeNotifier
   Future<void> _storageOperations = Future.value();
   Future<void> _pauseOperations = Future.value();
   Future<void> _systemOperations = Future.value();
+  Future<void>? _maintenanceDrain;
   final _sourceResolutions = <Future<void>>{};
   bool _executionPermitted;
   int _executionGeneration = 0;
@@ -1429,6 +1430,135 @@ class OfflineDownloadManager extends ChangeNotifier
         .then<void>((_) {}, onError: (Object _) {});
     _notify();
     return operation;
+  }
+
+  /// Withdraws execution and confirms a quiescent manifest/catalog before the
+  /// Owner installs its persistent restore reservation. The Owner must first
+  /// close public RPC/host/scheduler admission and drain accepted public calls:
+  /// remove and local-file integrity resolution are not serialized by these
+  /// internal tails. This method is not itself a public-work admission gate.
+  ///
+  /// A cold, persistently blocked Owner must remain cold. Only an initialization
+  /// already accepted by the Owner is awaited; this never calls initialize,
+  /// opens a directory lease, or creates an empty catalog by itself.
+  Future<void> drainForMaintenance() {
+    if (_closed) return Future.error(StateError('离线下载管理器已关闭'));
+    final existing = _maintenanceDrain;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    final operation = completion.future;
+    _maintenanceDrain = operation;
+
+    // Install the shared future before notification can reenter this method.
+    // This tail deliberately never joins _systemOperations: a prior host or
+    // resume may be waiting for that tail while maintenance is draining it.
+    _executionGeneration++;
+    _executionPermitted = false;
+    _markSystemInterrupted();
+    unawaited(() async {
+      try {
+        // Historical command failures establish neither a live writer nor a
+        // successful current checkpoint. Drain them physically, then require
+        // fresh manifest/catalog acknowledgements below. This also permits an
+        // explicit retry after a transient final write failed last time.
+        final historicalFailures = await _settleMaintenanceFixedPoint(
+          allowHistoricalFailures: true,
+        );
+        _checkOpen();
+        if (_lockHeld) {
+          // Old admissions can have committed after the synchronous revocation.
+          // Confirm their final interrupted state and current catalog before
+          // any restore fence is installed. Actual write failures propagate.
+          _markSystemInterrupted();
+          await _persist();
+          await _syncCatalog();
+          await _settleMaintenanceFixedPoint(
+            ignoredFailures: historicalFailures,
+          );
+          _checkOpen();
+        }
+        completion.complete();
+      } catch (error, stackTrace) {
+        completion.completeError(error, stackTrace);
+      } finally {
+        if (identical(_maintenanceDrain, operation)) _maintenanceDrain = null;
+      }
+    }());
+    _notify();
+    return operation;
+  }
+
+  Future<Set<Future<void>>> _settleMaintenanceFixedPoint({
+    bool allowHistoricalFailures = false,
+    Set<Future<void>> ignoredFailures = const {},
+  }) async {
+    Object? failure;
+    StackTrace? failureStack;
+    final historicalFailures = HashSet<Future<void>>.identity();
+    Future<void> settle(
+      Future<void> future, {
+      bool initialization = false,
+    }) async {
+      try {
+        await future;
+      } on _DownloadCancelled {
+        // Revocation normally cancels a completion's publication. Its actual
+        // rollback/checkpoint still settles before the final confirmation.
+      } catch (error, stackTrace) {
+        // A failed initialization is permanently cached by the manager and
+        // cannot be repaired by publishing from an incompletely opened store.
+        if (!initialization) {
+          if (allowHistoricalFailures) {
+            historicalFailures.add(future);
+            return;
+          }
+          if (ignoredFailures.contains(future)) return;
+        }
+        failure ??= error;
+        failureStack ??= stackTrace;
+      }
+    }
+
+    while (true) {
+      final initialization = _initializing;
+      final worker = _worker;
+      final admissions = _admissionOperations;
+      final completions = _completionOperations;
+      final storage = _storageOperations;
+      final pauses = _pauseOperations;
+      final system = _systemOperations;
+      final catalog = _catalog;
+      final persistence = _persistence;
+      final resolutions = _sourceResolutions.toList();
+      await Future.wait([
+        if (initialization != null)
+          settle(initialization, initialization: true),
+        if (worker != null) settle(worker),
+        settle(admissions),
+        settle(completions),
+        settle(storage),
+        settle(pauses),
+        settle(system),
+        settle(catalog),
+        settle(persistence),
+        for (final resolution in resolutions) settle(resolution),
+      ]);
+      if (identical(initialization, _initializing) &&
+          identical(worker, _worker) &&
+          identical(admissions, _admissionOperations) &&
+          identical(completions, _completionOperations) &&
+          identical(storage, _storageOperations) &&
+          identical(pauses, _pauseOperations) &&
+          identical(system, _systemOperations) &&
+          identical(catalog, _catalog) &&
+          identical(persistence, _persistence) &&
+          _sourceResolutions.isEmpty) {
+        if (failure != null) {
+          Error.throwWithStackTrace(failure!, failureStack!);
+        }
+        return historicalFailures;
+      }
+    }
   }
 
   void _markSystemInterrupted() {

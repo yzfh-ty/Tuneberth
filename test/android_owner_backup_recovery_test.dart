@@ -434,7 +434,10 @@ void main() {
         'recoveryRequired': false,
         'persistentBlocked': false,
       });
-      await _until(() => api.profiles == 1);
+      // Entering getUserInfo precedes the connected identity notification. A
+      // download snapshot needs the confirmed authorization generation.
+      await _until(() => owner.account.isConnected);
+      expect(api.profiles, 1);
       expect(owner.requiresBackupRecovery, isFalse);
       expect(
         await Directory(p.join(directory.path, 'offline_audio')).exists(),

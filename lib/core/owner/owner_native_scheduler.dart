@@ -15,6 +15,19 @@ final class OwnerNativeScheduler implements OfflineDownloadScheduler {
   Future<void> installRepair() =>
       channel.invokeMethod<void>('installScheduleRepair');
 
+  Future<void> setMaintenanceGate(int generation, {required bool blocked}) =>
+      channel.invokeMethod<void>('setMaintenanceGate', {
+        'generation': generation,
+        'blocked': blocked,
+      });
+
+  /// Force an ordinary registration after the old host and registration have
+  /// drained, without clearing the system's user-stop fence or claiming UIDT.
+  Future<void> rearm(OfflineScheduleSnapshot snapshot) =>
+      channel.invokeMethod<void>('rearmSchedule', {
+        'snapshot': jsonEncode(snapshot.toJson()),
+      });
+
   @override
   Future<void> replace(OfflineScheduleSnapshot snapshot) =>
       channel.invokeMethod<void>('replaceSchedule', {

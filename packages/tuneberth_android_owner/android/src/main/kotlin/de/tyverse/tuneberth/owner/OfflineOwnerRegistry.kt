@@ -32,6 +32,8 @@ internal class OwnerSession(val context: Context) {
     val clients = linkedMapOf<String, AndroidOwnerPlugin>()
     val systemHosts = linkedMapOf<String, OwnerHostState>()
     val systemReferences = OwnerSystemHostLedger()
+    val maintenanceGate = OwnerMaintenanceGate()
+    var maintenanceOpening: CompletableFuture<Unit>? = null
     var phase = OwnerPhase.STARTING
     var pendingAttaches = 0
     var pendingDetaches = 0
@@ -86,6 +88,10 @@ internal object OfflineOwnerRegistry {
             current = session
         }
         val owner = session!!
+        if (owner.phase == OwnerPhase.READY && owner.maintenanceGate.blocked) {
+            host.complete(false)
+            return
+        }
         owner.systemReferences.reserve(host.id)
         owner.systemHosts[host.id] = OwnerHostState(host)
         owner.ready.whenComplete { _, failure ->
@@ -147,7 +153,10 @@ internal object OfflineOwnerRegistry {
     }
 
     private fun pumpSystemHosts(session: OwnerSession) {
-        if (current !== session || session.phase != OwnerPhase.READY) return
+        if (current !== session || session.phase != OwnerPhase.READY || session.maintenanceGate.blocked) return
+        // An OS callback can arrive during the opening rearm IO. Keep it
+        // queued until that transition's actual success ACK has been sent.
+        if (session.maintenanceOpening?.let { !it.isDone || it.isCompletedExceptionally } == true) return
         val active = session.systemReferences.activeId?.let(session.systemHosts::get)
         val next = session.systemHosts.values.firstOrNull { !it.started && !it.stopping }
         if (active != null) {
@@ -180,6 +189,63 @@ internal object OfflineOwnerRegistry {
                 }
             }) ?: fail(session)
         } catch (_: Exception) { fail(session) }
+    }
+
+    private fun releaseBlockedSystemHosts(session: OwnerSession) {
+        if (!session.maintenanceGate.blocked) return
+        // Never stop an active host here: Dart owns its real suspension/drain.
+        // With the gate already closed, each release cannot pump its successor.
+        session.systemHosts.values.filter { !it.started }.toList().forEach {
+            it.stopping = true
+            releaseSystemHost(session, it)
+        }
+    }
+
+    private fun setMaintenanceGate(session: OwnerSession, arguments: Any?, result: MethodChannel.Result) {
+        val needsRearm = session.maintenanceGate.update(arguments)
+        if (session.maintenanceGate.blocked) {
+            releaseBlockedSystemHosts(session)
+            // Closing only fences main-thread admission. Dart still owns the
+            // active host drain; do not await a stopHost callback or schedule IO.
+            result.success(null)
+            return
+        }
+        var opening = session.maintenanceOpening
+        if (needsRearm) {
+            val completion = CompletableFuture<Unit>()
+            opening = completion
+            session.maintenanceOpening = completion
+            OwnerDownloadSchedule.rearmLatest(session.context, object : MethodChannel.Result {
+                override fun success(value: Any?) {
+                    if (value == null) completion.complete(Unit)
+                    else completion.completeExceptionally(IllegalStateException("Schedule rearm unavailable"))
+                }
+                override fun error(code: String, message: String?, details: Any?) {
+                    completion.completeExceptionally(IllegalStateException("Schedule rearm unavailable"))
+                }
+                override fun notImplemented() {
+                    completion.completeExceptionally(IllegalStateException("Schedule rearm unavailable"))
+                }
+            })
+        }
+        // Retain this transition's completed success/failure too. A duplicate
+        // open confirms the same result; it cannot hide failed schedule IO or
+        // schedule a second replacement. A newer blocked->open replaces it.
+        fun acknowledge(failure: Throwable?) {
+            checkMain()
+            if (failure != null) {
+                // The gate is already open and delivery may have happened. The
+                // caller must withdraw that uncertainty with a newer close.
+                result.error("schedule_unavailable", "Offline scheduling is unavailable.", null)
+            } else {
+                result.success(null)
+                // Deliver only after the actual rearm ACK. A duplicate open
+                // shares an in-flight rearm but never restarts an active job.
+                main.post { pumpSystemHosts(session) }
+            }
+        }
+        if (opening == null) acknowledge(null)
+        else opening.whenComplete { _, failure -> acknowledge(failure) }
     }
 
     fun attach(context: Context, client: AndroidOwnerPlugin, result: MethodChannel.Result) {
@@ -429,6 +495,11 @@ internal object OfflineOwnerRegistry {
                     OwnerDownloadSchedule.installRepair(session.context, result)
                 }
                 "replaceSchedule" -> OwnerDownloadSchedule.replace(session.context, call.arguments, result)
+                "setMaintenanceGate" -> setMaintenanceGate(session, call.arguments, result)
+                "rearmSchedule" -> {
+                    if (!session.maintenanceGate.blocked) throw InvalidOwnerFrame()
+                    OwnerDownloadSchedule.rearm(session.context, call.arguments, result)
+                }
                 "finishHost" -> {
                     val hostId = call.arguments as? String ?: throw InvalidOwnerFrame()
                     if (hostId.isEmpty() || hostId.length > 128) throw InvalidOwnerFrame()
@@ -446,7 +517,10 @@ internal object OfflineOwnerRegistry {
                     // Let Dart receive its startup ACK before the first exchange
                     // or the no-client drain is sent back into that isolate.
                     main.post {
-                        if (session.phase == OwnerPhase.READY) session.ready.complete(Unit)
+                        if (session.phase == OwnerPhase.READY) {
+                            releaseBlockedSystemHosts(session)
+                            session.ready.complete(Unit)
+                        }
                         maybeDrain(session)
                     }
                 }

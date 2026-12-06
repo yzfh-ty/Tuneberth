@@ -6,6 +6,7 @@ import '../core/owner/owner_account.dart';
 import '../core/owner/owner_client.dart';
 import '../core/owner/owner_downloads.dart';
 import '../core/owner/owner_gateway.dart';
+import '../core/owner/owner_maintenance.dart';
 import '../core/owner/owner_rpc.dart';
 import '../features/offline/data/offline_owner_downloads.dart';
 
@@ -58,15 +59,8 @@ final class AndroidUiOwner {
       // Startup preference recovery may have completed after a system job
       // already attached a cold, fenced owner. Explicitly reopen that same
       // owner before asking either facade for download state.
-      final status = await client.call('maintenance.refresh', const {});
-      if (status.length != 2 ||
-          status['recoveryRequired'] is! bool ||
-          status['persistentBlocked'] is! bool) {
-        throw const OwnerProtocolException();
-      }
-      downloadsReady =
-          status['recoveryRequired'] == false &&
-          status['persistentBlocked'] == false;
+      final status = await OwnerMaintenanceClient(rpc: client).refresh();
+      downloadsReady = !status.recoveryRequired && !status.persistentBlocked;
       if (!downloadsReady) debugPrint('数据恢复尚未完成，离线下载暂不可用');
     } catch (_) {
       debugPrint('离线下载恢复状态暂不可用，可在恢复完成后重试');

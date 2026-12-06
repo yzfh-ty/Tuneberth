@@ -2,14 +2,15 @@
 
 This plugin hosts one process-local headless account and download engine and
 connects it to Android JobScheduler. Dart owns authentication, HTTP, files and
-the database; a JobService supplies execution time to that same owner. The new
-system-scheduling phase is wired in source, with final validation and Android
-device acceptance still pending.
+the database; a JobService supplies execution time to that same owner. System
+scheduling and coordinated backup maintenance are wired in source. Exact-source
+validation checkpoints and Android device acceptance remain separate evidence.
 
 - UI channel: `tuneberth/owner`, methods `attach`, `exchange`, `detach`; callbacks
   `event` and `closed`.
 - Runtime channel: `tuneberth/owner_runtime`, methods `context`, `ready`, `active`,
-  `failed`, `event`, `installScheduleRepair`, `replaceSchedule`, `finishHost`;
+  `failed`, `event`, `installScheduleRepair`, `replaceSchedule`, `finishHost`,
+  `setMaintenanceGate`, `rearmSchedule`;
   native calls `exchange`, `detach`, `startHost`, `stopHost`, `drain`.
 - UI `attach` returns a JSON string with exactly `v:1`, `bootId`,
   `connectionId`, `filesPath` and `cachePath`. Runtime `context` returns a
@@ -38,7 +39,7 @@ device acceptance still pending.
   drain errors retain an unavailable owner. A timeout never authorizes another
   writer. A normal transient account error belongs in Dart state, not `failed`.
 
-## Backup recovery at cold startup
+## Backup maintenance and recovery
 
 The Dart owner reads the durable backup-maintenance reservation and preference
 journal before initializing downloads. Either record keeps a cold owner
@@ -65,12 +66,54 @@ are unavailable until recovery has been explicitly refreshed.
   while cold. An explicit UI initialization can retry using the same facades
   and connection after recovery or a transient error.
 
-This is a cold-start recovery gate. It does not drain an already running owner
-for a new restore, acquire/release maintenance over RPC, infer orphan ownership
-from an old boot ID, or provide the complete import/relink user interface.
-An external writer must not establish a new maintenance reservation while
-initialization is in progress; live restore requires a separate coordinated
-admission and drain boundary.
+- `maintenance.acquire` accepts exactly `{nonce:String}`. The nonce is 1–128
+  characters from `A-Z`, `a-z`, `0-9`, `_`, `.`, `:`, `-`. It closes ordinary
+  admission synchronously, withdraws execution, closes native host admission,
+  and awaits accepted RPCs, account restoration, schedule delivery, actual
+  download workers and final manifest/catalog acknowledgements. Only then does
+  it persist and return the exact `BackupRestoreMaintenanceLease` projection.
+  A same-connection, same-nonce request shares acquisition or confirms its
+  existing durable lease. Another connection cannot borrow that capability.
+- `maintenance.release` accepts exactly `{lease:...}` and returns the status
+  projection above. It validates the current boot, connection and complete
+  capability before retiring its reservation. A pending preference journal
+  remains blocked. Otherwise it confirms the final store, repairs scheduling,
+  forces ordinary delivery and reopens admission. A release whose reply was
+  lost can be repeated explicitly; it cannot retire a different reservation.
+- `OwnerMaintenanceClient` supplies strict typed status, refresh, acquire and
+  release calls. Maintenance bypasses hung or failed ordinary directives but
+  retains ordinary request capacity, leaving the two account-revocation slots
+  available. It does not automatically replay mutations after a lost reply.
+- Transient final manifest/catalog or host-finish failures keep maintenance
+  closed. An explicit same-nonce retry must obtain fresh storage/catalog
+  confirmation and an actual idempotent native ACK for each retained host ID.
+  A failed initialization remains sticky on that manager.
+- Connection detach first drains accepted wire work, then retires only that
+  connection's exact capability. A delayed restore must validate its retired
+  capability again and fails. Detach and close preserve a committed pending
+  preference journal; neither infers ownership from an old boot ID.
+
+Native `setMaintenanceGate` accepts exactly `{generation:Int,blocked:Boolean}`
+with a monotonically increasing safe-integer generation. A duplicate value at
+the same generation is idempotent; stale generations and changed values at the
+same generation are rejected. Closing releases queued, unstarted system hosts;
+Dart remains responsible for the active host's actual drain. The gate starts
+closed for each new owner engine.
+
+`rearmSchedule` accepts exactly `{snapshot:String}` while native admission is
+closed. It validates the complete durable schedule and forces ordinary
+registration even at the same revision. Opening native admission also reads and
+rearms the latest durable schedule before its ACK and before pumping queued
+hosts, covering an OS job consumed while the gate was closed. A duplicate open
+shares that transition's result. An uncertain open ACK requires a newer close
+and explicit recovery. Rearm preserves user STOP and never claims UIDT.
+
+These APIs establish the account/download Owner boundary. A live import still
+needs a coordinated UI playback/library writer drain and runtime rebuild. They
+do not prove an orphaned capability can be taken over, provide the complete
+import/relink interface, or authorize an unrelated writer to establish a new
+reservation during Owner initialization. Unknown foreign reservations remain
+blocked until exclusive ownership can be established.
 
 ## System download scheduling
 

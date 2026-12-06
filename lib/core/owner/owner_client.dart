@@ -247,6 +247,14 @@ final class OwnerClient implements OwnerRpc, OwnerRpcReady {
     void Function(Map<String, Object?> progress)? onProgress,
     bool Function()? isCancelled,
   }) async {
+    if (_maintenanceOperations.contains(operation)) {
+      return callMaintenance(
+        operation,
+        payload,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
+    }
     final encoded = OwnerWire.message({
       'operation': operation,
       'payload': payload,
@@ -267,6 +275,32 @@ final class OwnerClient implements OwnerRpc, OwnerRpcReady {
       onProgress: onProgress,
       isCancelled: isCancelled,
       priority: revoke,
+    );
+  }
+
+  static const _maintenanceOperations = {
+    'maintenance.status',
+    'maintenance.refresh',
+    'maintenance.acquire',
+    'maintenance.release',
+  };
+
+  /// Maintenance controls cannot wait behind a directive that maintenance must
+  /// drain. They still use ordinary capacity; the two authority-revocation
+  /// slots remain reserved for logout and cancelling authorization.
+  Future<Map<String, Object?>> callMaintenance(
+    String operation,
+    Map<String, Object?> payload, {
+    void Function(Map<String, Object?> progress)? onProgress,
+    bool Function()? isCancelled,
+  }) {
+    if (!_maintenanceOperations.contains(operation)) {
+      return Future.error(const OwnerProtocolException());
+    }
+    return _request(
+      OwnerWire.message({'operation': operation, 'payload': payload}),
+      onProgress: onProgress,
+      isCancelled: isCancelled,
     );
   }
 
