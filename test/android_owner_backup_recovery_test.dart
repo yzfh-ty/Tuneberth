@@ -185,6 +185,7 @@ void main() {
   final calls = <MethodCall>[];
   Completer<void>? activeGate;
   Completer<void>? activeReached;
+  bool? acknowledgedActivity;
   var repairFailures = 0;
 
   setUp(() async {
@@ -216,6 +217,7 @@ void main() {
     calls.clear();
     activeGate = null;
     activeReached = null;
+    acknowledgedActivity = null;
     repairFailures = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
@@ -226,6 +228,9 @@ void main() {
       if (call.method == 'active' && call.arguments == true) {
         if (!(activeReached?.isCompleted ?? true)) activeReached!.complete();
         await activeGate?.future;
+      }
+      if (call.method == 'active') {
+        acknowledgedActivity = call.arguments as bool;
       }
       return null;
     });
@@ -455,6 +460,12 @@ void main() {
       expect(tokens.reads, 1);
       expect(api.profiles, 1);
       expect(await external.getCatalogRevision(), revision);
+      // Connected identity can precede the restoring session's revocation
+      // checkpoint and final download invalidation. A page intentionally
+      // rejects a revision changing across its catalog read. Wait for the
+      // actual tracked restoration/permit/schedule activity to acknowledge
+      // idle before requiring one stable snapshot; do not retry a failed RPC.
+      await _until(() => acknowledgedActivity == false);
       expect(
         await rpc!.call('downloads.page', {'snapshotId': null, 'offset': 0}),
         isNotEmpty,

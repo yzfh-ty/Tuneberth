@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../../../core/auth/cloud115_account.dart';
+import '../../../core/lifecycle/runtime_graph_lifecycle.dart';
 import '../../../core/network/open115_exception.dart';
 import '../../../core/storage/app_preferences.dart';
 import '../data/local_audio_file_import.dart';
@@ -38,7 +39,8 @@ class LibraryController extends ChangeNotifier {
     required this._authSession,
     this._repository,
     this._preferences,
-  }) {
+    RuntimeGraphLifecycle? lifecycle,
+  }) : _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active() {
     _localFolders = List<String>.from(_preferences?.localFolders ?? const []);
     _initialLocalFolders = List<String>.unmodifiable(_localFolders);
     _cloudRootCid = _preferences?.open115RootCid ?? '0';
@@ -50,6 +52,8 @@ class LibraryController extends ChangeNotifier {
   final Cloud115Account _authSession;
   final TuneberthLibraryRepository? _repository;
   final AppPreferences? _preferences;
+  final RuntimeGraphLifecycle _lifecycle;
+  bool _preparedSnapshotHydrated = false;
 
   List<MusicTrack> _rawTracks = const [];
   int _tracksRevision = 0;
@@ -192,9 +196,40 @@ class LibraryController extends ChangeNotifier {
 
   bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
 
+  /// Installs a pure SQLite projection while ordinary graph writers remain
+  /// unavailable. In particular, this must not use repository reads: those
+  /// register cloud identities with the account owner as a side effect.
+  /// Null local roots remain uninitialized in SQLite; normal activation will
+  /// import the original preference fallback and repair its mirror later.
+  void hydratePreparedSnapshot({
+    required LibraryCatalogSnapshot catalog,
+    required LocalLibrarySnapshot local,
+  }) {
+    if (_disposed ||
+        !_lifecycle.isPrepared ||
+        _preparedSnapshotHydrated ||
+        _initialization != null ||
+        _localSourceRestoration != null ||
+        _acceptedOperations.isNotEmpty ||
+        catalog.revision < 0 ||
+        local.revision < 0) {
+      throw StateError('曲库准备快照无法安装');
+    }
+    _preparedSnapshotHydrated = true;
+    _rawTracks = catalog.tracks;
+    _catalogRevision = catalog.revision;
+    _tracksRevision++;
+    _favoriteIds = catalog.favoriteIds;
+    _favoritesRevision++;
+    _playlists = catalog.playlists;
+    _localFolders = List<String>.of(local.roots ?? _initialLocalFolders);
+    _recomputeVisibleTracks();
+  }
+
   /// Download snapshots live in a separate source. Reconcile them before the
   /// download becomes interactive, so favorites/history always have a DB row.
   Future<void> syncOfflineTracks(List<MusicTrack> tracks) {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     return _trackAcceptedOperation(() => _syncOfflineTracks(tracks));
   }
@@ -224,6 +259,7 @@ class LibraryController extends ChangeNotifier {
   /// The remote download owner has already committed the catalog. Only read
   /// it here; replaying a UI download snapshot could delete real associations.
   Future<void> reloadCatalog({required int minimumRevision}) {
+    _lifecycle.requireActive();
     if (minimumRevision < 0) {
       return Future.error(ArgumentError.value(minimumRevision));
     }
@@ -270,6 +306,7 @@ class LibraryController extends ChangeNotifier {
 
   /// Loads cached tracks, favorites, and playlists from SQLite.
   Future<void> initialize() {
+    _lifecycle.requireActive();
     final existing = _initialization;
     if (existing != null) return existing;
     if (_disposed) return Future.value();
@@ -304,6 +341,7 @@ class LibraryController extends ChangeNotifier {
   /// Hydrates DB-authoritative roots before session restore or the first scan.
   /// Old preferences are imported only once; afterward they are a mirror.
   Future<void> restoreLocalSources() {
+    _lifecycle.requireActive();
     final existing = _localSourceRestoration;
     if (existing != null) return existing;
     if (_disposed) return Future.value();
@@ -334,6 +372,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void setSearchQuery(String query) {
+    _lifecycle.requireActive();
     if (_disposed || query == _searchQuery) return;
     _searchQuery = query;
     _recomputeVisibleTracks();
@@ -341,6 +380,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void setSourceFilter(LibrarySourceFilter filter) {
+    _lifecycle.requireActive();
     if (_disposed || filter == _sourceFilter) return;
     _sourceFilter = filter;
     _recomputeVisibleTracks();
@@ -348,6 +388,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void setSortOrder(LibrarySortOrder order) {
+    _lifecycle.requireActive();
     if (_disposed || order == _sortOrder) return;
     _sortOrder = order;
     _recomputeVisibleTracks();
@@ -355,6 +396,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void cancelScan() {
+    _lifecycle.requireActive();
     if (_disposed) return;
     if (_isScanningCloud) _cloudScanCancelled = true;
     if (_localSyncRunning) {
@@ -367,6 +409,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> setCloudRoot({required String cid, required String name}) {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     return _trackAcceptedOperation(() => _setCloudRoot(cid: cid, name: name));
   }
@@ -387,6 +430,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> syncCloud() {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     return _trackAcceptedOperation(_syncCloud);
   }
@@ -446,6 +490,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> clearCloudData() {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     return _trackAcceptedOperation(_clearCloudData);
   }
@@ -461,6 +506,7 @@ class LibraryController extends ChangeNotifier {
   /// Optional background work; a completed directory snapshot remains visible
   /// immediately. Calling this again replaces the previous enrichment task.
   Future<void> enrichCloudMetadata() {
+    _lifecycle.requireActive();
     final repo = _repository;
     if (_disposed ||
         repo == null ||
@@ -527,7 +573,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   void _onAuthChanged() {
-    if (_disposed) return;
+    if (_disposed || !_lifecycle.isActive) return;
     if (_observedSessionEpoch != _authSession.sessionEpoch) {
       _observedSessionEpoch = _authSession.sessionEpoch;
       _cloudScanCancelled = true;
@@ -592,6 +638,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<T> _trackAcceptedOperation<T>(Future<T> Function() operation) {
+    _lifecycle.requireActive();
     // Install a lease before invoking code that may synchronously notify a
     // listener and reenter close(). Return the original command Future so
     // shared initialization/scan commands retain their identity and errors.
@@ -622,6 +669,7 @@ class LibraryController extends ChangeNotifier {
   /// Imports and persists an explicit file selection before returning tracks
   /// for playback. Initialization only waits for cached SQLite state.
   Future<LocalAudioImportResult> importLocalFiles(List<String> paths) {
+    _lifecycle.requireActive();
     final selected = List<String>.of(paths);
     if (_disposed) {
       return Future.value(
@@ -642,6 +690,7 @@ class LibraryController extends ChangeNotifier {
   Future<LocalAudioImportResult> importLocalTracks(
     Iterable<MusicTrack> tracks,
   ) {
+    _lifecycle.requireActive();
     final selected = List<MusicTrack>.of(tracks);
     if (_disposed) {
       return Future.value(
@@ -667,6 +716,7 @@ class LibraryController extends ChangeNotifier {
   /// Removes only committed standalone imports from the library index.
   /// Physical files and platform document permissions remain untouched.
   Future<Set<String>> removeImportedLocalTracks(Iterable<String> ids) {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value(const <String>{});
     final selected = Set<String>.of(ids);
     return _trackLocalTask(() => _removeImportedLocalTracks(selected));
@@ -777,6 +827,7 @@ class LibraryController extends ChangeNotifier {
     String newRoot, {
     required LocalSourceRelocationPlayback runWithPlayback,
   }) {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     if (_repository == null) {
       return Future.error(
@@ -898,6 +949,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> addLocalFolder(String folderPath) {
+    _lifecycle.requireActive();
     if (_disposed) return Future<void>.value();
     if (_isRelocatingLocalFolder) {
       return Future.error(StateError('音乐文件夹正在重新定位，请稍后重试'));
@@ -914,6 +966,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> removeLocalFolder(String folderPath) {
+    _lifecycle.requireActive();
     if (_disposed) return Future<void>.value();
     if (_isRelocatingLocalFolder) {
       return Future.error(StateError('音乐文件夹正在重新定位，请稍后重试'));
@@ -970,6 +1023,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> syncLocal() {
+    _lifecycle.requireActive();
     if (_disposed || _isRelocatingLocalFolder) return Future<void>.value();
     if (_localFoldersWriteFailed) {
       // Retry only on an explicit call. The worker stops after a failed write
@@ -1087,6 +1141,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<void> syncAll() {
+    _lifecycle.requireActive();
     if (_disposed) return Future.value();
     return _trackAcceptedOperation(_syncAll);
   }
@@ -1127,6 +1182,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   Future<T> _editCollection<T>(Future<T> Function() operation) {
+    _lifecycle.requireActive();
     if (_disposed) {
       return Future.error(const LibraryCatalogUnavailableException());
     }
@@ -1410,6 +1466,7 @@ class LibraryController extends ChangeNotifier {
 
   /// Replaces in-memory tracks directly (useful for widget tests).
   void seedTracksForTesting(List<MusicTrack> tracks) {
+    _lifecycle.requireActive();
     if (_disposed) return;
     _rawTracks = List<MusicTrack>.from(tracks);
     _tracksRevision++;

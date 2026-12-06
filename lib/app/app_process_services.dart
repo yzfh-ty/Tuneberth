@@ -45,6 +45,7 @@ final class AppProcessServices {
   Future<void>? _closing;
   bool _closedToAcquisition = false;
   final _constructions = <AppGraphConstruction>{};
+  final _residents = <AppGraphResidence>{};
 
   /// Installed before graph-native acquisition. Even a throwing factory keeps
   /// an exact, awaitable rollback owner until all its resources confirm release.
@@ -52,7 +53,7 @@ final class AppProcessServices {
     Future<void> Function() rollback,
   ) {
     _checkOpen();
-    if (_constructions.isNotEmpty) {
+    if (_constructions.isNotEmpty || _residents.isNotEmpty) {
       throw StateError('上一播放器的启动资源尚未释放');
     }
     final construction = AppGraphConstruction._(this, rollback);
@@ -147,6 +148,9 @@ final class AppProcessServices {
     for (final construction in _constructions.toList()) {
       await construction._rollbackAfterConstruction();
     }
+    for (final resident in _residents.toList()) {
+      await resident._close();
+    }
     // Await initialization already accepted before close, without initializing
     // either optional service solely for shutdown.
     SystemMediaSessionHost? media;
@@ -180,6 +184,17 @@ final class AppGraphConstruction {
     _finishedBuilding.complete();
   }
 
+  /// A prepared graph is not yet owned by the active runtime. Keep its exact
+  /// native retirement in the process until close is positively confirmed.
+  AppGraphResidence completeRetained(Future<void> Function() retire) {
+    if (_rollingBack != null || _complete) throw StateError('播放器构建已结束');
+    _process._checkOpen();
+    final resident = AppGraphResidence._(_process, retire);
+    _process._residents.add(resident);
+    complete();
+    return resident;
+  }
+
   Future<void> _rollbackAfterConstruction() async {
     // The builder must stop acquiring before final process cleanup starts.
     await _finishedBuilding.future;
@@ -205,5 +220,18 @@ final class AppGraphConstruction {
       }
     }());
     return completion.future;
+  }
+}
+
+final class AppGraphResidence {
+  AppGraphResidence._(this._process, this._retire);
+  final AppProcessServices _process;
+  final Future<void> Function() _retire;
+
+  void release() => _process._residents.remove(this);
+
+  Future<void> _close() async {
+    await _retire();
+    release();
   }
 }

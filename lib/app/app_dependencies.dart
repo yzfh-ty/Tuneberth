@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:io';
 
 import '../core/backup/backup_restore_service.dart';
+import '../core/backup/backup_archive.dart';
+import '../core/lifecycle/runtime_graph_lifecycle.dart';
+import '../core/storage/music_database_restore.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../core/auth/auth_session.dart';
 import '../core/auth/cloud115_account.dart';
@@ -42,6 +44,7 @@ import '../features/playback/data/playback_http_source_bridge.dart';
 import '../features/playback/data/saf_playback_engine.dart';
 import '../features/playback/domain/crossfade_control.dart';
 import '../features/playback/domain/playback_engine.dart';
+import '../features/playback/domain/playback_session_snapshot.dart';
 import '../features/playback/domain/equalizer_settings.dart';
 import '../features/playback/domain/replay_gain_settings.dart';
 import '../features/playback/domain/system_media_session.dart';
@@ -52,6 +55,8 @@ import '../features/playback/presentation/playback_coordinator.dart';
 import 'android_ui_owner.dart';
 import 'app_process_services.dart';
 import 'app_graph_cleanup.dart';
+import 'app_graph_environment.dart';
+import 'prepared_app_graph.dart';
 
 /// Holds wired application services and manages graceful resource disposal.
 class AppDependencies {
@@ -80,7 +85,9 @@ class AppDependencies {
     void Function()? disposeCloudGateway,
     AudioFilesPicker? audioFilesPicker,
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
-  }) : _disposeAuthSession =
+    RuntimeGraphLifecycle? lifecycle,
+  }) : _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
+       _disposeAuthSession =
            disposeAuthSession ??
            (authSession is AuthSession ? authSession.dispose : null),
        _disposeCloudGateway =
@@ -102,6 +109,7 @@ class AppDependencies {
       safLibrary: safLibrary,
       picker: audioFilesPicker,
       androidOpen: audioFilesAndroidOpen,
+      allowPlatformAudioOpen: _lifecycle.isActive,
     );
     libraryController.addListener(_refreshPlaybackMetadata);
     _authSessionEpoch = authSession.sessionEpoch;
@@ -109,6 +117,7 @@ class AppDependencies {
   }
 
   final AppPreferences? preferences;
+  final RuntimeGraphLifecycle _lifecycle;
   final MusicDatabase? database;
   final Open115Client? _open115Client;
   final Cloud115Account authSession;
@@ -140,6 +149,7 @@ class AppDependencies {
   int _playbackLibraryRevision = -1;
   late int _authSessionEpoch;
   Future<void>? _disposal;
+  AppGraphResidence? _processResidence;
   bool _resourcesReleased = false;
 
   /// Native players, readers, settings and graph stores are confirmed closed.
@@ -147,6 +157,7 @@ class AppDependencies {
   bool get hasReleasedGraphResources => _resourcesReleased;
 
   void _onAuthSessionChanged() {
+    if (!_lifecycle.isActive) return;
     if (_authSessionEpoch == authSession.sessionEpoch) return;
     _authSessionEpoch = authSession.sessionEpoch;
     _onOfflineSessionChanged?.call();
@@ -162,6 +173,7 @@ class AppDependencies {
   }
 
   void _refreshPlaybackMetadata() {
+    if (!_lifecycle.isActive) return;
     if (_playbackLibraryRevision == libraryController.tracksRevision) return;
     _playbackLibraryRevision = libraryController.tracksRevision;
     playbackCoordinator.updateLibraryTracks(libraryController.rawTracks);
@@ -193,21 +205,83 @@ class AppDependencies {
   /// Creates the full production dependency graph for Windows/Linux/Android.
   static Future<AppDependencies> createLive({
     required AppProcessServices process,
+    AppGraphEnvironment environment = const AppGraphEnvironment(),
+  }) async => (await _build(
+    process: process,
+    environment: environment,
+    lifecycle: RuntimeGraphLifecycle.active(),
+  )).dependencies;
+
+  /// Build under an externally owned, exact maintenance capability. This
+  /// returns no ordinary account/player/settings/download controls. Activation
+  /// and runtime replacement are intentionally a separate host transaction.
+  static Future<PreparedAppGraph> prepareLive({
+    required AppProcessServices process,
+    required BackupRestoreMaintenanceLease maintenanceLease,
+    AppGraphEnvironment environment = const AppGraphEnvironment(),
   }) async {
+    final lifecycle = RuntimeGraphLifecycle.preparing();
+    final built = await _build(
+      process: process,
+      environment: environment,
+      lifecycle: lifecycle,
+      maintenanceLease: maintenanceLease,
+    );
+    try {
+      lifecycle.markPrepared();
+      late final AppGraphResidence residence;
+      final candidate = PreparedAppGraph.internal(
+        dependencies: built.dependencies,
+        lifecycle: lifecycle,
+        snapshot: built.preparation!,
+        session: built.session,
+        onClosed: () => residence.release(),
+      );
+      residence = built.construction!.completeRetained(candidate.close);
+      return candidate;
+    } catch (_) {
+      try {
+        await built.construction!.rollback();
+      } catch (_) {
+        debugPrint('候选播放器的构造资源收尾未确认');
+      }
+      rethrow;
+    }
+  }
+
+  static Future<_BuiltAppGraph> _build({
+    required AppProcessServices process,
+    required AppGraphEnvironment environment,
+    required RuntimeGraphLifecycle lifecycle,
+    BackupRestoreMaintenanceLease? maintenanceLease,
+  }) async {
+    final prepared = maintenanceLease != null;
     final cleanup = AppGraphCleanup();
     final construction = process.retainGraphConstruction(cleanup.close);
     try {
-      MediaKitPlaybackEngine.ensureInitialized();
-      final preferences = await AppPreferences.load();
-      final database = await MusicDatabase.open();
+      final preferences = await environment.loadPreferences();
+      final database = await environment.openDatabase();
       cleanup.database = database.close;
       // A partially confirmed restore must finish before settings, session,
       // catalog and Owner consumers can observe or overwrite its target.
-      await BackupRestoreService(
-        database: database,
-        preferences: preferences,
-      ).recoverPending();
-      final supportDir = await getApplicationSupportDirectory();
+      MusicDatabasePreparationSnapshot? preparation;
+      String? preparedPreferences;
+      PlaybackSessionSnapshot? preparedSession;
+      if (prepared) {
+        await preferences.withExportSnapshot((settings) async {
+          preparation = await database.captureGraphPreparation(
+            maintenanceLease,
+          );
+          preparedPreferences = BackupArchiveCodec.encodePreferences(settings);
+          preparedSession = settings.playbackSession;
+        });
+      } else {
+        await BackupRestoreService(
+          database: database,
+          preferences: preferences,
+        ).recoverPending();
+      }
+      final supportDir = await environment.supportDirectory();
       final coverCacheDir = Directory(p.join(supportDir.path, 'covers'));
       final defaultOfflineDirectory = Directory(
         p.join(supportDir.path, 'offline_audio'),
@@ -229,7 +303,8 @@ class AppDependencies {
 
       final Open115Client? client;
       final Cloud115Account authSession;
-      final Cloud115Gateway gateway;
+      final Cloud115Gateway ownedGateway;
+      final void Function() disposeOwnedGateway;
       final AndroidUiOwner? androidOwner;
       if (Platform.isAndroid) {
         androidOwner = AndroidUiOwner(
@@ -240,7 +315,8 @@ class AppDependencies {
         cleanup.owner = androidOwner.close;
         client = null;
         authSession = androidOwner.account;
-        gateway = androidOwner.gateway;
+        ownedGateway = androidOwner.gateway;
+        disposeOwnedGateway = androidOwner.gateway.dispose;
         preferences.delegateOpen115AppIdWrites(androidOwner.account.saveAppId);
       } else {
         androidOwner = null;
@@ -263,9 +339,12 @@ class AppDependencies {
             ),
           ),
         );
-        gateway = directGateway;
+        ownedGateway = directGateway;
+        disposeOwnedGateway = directGateway.dispose;
         cleanup.gateway = directGateway.dispose;
       }
+      final gateway =
+          environment.decorateGateway?.call(ownedGateway) ?? ownedGateway;
       final metadataReader = LocalMetadataReader(
         coverCacheDirectory: coverCacheDir,
       );
@@ -294,6 +373,7 @@ class AppDependencies {
         authSession: authSession,
         repository: repository,
         preferences: preferences,
+        lifecycle: lifecycle,
       );
       cleanup.library = () async {
         libraryController.dispose();
@@ -301,7 +381,14 @@ class AppDependencies {
       };
       // Roots and relocated paths share SQLite authority. Repair the preferences
       // mirror before download overlap checks and before restoring a saved queue.
-      await libraryController.restoreLocalSources();
+      if (prepared) {
+        libraryController.hydratePreparedSnapshot(
+          catalog: preparation!.catalog,
+          local: preparation!.local,
+        );
+      } else {
+        await libraryController.restoreLocalSources();
+      }
       Future<OfflineDownloadManager> openOfflineManager(
         Directory directory, [
         OfflineDirectoryLease? lease,
@@ -345,7 +432,9 @@ class AppDependencies {
         // The UI owns a separate SQLite connection and only reloads commits
         // acknowledged by the headless owner; it never replays its projection.
         offlineDownloads = androidOwner.downloads;
-        await androidOwner.initialize();
+        if (!prepared) await androidOwner.initialize();
+      } else if (prepared) {
+        offlineDownloads = null;
       } else {
         try {
           desktopDownloads = offlineDirectory == null
@@ -368,42 +457,64 @@ class AppDependencies {
         offlineDownloads = desktopDownloads;
         cleanup.downloads = desktopDownloads?.close;
       }
-      final nativeAudio = _NativePlaybackAudio(
-        gateway: gateway,
-        enableCompositeSettings: Platform.isWindows,
-      );
-      cleanup.nativeAudio = nativeAudio.closeAfterInitializationFailure;
-      final nativeEngine = nativeAudio.createDeck();
-      PlaybackEngine engine = nativeEngine;
+      final createAudio = environment.createAudio;
+      final AppGraphAudio? suppliedAudio;
+      final _NativePlaybackAudio? nativeAudio;
+      final MediaKitPlaybackEngine? nativeEngine;
+      PlaybackEngine engine;
+      if (createAudio == null) {
+        MediaKitPlaybackEngine.ensureInitialized();
+        suppliedAudio = null;
+        nativeAudio = _NativePlaybackAudio(
+          gateway: gateway,
+          enableCompositeSettings: Platform.isWindows,
+        );
+        cleanup.nativeAudio = nativeAudio.closeAfterInitializationFailure;
+        nativeEngine = nativeAudio.createDeck();
+        engine = nativeEngine;
+      } else {
+        nativeAudio = null;
+        nativeEngine = null;
+        suppliedAudio = await createAudio(gateway);
+        engine = suppliedAudio.engine;
+        cleanup.nativeAudio = suppliedAudio.closeSettings;
+      }
       cleanup.engine = () => engine.dispose();
       final equalizer = EqualizerController(
         backend:
-            nativeAudio.settings?.equalizerBackend ??
-            nativeEngine.equalizerBackend,
+            suppliedAudio?.equalizer ??
+            nativeAudio?.settings?.equalizerBackend ??
+            nativeEngine?.equalizerBackend,
         initialSettings: preferences.equalizer,
         saveSettings: preferences.setEqualizer,
       );
       cleanup.equalizer = equalizer.close;
       final replayGain = ReplayGainController(
         backend:
-            nativeAudio.settings?.replayGainBackend ??
-            nativeEngine.replayGainBackend,
+            suppliedAudio?.replayGain ??
+            nativeAudio?.settings?.replayGainBackend ??
+            nativeEngine?.replayGainBackend,
         initialSettings: preferences.replayGain,
         saveSettings: preferences.setReplayGain,
       );
       cleanup.replayGain = replayGain.close;
-      if (nativeAudio.settings != null) {
+      if (nativeAudio?.settings != null) {
         // Establish the primary's shared DSP generation before the coordinator
         // can restore a playback rate or issue any play intent.
-        await nativeAudio.configureDeck(nativeEngine);
+        await nativeAudio!.configureDeck(nativeEngine!);
       }
       await equalizer.initialize();
       await replayGain.initialize();
-      final settings = nativeAudio.settings;
+      if (prepared &&
+          ((equalizer.supported && equalizer.errorMessage != null) ||
+              (replayGain.supported && replayGain.errorMessage != null))) {
+        throw StateError('候选播放器音效设置尚未确认');
+      }
+      final settings = nativeAudio?.settings;
       if (settings != null) {
         engine = CrossfadePlaybackEngine(
-          primary: nativeEngine,
-          createStandby: nativeAudio.createDeck,
+          primary: nativeEngine!,
+          createStandby: nativeAudio!.createDeck,
           configureDeck: nativeAudio.configureDeck,
           runWhenSettingsConfirmed: settings.runWhenConfirmed,
           onDeckDisposed: nativeAudio.onDeckDisposed,
@@ -421,7 +532,9 @@ class AppDependencies {
           session: await AudioSessionFocus.create(),
         );
       }
-      final mediaSession = await process.acquireMediaSession();
+      final mediaSession = await process.acquireMediaSession(
+        activate: !prepared,
+      );
       cleanup.mediaSession = mediaSession.dispose;
       final playbackCoordinator = PlaybackCoordinator(
         engine: engine,
@@ -430,6 +543,7 @@ class AppDependencies {
         preferences: preferences,
         mediaSession: mediaSession,
         offlineDownloads: offlineDownloads,
+        lifecycle: lifecycle,
       );
       cleanup.playback = playbackCoordinator.close;
       cleanup.playbackDrainConfirmed = () =>
@@ -444,12 +558,17 @@ class AppDependencies {
             : null,
         initialSettings: preferences.crossfade,
         saveSettings: preferences.setCrossfade,
-        applySettings: playbackCoordinator.setCrossfadeSettings,
+        applySettings: prepared
+            ? null
+            : playbackCoordinator.setCrossfadeSettings,
       );
       cleanup.crossfade = crossfade.close;
       await crossfade.initialize();
+      if (prepared && crossfade.supported && crossfade.errorMessage != null) {
+        throw StateError('候选播放器交叉淡化设置尚未确认');
+      }
 
-      final audioInbox = process.acquireAndroidAudioOpen();
+      final audioInbox = prepared ? null : process.acquireAndroidAudioOpen();
       cleanup.audioInbox = audioInbox?.dispose;
       final deps = AppDependencies(
         preferences: preferences,
@@ -467,37 +586,68 @@ class AppDependencies {
         equalizer: equalizer,
         replayGain: replayGain,
         crossfade: crossfade,
-        invalidateCloudPlaybackSources: nativeAudio.invalidateHttpSources,
-        closePlaybackSettings: nativeAudio.settings?.close,
+        invalidateCloudPlaybackSources:
+            suppliedAudio?.invalidateSources ??
+            nativeAudio?.invalidateHttpSources,
+        closePlaybackSettings:
+            suppliedAudio?.closeSettings ?? nativeAudio?.settings?.close,
         closeOwnerConnection: androidOwner?.close,
         disposeAuthSession: androidOwner?.account.dispose,
-        disposeCloudGateway: androidOwner?.gateway.dispose,
+        disposeCloudGateway: disposeOwnedGateway,
         audioFilesAndroidOpen: audioInbox,
+        lifecycle: lifecycle,
       );
       cleanup.audioInbox = deps.audioFiles.close;
 
-      try {
-        await playbackCoordinator.restoreSession();
-      } catch (error) {
-        debugPrint('恢复播放会话失败：${error.runtimeType}');
-      }
+      if (prepared) {
+        await playbackCoordinator.hydratePreparedSession(
+          snapshot: preparedSession,
+          tracks: preparation!.catalog.tracks,
+        );
+        // Async native setup cannot turn a released/replaced capability or a
+        // changed preference target into a successfully prepared candidate.
+        await preferences.withExportSnapshot((settings) async {
+          final confirmed = await database.captureGraphPreparation(
+            maintenanceLease,
+          );
+          if (confirmed.catalog.revision != preparation!.catalog.revision ||
+              confirmed.local.revision != preparation!.local.revision ||
+              BackupArchiveCodec.encodePreferences(settings) !=
+                  preparedPreferences) {
+            throw const BackupRestoreException('恢复数据已变化，请重新准备播放器', stale: true);
+          }
+        });
+      } else {
+        try {
+          await playbackCoordinator.restoreSession();
+        } catch (error) {
+          debugPrint('恢复播放会话失败：${error.runtimeType}');
+        }
 
-      // Hydrate cached SQLite library immediately and restore 115 session in background.
-      unawaited(
-        libraryController.initialize().catchError((Object _) {
-          debugPrint('曲库初始化未完成，可刷新后重试');
-        }),
-      );
-      if (androidOwner == null) {
+        // Hydrate cached SQLite library immediately and restore 115 session in background.
         unawaited(
-          authSession.restore().catchError((Object _) {
-            debugPrint('115 登录信息恢复未完成，可在设置中重试');
+          libraryController.initialize().catchError((Object _) {
+            debugPrint('曲库初始化未完成，可刷新后重试');
           }),
         );
+        if (androidOwner == null) {
+          unawaited(
+            authSession.restore().catchError((Object _) {
+              debugPrint('115 登录信息恢复未完成，可在设置中重试');
+            }),
+          );
+        }
       }
 
-      construction.complete();
-      return deps;
+      if (!prepared) {
+        deps._processResidence = construction.completeRetained(deps.dispose);
+      }
+      return _BuiltAppGraph(
+        deps,
+        preparation,
+        preparedSession,
+        prepared ? construction : null,
+      );
     } catch (_) {
       try {
         await construction.rollback();
@@ -675,6 +825,7 @@ class AppDependencies {
     await closeOwnerConnection?.call();
     await database?.close();
     _resourcesReleased = true;
+    _processResidence?.release();
     if (mediaSessionCloseError != null) {
       Error.throwWithStackTrace(
         mediaSessionCloseError,
@@ -682,6 +833,20 @@ class AppDependencies {
       );
     }
   }
+}
+
+final class _BuiltAppGraph {
+  const _BuiltAppGraph(
+    this.dependencies,
+    this.preparation,
+    this.session,
+    this.construction,
+  );
+
+  final AppDependencies dependencies;
+  final MusicDatabasePreparationSnapshot? preparation;
+  final PlaybackSessionSnapshot? session;
+  final AppGraphConstruction? construction;
 }
 
 /// Owns native per-deck resources. A second player never shares a transport

@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/lifecycle/runtime_graph_lifecycle.dart';
 import '../../../core/network/cloud115_gateway.dart';
 import '../../../core/storage/app_preferences.dart';
 import '../../library/data/tuneberth_library_repository.dart';
@@ -57,8 +58,10 @@ class PlaybackCoordinator extends ChangeNotifier {
     this._preferences,
     this._mediaSession = const NoopSystemMediaSession(),
     this._offlineDownloads,
+    RuntimeGraphLifecycle? lifecycle,
     Random? random,
-  }) : _random = random ?? Random() {
+  }) : _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
+       _random = random ?? Random() {
     _volume = _preferences?.volume ?? 0.7;
     _muted = _preferences?.muted ?? false;
     _mode = PlaybackMode.fromName(_preferences?.playbackMode ?? 'repeatAll');
@@ -86,6 +89,10 @@ class PlaybackCoordinator extends ChangeNotifier {
     );
     _engineSub = _engine.states.listen(_handleEngineState);
     _initialEngineConfig = _applyInitialEngineConfig();
+    // A prepared builder observes this result through hydration. It may not
+    // attach until other resources finish construction, so handle the error
+    // immediately without changing the result returned to that builder.
+    _initialEngineConfig.ignore();
   }
 
   final PlaybackEngine _engine;
@@ -94,6 +101,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   final AppPreferences? _preferences;
   final SystemMediaSession _mediaSession;
   final OfflineDownloads? _offlineDownloads;
+  final RuntimeGraphLifecycle _lifecycle;
   final Random _random;
   late final Future<void> _initialEngineConfig;
 
@@ -126,7 +134,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   String? _audioDeviceError;
   int _audioDeviceRequestVersion = 0;
   double _playbackRate = 1;
-  double? _requestedPlaybackRate;
+  ({double rate, bool persist})? _requestedPlaybackRate;
   Future<void>? _playbackRateOperation;
   String? _playbackRateError;
   int _playbackRateRequestVersion = 0;
@@ -181,6 +189,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   bool _relocationPersistenceSuspended = false;
   bool _relocationSourceFrozen = false;
   bool _closeRequested = false;
+  bool _preparedHydrated = false;
   int _notificationDepth = 0;
 
   /// Reserves the selection synchronously while a short library transaction
@@ -190,6 +199,9 @@ class PlaybackCoordinator extends ChangeNotifier {
     required Set<String> affectedTrackIds,
     required Future<({T value, List<MusicTrack> tracks})> Function() commit,
   }) {
+    if (!_lifecycle.isActive) {
+      return Future<T>.error(StateError('播放器运行图尚未激活或正在关闭'));
+    }
     if (_disposed || _closeRequested) {
       return Future<T>.error(StateError('播放器已关闭'));
     }
@@ -362,6 +374,9 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> _runSelectionCommand(FutureOr<void> Function() command) {
+    if (!_lifecycle.isActive) {
+      return Future<void>.error(StateError('播放器运行图尚未激活或正在关闭'));
+    }
     if (_disposed || _closeRequested) return Future<void>.value();
     if (_localSourceRelocation != null) {
       final completion = Completer<void>();
@@ -406,6 +421,9 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<T> _acceptOperation<T>(Future<T> Function() command) {
+    if (!_lifecycle.isActive) {
+      return Future<T>.error(StateError('播放器运行图尚未激活或正在关闭'));
+    }
     if (_disposed || _closeRequested) {
       return Future<T>.error(StateError('播放器已关闭'));
     }
@@ -447,6 +465,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _runSynchronousSelectionCommand(void Function() command) {
+    _lifecycle.requireActive();
     unawaited(
       _runSelectionCommand(command).catchError((Object error) {
         debugPrint('播放操作失败：${error.runtimeType}');
@@ -573,6 +592,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       if (_disposed) return;
       await _engine.setMuted(_muted);
     } catch (error) {
+      if (!_lifecycle.canPersist) rethrow;
       debugPrint('恢复音频设置失败：${error.runtimeType}');
     }
     // A saved device is an intent until the engine accepts it. A user choice
@@ -583,6 +603,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       try {
         await _setAudioDevice(savedDevice, persist: false);
       } catch (_) {
+        if (!_lifecycle.canPersist) rethrow;
         // The settings screen exposes a safe error and an explicit retry.
       }
     }
@@ -592,12 +613,16 @@ class PlaybackCoordinator extends ChangeNotifier {
         supportsPlaybackRate &&
         rateVersion == _playbackRateRequestVersion) {
       try {
-        await _setPlaybackRateCommand(_preferences?.playbackRate ?? 1);
+        await _setPlaybackRateCommand(
+          _preferences?.playbackRate ?? 1,
+          persist: false,
+        );
       } catch (error) {
+        if (!_lifecycle.canPersist) rethrow;
         debugPrint('恢复播放倍速失败：${error.runtimeType}');
       }
     }
-    if (!_disposed) await refreshAudioDevices();
+    if (!_disposed) await _trackOperation(_refreshAudioDevicesCommand);
   }
 
   Future<List<({MusicTrack track, PlayHistoryEntry entry})>> recentHistory() =>
@@ -692,6 +717,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     bool increment = false,
     int? expectedGeneration,
   }) {
+    if (!_lifecycle.canPersist) return;
     final repo = _repository;
     final generation = expectedGeneration ?? _requestGeneration;
     if (repo == null ||
@@ -747,12 +773,17 @@ class PlaybackCoordinator extends ChangeNotifier {
     );
     _updateActiveLyric(position);
     notifyListeners();
-    await _preferences?.setLyricOffset(id, _lyricOffset);
+    if (_lifecycle.canPersist) {
+      await _preferences?.setLyricOffset(id, _lyricOffset);
+    }
   }
 
   Future<void> seekLyric(Duration timestamp) => seek(timestamp + _lyricOffset);
 
   Future<void> refreshAudioDevices() {
+    if (!_lifecycle.isActive) {
+      return Future.error(StateError('播放器运行图尚未激活或正在关闭'));
+    }
     if (_disposed || _closeRequested) return Future.value();
     return _trackOperation(_refreshAudioDevicesCommand);
   }
@@ -797,6 +828,71 @@ class PlaybackCoordinator extends ChangeNotifier {
     return _runSelectionCommand(
       () => _restoreSessionCommand(availableTracks: snapshot),
     );
+  }
+
+  /// Hydrates an unpublished graph from a validated durable session. Nothing in
+  /// this path reads a media source, publishes OS metadata or rewrites storage.
+  /// A missing logical row is a recoverable preparation error: silently pruning
+  /// it here would destroy provenance that the restore journal still owns.
+  Future<void> hydratePreparedSession({
+    required PlaybackSessionSnapshot? snapshot,
+    required List<MusicTrack> tracks,
+  }) async {
+    if (!_lifecycle.isPrepared ||
+        _disposed ||
+        _closeRequested ||
+        _preparedHydrated ||
+        _queue.isNotEmpty) {
+      throw StateError('播放会话只能在候选运行图准备时恢复一次');
+    }
+    // Reserve before awaiting native settings, including synchronous reentry.
+    _preparedHydrated = true;
+    await _initialEngineConfig;
+    if (!_lifecycle.isPrepared || _disposed || _closeRequested) {
+      throw StateError('播放会话候选准备已结束');
+    }
+    if (snapshot == null) return;
+    final validated = PlaybackSessionSnapshot.tryDecode(snapshot.encode());
+    if (validated == null) throw StateError('待恢复的播放会话无效');
+    final byId = <String, MusicTrack>{};
+    for (final track in tracks) {
+      if (!track.isTemporary && byId.containsKey(track.id)) {
+        throw StateError('待恢复曲库包含重复身份');
+      }
+      if (!track.isTemporary) byId[track.id] = track;
+    }
+    if (validated.queueIds.any((id) => !byId.containsKey(id))) {
+      throw StateError('待恢复会话包含缺失曲目，需先保留其来源再继续恢复');
+    }
+    _queue = [for (final id in validated.queueIds) byId[id]!];
+    _queueIndex = validated.currentIndex;
+    _selectionNeedsLoad = true;
+    _wantPlaying = false;
+    final track = currentTrack!;
+    _state = PlaybackState(
+      status: PlaybackStatus.paused,
+      trackId: track.id,
+      position: validated.position,
+      duration: track.duration,
+      playbackRate: _playbackRate,
+    );
+    _loadLyricsForTrack(track);
+    _updateActiveLyric(validated.position);
+    _nextUp
+      ..clear()
+      ..addAll(validated.nextUpIds);
+    _shuffleHistory.clear();
+    _shuffleRemaining.clear();
+    final shuffle = validated.shuffle;
+    if (shuffle != null) {
+      _shuffleHistory.addAll(shuffle.historyIds);
+      _shuffleRemaining.addAll(shuffle.remainingIds);
+      _shuffleCursor = shuffle.cursor;
+    } else {
+      _shuffleCursor = -1;
+      _shuffleRemaining.addAll(validated.queueIds.toSet());
+      _rememberShuffle(track.id);
+    }
   }
 
   Future<void> _restoreSessionCommand({
@@ -872,6 +968,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> _persistSession({bool throttled = false}) {
+    if (!_lifecycle.canPersist) return _pendingPersistence;
     if (_relocationPersistenceSuspended) return _pendingPersistence;
     final prefs = _preferences;
     if (prefs == null) return Future.value();
@@ -1594,6 +1691,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> _saveAudioLevels({double? volume, bool? muted}) async {
+    if (!_lifecycle.canPersist) return;
     var failed = false;
     if (muted != null) {
       try {
@@ -1628,14 +1726,14 @@ class PlaybackCoordinator extends ChangeNotifier {
     return _acceptOperation(() => _setPlaybackRateCommand(value));
   }
 
-  Future<void> _setPlaybackRateCommand(double value) {
+  Future<void> _setPlaybackRateCommand(double value, {bool persist = true}) {
     PlaybackRates.validate(value);
     if (_disposed) return Future.error(StateError('播放器已关闭'));
     if (!supportsPlaybackRate) {
       return Future.error(UnsupportedError('当前播放引擎不支持倍速'));
     }
     _playbackRateRequestVersion++;
-    _requestedPlaybackRate = value;
+    _requestedPlaybackRate = (rate: value, persist: persist);
     final pending = _playbackRateOperation;
     if (pending != null) return pending;
     final completion = Completer<void>();
@@ -1651,7 +1749,8 @@ class PlaybackCoordinator extends ChangeNotifier {
     Object? failure;
     StackTrace? failureStack;
     while (_requestedPlaybackRate != null && !_disposed) {
-      final target = _requestedPlaybackRate!;
+      final request = _requestedPlaybackRate!;
+      final target = request.rate;
       _requestedPlaybackRate = null;
       try {
         await control.setPlaybackRate(target);
@@ -1662,7 +1761,9 @@ class PlaybackCoordinator extends ChangeNotifier {
         }
         await _publishMediaState();
         // A superseded intermediate value need not hit persistent storage.
-        if (_requestedPlaybackRate == null) {
+        if (request.persist &&
+            _lifecycle.canPersist &&
+            _requestedPlaybackRate == null) {
           await _preferences?.setPlaybackRate(_playbackRate);
         }
         failure = null;
@@ -1711,7 +1812,9 @@ class PlaybackCoordinator extends ChangeNotifier {
     _resetShuffle();
     if (currentTrack != null) _rememberShuffle(currentTrack!.id);
     try {
-      await _preferences?.setPlaybackMode(_mode.name);
+      if (_lifecycle.canPersist) {
+        await _preferences?.setPlaybackMode(_mode.name);
+      }
     } finally {
       // The runtime mode has already changed. A rejected settings write must
       // not leave its session, media controls or visible state at the old mode.
@@ -1732,6 +1835,9 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   Future<void> retryAudioDevice() {
+    if (!_lifecycle.isActive) {
+      return Future.error(StateError('播放器运行图尚未激活或正在关闭'));
+    }
     if (_disposed || _closeRequested) {
       return Future.error(StateError('播放器已关闭'));
     }
@@ -1790,7 +1896,9 @@ class PlaybackCoordinator extends ChangeNotifier {
         // a superseded intermediate device while the native queue catches up.
         // During close, queued requests are cancelled, so save the device the
         // accepted native mutation actually confirmed instead.
-        if (request.persist && (_requestedAudioDevice == null || _disposed)) {
+        if (request.persist &&
+            _lifecycle.canPersist &&
+            (_requestedAudioDevice == null || _disposed)) {
           await _preferences?.setAudioOutputDevice(id);
         }
         failure = null;
@@ -2075,13 +2183,15 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   /// A new account/session must never inherit a signed, prepared cloud source.
   void invalidateCloudSuccessor() {
+    _lifecycle.requireActive();
     if (_disposed || _closeRequested) return;
     unawaited(_invalidateSuccessor());
   }
 
   void _maybePrepareSuccessor() {
     final control = _successorControl;
-    if (_disposed ||
+    if (!_lifecycle.isActive ||
+        _disposed ||
         _localSourceRelocation != null ||
         _closeRequested ||
         control == null ||
@@ -2137,6 +2247,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     final track = _queue[selection.index];
     final epoch = _cloudGateway.sessionEpoch;
     bool isCurrent() =>
+        _lifecycle.isActive &&
         !_disposed &&
         generation == _successorGeneration &&
         playbackGeneration == _requestGeneration &&
@@ -2191,7 +2302,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleNativeTransition(PlaybackTransition transition) {
-    if (_disposed) return;
+    if (!_lifecycle.canPersist || _disposed) return;
     if (_retiredRelocationOccurrences.any(
       (token) =>
           identical(token, transition.fromOccurrence.token) ||
@@ -2263,6 +2374,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleOutgoingPlaybackEnded(OutgoingPlaybackEnded ended) {
+    if (!_lifecycle.canPersist) return;
     final pending = _outgoingHistory.remove(ended.occurrence.token);
     if (pending == null || pending.track.id != ended.occurrence.trackId) return;
     _recordHistory(
@@ -2294,6 +2406,11 @@ class PlaybackCoordinator extends ChangeNotifier {
     MusicTrack track, {
     required bool forceRefresh,
   }) async {
+    // This private path belongs to an already accepted selection. Retirement
+    // still drains that selection; an unpublished graph has never held it.
+    if (!_lifecycle.canPersist) {
+      throw StateError('候选运行图不能读取媒体来源');
+    }
     if (track.needsRelink) throw const UnresolvedMediaSourceException();
     if (track.isOffline || (track.isCloud && !forceRefresh)) {
       final downloads = _offlineDownloads;
@@ -2341,7 +2458,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _handleEngineState(PlaybackState incoming) {
-    if (_disposed || _relocationSourceFrozen) return;
+    if (!_lifecycle.canPersist || _disposed || _relocationSourceFrozen) return;
     final track = currentTrack;
     if (_selectionNeedsLoad || track == null) return;
     final occurrence = incoming.occurrenceToken;
@@ -2386,7 +2503,8 @@ class PlaybackCoordinator extends ChangeNotifier {
         : incoming.status == PlaybackStatus.error
         ? _classifyFailure(StateError('Playback failed'))
         : null;
-    if (incoming.status == PlaybackStatus.error &&
+    if (_lifecycle.isActive &&
+        incoming.status == PlaybackStatus.error &&
         track.isCloud &&
         (failure?.refreshCloudSource ?? false) &&
         !_recoveredCurrentTrack) {
@@ -2439,7 +2557,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       _maybePrepareSuccessor();
     }
 
-    if (incoming.status == PlaybackStatus.completed) {
+    if (_lifecycle.isActive && incoming.status == PlaybackStatus.completed) {
       _saveCurrentHistory();
       if (_sleepAfterTrack) {
         setSleepTimer();
@@ -2469,7 +2587,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     MusicTrack? track,
     required bool clearMetadata,
   }) async {
-    if (_disposed) return;
+    if (!_lifecycle.isActive || _disposed) return;
     final generation = _requestGeneration;
     try {
       await _mediaSession.updateQueueMetadata(_queue, _queueIndex);
@@ -2489,7 +2607,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       _trackOperation(_publishMediaStateCommand);
 
   Future<void> _publishMediaStateCommand() async {
-    if (_disposed) return;
+    if (!_lifecycle.isActive || _disposed) return;
     try {
       await _mediaSession.updatePlaybackState(
         _state.copyWith(playbackRate: _playbackRate),
@@ -2598,7 +2716,9 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> _closeMediaSession() async {
     // An accepted native setter may still finish an outgoing tail. Keep its
     // listeners alive, and never dispose its engine before that setter drains.
-    await _initialEngineConfig;
+    // Failed initial native configuration still settled; disposal of the
+    // exact engine remains the graph owner's authoritative retirement proof.
+    await _initialEngineConfig.catchError((Object _) {});
     await _drainOperations();
     await _pendingCrossfadeSettings;
     await _audioDeviceOperation?.catchError((Object _) {});

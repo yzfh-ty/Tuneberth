@@ -29,6 +29,7 @@ class AudioFileOpenController extends ChangeNotifier {
     AndroidSafLibrary? safLibrary,
     AndroidAudioOpenConnection? androidOpen,
     AudioFilesPicker? picker,
+    bool allowPlatformAudioOpen = true,
     // Keep public dependency names available for embedding and tests.
     // ignore: prefer_initializing_formals
   }) : _library = library,
@@ -37,7 +38,7 @@ class AudioFileOpenController extends ChangeNotifier {
        _safLibrary = safLibrary,
        _androidOpen =
            androidOpen ??
-           (Platform.isAndroid && safLibrary != null
+           (allowPlatformAudioOpen && Platform.isAndroid && safLibrary != null
                ? AndroidAudioOpen()
                : null),
        _picker = picker ?? _pickDesktopFiles;

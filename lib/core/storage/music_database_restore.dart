@@ -1,4 +1,17 @@
 import 'music_database_snapshot.dart';
+import '../../features/library/domain/library_catalog_snapshot.dart';
+import '../../features/library/domain/local_folder_relocation.dart';
+
+/// Pure catalog/local-source hydration captured under the exact live fence.
+final class MusicDatabasePreparationSnapshot {
+  const MusicDatabasePreparationSnapshot({
+    required this.catalog,
+    required this.local,
+  });
+
+  final LibraryCatalogSnapshot catalog;
+  final LocalLibrarySnapshot local;
+}
 
 /// A bounded durable replay ledger is never silently evicted: old acquire
 /// nonces must not become fresh capabilities after another lease is released.

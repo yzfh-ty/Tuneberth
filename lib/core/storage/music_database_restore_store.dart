@@ -234,6 +234,48 @@ BackupRestoreReceipt _restoreReceipt(Map<String, Object?> row) {
 }
 
 extension BackupRestoreDatabaseOperations on MusicDatabase {
+  /// Does not repair roots, register cloud identities or advance revisions.
+  /// Lease validation, journal state and all rows share one SQLite snapshot.
+  Future<MusicDatabasePreparationSnapshot> captureGraphPreparation(
+    BackupRestoreMaintenanceLease lease,
+  ) => _transaction((txn) async {
+    await _requireRestoreMaintenance(txn, lease);
+    final maintenance = await _readRestoreMaintenance(txn);
+    if (maintenance.pendingDigest != null) {
+      throw const BackupRestoreException('请先完成恢复设置，再准备播放器');
+    }
+    final revision = await MusicDatabase._readCatalogRevision(txn);
+    final rows = await txn.query('music_track');
+    final favorites = await txn.query('favorite', columns: ['track_id']);
+    final playlists = await MusicDatabase._readPlaylistRows(txn);
+    final local = (await txn.query('local_library_state')).single;
+    final reservations = await txn.query('local_identity_reservation');
+    final tracks = rows
+        .map(MusicDatabase._trackFromRow)
+        .toList(growable: false);
+    return MusicDatabasePreparationSnapshot(
+      catalog: LibraryCatalogSnapshot(
+        revision: revision,
+        tracks: tracks,
+        favoriteIds: favorites.map((row) => row['track_id'] as String),
+        playlists: MusicDatabase._decodePlaylists(
+          playlists.rows,
+          playlists.items,
+        ),
+      ),
+      local: LocalLibrarySnapshot(
+        revision: local['revision'] as int,
+        roots: MusicDatabase._decodeLocalRoots(local['roots_json']),
+        tracks: tracks.where(
+          (track) => track.sourceType == MusicSourceType.local,
+        ),
+        reservedIdentityIds: reservations.map(
+          (row) => row['track_id'] as String,
+        ),
+      ),
+    );
+  }, exclusive: false);
+
   /// One SQLite snapshot of the persistent gate, including a journal left by a
   /// prior connection. Different boot IDs do not authorize takeover.
   Future<BackupRestoreMaintenanceState> getBackupRestoreMaintenance() =>
