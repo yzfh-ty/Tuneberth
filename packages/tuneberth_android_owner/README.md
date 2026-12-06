@@ -11,6 +11,11 @@ device acceptance still pending.
 - Runtime channel: `tuneberth/owner_runtime`, methods `context`, `ready`, `active`,
   `failed`, `event`, `installScheduleRepair`, `replaceSchedule`, `finishHost`;
   native calls `exchange`, `detach`, `startHost`, `stopHost`, `drain`.
+- UI `attach` returns a JSON string with exactly `v:1`, `bootId`,
+  `connectionId`, `filesPath` and `cachePath`. Runtime `context` returns a
+  platform map with exactly `v:1`, `bootId`, `filesPath`, `cachePath` and
+  `systemScheduling:true`. These projections are constructed separately so
+  internal runtime capabilities cannot change the strict UI handshake.
 - The root Dart entrypoint must be retained as `tuneberthOwnerMain`.
 - Native startup registers only the credentials plugin, legacy secure storage,
   shared preferences, SQLite and the dedicated runtime bridge. It never uses the

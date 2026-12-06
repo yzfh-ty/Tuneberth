@@ -39,13 +39,16 @@ internal class OwnerSession(val context: Context) {
     var runtimeChannel: MethodChannel? = null
     var destroying = false
 
-    fun contextSnapshot(): Map<String, Any> = mapOf(
-        "v" to 1,
-        "bootId" to bootId,
-        "filesPath" to context.filesDir.absolutePath,
-        "cachePath" to context.cacheDir.absolutePath,
-        "systemScheduling" to true,
+    private fun engineContext() = OwnerEngineContext(
+        bootId = bootId,
+        filesPath = context.filesDir.absolutePath,
+        cachePath = context.cacheDir.absolutePath,
     )
+
+    fun runtimeContextSnapshot(): Map<String, Any> = engineContext().runtimeSnapshot()
+
+    fun uiHandshake(connectionId: String): Map<String, Any> =
+        engineContext().uiHandshake(connectionId)
 }
 
 /**
@@ -230,7 +233,7 @@ internal object OfflineOwnerRegistry {
                 session.references.addConnection(connectionId, client.clientId)
                 session.clients[client.clientId] = client
                 result.success(
-                    JSONObject(session.contextSnapshot() + ("connectionId" to connectionId)).toString(),
+                    JSONObject(session.uiHandshake(connectionId)).toString(),
                 )
             } catch (_: Exception) {
                 fail(session)
@@ -419,7 +422,7 @@ internal object OfflineOwnerRegistry {
             when (call.method) {
                 "context" -> {
                     noArguments(call)
-                    result.success(session.contextSnapshot())
+                    result.success(session.runtimeContextSnapshot())
                 }
                 "installScheduleRepair" -> {
                     noArguments(call)
