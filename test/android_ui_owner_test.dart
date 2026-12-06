@@ -53,12 +53,14 @@ void main() {
       expect(
         transport.operations,
         containsAll([
+          'maintenance.refresh',
           'account.snapshot',
           'account.setAppId',
           'gateway.listFolders',
           'downloads.page',
         ]),
       );
+      expect(transport.operations.first, 'maintenance.refresh');
 
       final closing = owner.close();
       expect(identical(closing, owner.close()), isTrue);
@@ -74,6 +76,37 @@ void main() {
       );
       expect(owner.client.isClosed, isTrue);
       expect(transport.server.connectionIds, isEmpty);
+    },
+  );
+
+  test(
+    'UI refreshes cold owner before facades and retains blocked account access',
+    () async {
+      final transport = _OwnerTransport()..recoveryRequired = true;
+      final owner = AndroidUiOwner(
+        initialAppId: '1001',
+        reloadCatalog: (_) async {},
+        transport: transport,
+      );
+      addTearDown(() async {
+        await owner.close();
+        await transport.close();
+      });
+      await owner.initialize();
+      expect(transport.operations.first, 'maintenance.refresh');
+      expect(transport.operations, contains('account.snapshot'));
+      expect(transport.detachments, 0);
+      expect(owner.account.isConnected, isTrue);
+      expect(
+        owner.downloads.connectionState,
+        OfflineConnectionState.unavailable,
+      );
+      // Connection/account invalidations can ask for pages while refresh is
+      // pending. The real runtime rejects them before any lazy initialization.
+      transport.recoveryRequired = false;
+      await owner.initialize();
+      expect(owner.downloads.connectionState, OfflineConnectionState.ready);
+      expect(transport.attachments, 1);
     },
   );
 
@@ -381,6 +414,11 @@ final class _OwnerTransport implements OwnerTransport {
         operations.add(operation);
         connectionIds.add(context.connectionId);
         switch (operation) {
+          case 'maintenance.refresh':
+            return {
+              'recoveryRequired': recoveryRequired,
+              'persistentBlocked': recoveryRequired,
+            };
           case 'account.snapshot':
             return {'state': accountState, 'value': null};
           case 'account.setAppId':
@@ -390,7 +428,9 @@ final class _OwnerTransport implements OwnerTransport {
           case 'gateway.listFolders':
             return {'folders': <Object?>[]};
           case 'downloads.page':
-            if (!authorizationReady) throw const OwnerUnavailableException();
+            if (!authorizationReady || recoveryRequired) {
+              throw const OwnerUnavailableException();
+            }
             return {
               'snapshotId': 'catalog-snapshot',
               'identity': {
@@ -425,6 +465,7 @@ final class _OwnerTransport implements OwnerTransport {
   int detachments = 0;
   int revision = 1;
   bool authorizationReady = true;
+  bool recoveryRequired = false;
   String appId = '1001';
 
   Map<String, Object?> get accountState => {

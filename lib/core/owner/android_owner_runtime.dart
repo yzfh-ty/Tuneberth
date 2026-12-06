@@ -112,12 +112,14 @@ Future<void> runAndroidOwnerRuntime() async {
     });
     // Start under a confirmed execution reference while native still retains
     // its startup/pending-attach references. Drain also awaits this operation.
-    owner.startRestoration();
-    // Install before ready exposes the first mutating UI exchange. A process
-    // death between manifest commit and native replace still has a durable
-    // reconciliation wakeup, subject to the OS's scheduling constraints.
-    await owner._nativeScheduler.installRepair();
-    await owner._schedule(repair: true);
+    if (!owner.requiresBackupRecovery) {
+      owner.startRestoration();
+      // Install before ready exposes the first mutating UI exchange. A process
+      // death between manifest commit and native replace still has a durable
+      // reconciliation wakeup, subject to the OS's scheduling constraints.
+      await owner._installRepair();
+      await owner._schedule(repair: true);
+    }
     await owner._activity.flush();
     await _runtimeChannel.invokeMethod<void>('ready');
   } catch (_) {
@@ -168,6 +170,16 @@ final class AndroidOwnerRuntime {
   final _hostStops = <String, Future<void>>{};
   _SystemHost? _host;
   int _interactiveAdmissions = 0;
+  bool _requiresBackupRecovery = true;
+  bool _downloadsInitializationStarted = false;
+  bool _downloadsReady = false;
+  Future<bool>? _recoveryRefresh;
+  Future<void>? _repairInstallation;
+
+  /// A cold owner stays reachable while another connection recovers portable
+  /// preferences. This is not a reusable drain barrier for an already running
+  /// owner, nor permission to take over an orphaned maintenance capability.
+  bool get requiresBackupRecovery => _requiresBackupRecovery;
 
   static Future<AndroidOwnerRuntime> open({
     required String bootId,
@@ -226,8 +238,14 @@ final class AndroidOwnerRuntime {
     );
     runtime._wire();
     try {
-      await downloads.initialize();
-      runtime._downloadsChanged();
+      final maintenance = await database.getBackupRestoreMaintenance();
+      if (!maintenance.blocked) {
+        runtime._downloadsInitializationStarted = true;
+        await downloads.initialize();
+        runtime._downloadsReady = true;
+        runtime._requiresBackupRecovery = false;
+        runtime._downloadsChanged();
+      }
       await runtime._activity.flush();
       return runtime;
     } catch (_) {
@@ -304,6 +322,27 @@ final class AndroidOwnerRuntime {
     OwnerCallContext context,
   ) {
     if (_closing) return Future.error(const OwnerUnavailableException());
+    if (operation == 'maintenance.status' ||
+        operation == 'maintenance.refresh') {
+      if (payload.isNotEmpty) {
+        return Future.error(const OwnerProtocolException());
+      }
+      return _activity.run(() async {
+        if (_closing) throw const OwnerUnavailableException();
+        if (operation == 'maintenance.refresh') {
+          await refreshBackupRecovery();
+        }
+        return _backupRecoveryStatus();
+      });
+    }
+    if (_requiresBackupRecovery &&
+        !const {
+          'account.snapshot',
+          'account.disconnect',
+          'account.cancelAuthorizing',
+        }.contains(operation)) {
+      return Future.error(const OwnerUnavailableException());
+    }
     for (final handler in <OwnerRpcHandler>[
       accountHandler,
       gatewayHandler,
@@ -311,6 +350,7 @@ final class AndroidOwnerRuntime {
     ]) {
       if (handler.accepts(operation)) {
         return _activity.run(() async {
+          if (_closing) throw const OwnerUnavailableException();
           final interactive =
               operation == 'downloads.execute' &&
               const {
@@ -346,10 +386,80 @@ final class AndroidOwnerRuntime {
     return Future.error(const OwnerProtocolException());
   }
 
+  Future<Map<String, Object?>> _backupRecoveryStatus() async {
+    final state = await database.getBackupRestoreMaintenance();
+    return {
+      'recoveryRequired': _requiresBackupRecovery,
+      'persistentBlocked': state.blocked,
+    };
+  }
+
+  Future<void> _installRepair() {
+    final existing = _repairInstallation;
+    if (existing != null) return existing;
+    final operation = _nativeScheduler.installRepair();
+    _repairInstallation = operation;
+    unawaited(
+      operation.then<void>(
+        (_) {},
+        onError: (Object _) {
+          // Registration is idempotent. A later explicit recovery may retry a
+          // transient platform failure without recreating the download manager.
+          if (identical(_repairInstallation, operation)) {
+            _repairInstallation = null;
+          }
+        },
+      ),
+    );
+    return operation;
+  }
+
+  /// Explicitly opens a previously cold graph only after the durable fence is
+  /// gone. Concurrent calls share initialization; a failed manager retains its
+  /// own failed initialize Future and cannot silently acquire a second writer.
+  Future<bool> refreshBackupRecovery() {
+    if (_closing) return Future.error(const OwnerUnavailableException());
+    final existing = _recoveryRefresh;
+    if (existing != null) return existing;
+    final completion = Completer<bool>();
+    final operation = completion.future;
+    _recoveryRefresh = operation;
+    unawaited(() async {
+      try {
+        final ready = await _activity.run(() async {
+          if (_closing) return false;
+          final maintenance = await database.getBackupRestoreMaintenance();
+          if (_closing || maintenance.blocked) return false;
+          if (!_requiresBackupRecovery) return true;
+          _downloadsInitializationStarted = true;
+          await downloads.initialize();
+          _downloadsReady = true;
+          if (_closing) return false;
+          await _installRepair();
+          if (_closing) return false;
+          // Keep ordinary RPC/host admission closed through registration. No
+          // pending/current schedule read may implicitly initialize cold state.
+          await _schedule(repair: true, recovering: true);
+          if (_closing) return false;
+          _requiresBackupRecovery = false;
+          _downloadsChanged();
+          startRestoration();
+          return true;
+        });
+        completion.complete(ready);
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        if (identical(_recoveryRefresh, operation)) _recoveryRefresh = null;
+      }
+    }());
+    return operation;
+  }
+
   void startRestoration() {
-    if (_closing || _restoration != null) return;
+    if (_closing || _requiresBackupRecovery || _restoration != null) return;
     _restoration = _activity.run(() async {
-      if (!_closing) await account.restore();
+      if (!_closing && !_requiresBackupRecovery) await account.restore();
     });
     unawaited(_restoration!.catchError((Object _) {}));
   }
@@ -357,9 +467,10 @@ final class AndroidOwnerRuntime {
   void _accountChanged() {
     if (_closing) return;
     if (authority.observe(account)) {
-      downloads.cancelForSessionChange();
+      if (_downloadsReady) downloads.cancelForSessionChange();
     }
     endpoint.authorityChanged();
+    if (_requiresBackupRecovery) return;
     final identity = authority.identity;
     // A suspension revokes synchronously; the queued tail only awaits its
     // actual drain. Transient restoring of the same authority keeps its permit.
@@ -387,7 +498,7 @@ final class AndroidOwnerRuntime {
     _activity.setDownloadsActive(
       downloads.executionPermitted && downloads.hasActiveDownloads,
     );
-    if (_closing) return;
+    if (_closing || _requiresBackupRecovery) return;
     unawaited(_schedule().catchError((Object _) {}));
     final host = _host;
     if (host != null &&
@@ -398,17 +509,24 @@ final class AndroidOwnerRuntime {
     }
   }
 
-  Future<void> _schedule({bool repair = false}) {
-    if (_closing) return Future.value();
+  Future<void> _schedule({bool repair = false, bool recovering = false}) {
+    if (_closing ||
+        !_downloadsReady ||
+        (_requiresBackupRecovery && !recovering)) {
+      return Future.value();
+    }
     late final Future<void> operation;
     // Hold native ownership before reading or delivering. The reconciler
     // coalesces concurrent callers while retaining every commit wakeup.
     operation = _activity
-        .run(
-          () => repair
+        .run(() {
+          if (_closing || (_requiresBackupRecovery && !recovering)) {
+            return Future<void>.value();
+          }
+          return repair
               ? _scheduleReconciler.repair()
-              : _scheduleReconciler.invalidate(),
-        )
+              : _scheduleReconciler.invalidate();
+        })
         .whenComplete(() {
           _scheduleFlights.remove(operation);
         });
@@ -438,6 +556,13 @@ final class AndroidOwnerRuntime {
         !const {'uidt', 'network', 'repair'}.contains(mode) ||
         (mode == 'repair') != (snapshot == null)) {
       return Future.error(const OwnerProtocolException());
+    }
+    if (_requiresBackupRecovery) {
+      // A stale OS job is ordinary while recovery is pending. Finish its native
+      // reference without touching the manager, schedule store or credentials.
+      final operation = _queueHost(() => _nativeScheduler.finish(hostId));
+      _trackHostStop(hostId, operation);
+      return operation;
     }
     final host = _SystemHost(hostId, snapshot?.targets ?? const []);
     _host = host;
@@ -556,12 +681,17 @@ final class AndroidOwnerRuntime {
     account.removeListener(_accountChanged);
     // Revoke immediately, before waiting for a grant already inside admission.
     // It must not start a new writer after native has entered STOPPING.
-    final suspension = downloads.suspendForSystem();
+    final suspension = _downloadsInitializationStarted
+        ? downloads.suspendForSystem()
+        : Future<void>.value();
     unawaited(suspension.catchError((Object _) {}));
     await release(server.close);
     await release(downloadHandler.close);
     await release(accountHandler.close);
     await release(endpoint.close);
+    await release(() async {
+      await _recoveryRefresh;
+    });
     await _restoration?.catchError((Object _) {});
     await _permit.catchError((Object _) {});
     await _hostTail.catchError((Object _) {});
@@ -569,7 +699,7 @@ final class AndroidOwnerRuntime {
     await release(() async {
       await Future.wait(_scheduleFlights.toList());
       // Flush cancellation/completion changes before releasing the store.
-      await _scheduleReconciler.reconcile();
+      if (_downloadsReady) await _scheduleReconciler.reconcile();
     });
     await release(_scheduleReconciler.close);
     // Checkpoint failure still drains the worker and releases its directory

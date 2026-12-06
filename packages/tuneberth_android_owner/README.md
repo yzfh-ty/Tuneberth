@@ -38,6 +38,40 @@ device acceptance still pending.
   drain errors retain an unavailable owner. A timeout never authorizes another
   writer. A normal transient account error belongs in Dart state, not `failed`.
 
+## Backup recovery at cold startup
+
+The Dart owner reads the durable backup-maintenance reservation and preference
+journal before initializing downloads. Either record keeps a cold owner
+reachable and lets native report normal readiness, without opening the offline
+directory, publishing its catalog, restoring credentials or reconciling jobs.
+System hosts received in this state finish normally. Account snapshot, logout
+and QR cancellation remain available; other account, gateway and download RPCs
+are unavailable until recovery has been explicitly refreshed.
+
+- `maintenance.status` accepts `{}` and returns exactly
+  `{recoveryRequired:bool,persistentBlocked:bool}`. It exposes no capability
+  token or permission to release another connection's reservation.
+- `maintenance.refresh` has the same empty input and status response. Once an
+  external recovery has cleared both durable records, it initializes the same
+  manager, confirms repair registration and schedule reconciliation, and starts
+  account restoration. Concurrent refreshes share the operation. Ordinary
+  admission stays closed until initialization and registration are confirmed;
+  refresh never grants a download execution permit.
+- Explicit refresh can retry transient registration failures. A failed storage
+  initialization stays failed on that manager, preventing a second writer.
+  Closing drains any accepted refresh and never initializes a still-cold store.
+- The UI requests a refresh before its initial facade reads. Connection/account
+  invalidations may also request download pages; the runtime rejects these
+  while cold. An explicit UI initialization can retry using the same facades
+  and connection after recovery or a transient error.
+
+This is a cold-start recovery gate. It does not drain an already running owner
+for a new restore, acquire/release maintenance over RPC, infer orphan ownership
+from an old boot ID, or provide the complete import/relink user interface.
+An external writer must not establish a new maintenance reservation while
+initialization is in progress; live restore requires a separate coordinated
+admission and drain boundary.
+
 ## System download scheduling
 
 - Android 14/API 34 and newer may use a user-initiated data transfer (UIDT) job
