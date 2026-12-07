@@ -17,6 +17,59 @@ final class PlaybackSessionSnapshot {
   final List<String> nextUpIds;
   final PlaybackShuffleSnapshot? shuffle;
 
+  /// Replaces logical identities once, without dropping queue occurrences or
+  /// losing the current position and shuffle traversal history.
+  ///
+  /// Every queued identity needs an explicit target; extra map entries are
+  /// ignored. Several identities may share a target. Only next-up and shuffle
+  /// remaining are deduplicated, retaining first occurrence order and omitting
+  /// the current identity. This operation confers no media access permission.
+  /// Invalid source sessions or incomplete/invalid targets fail without
+  /// modifying this snapshot or the supplied mapping.
+  PlaybackSessionSnapshot remapIdentities(Map<String, String> identities) {
+    if (tryDecode(encode()) == null) {
+      throw const FormatException('播放会话无效，无法迁移歌曲关联');
+    }
+    final targets = <String, String>{};
+    for (final id in queueIds) {
+      if (targets.containsKey(id)) continue;
+      final target = identities[id];
+      if (target == null || target.isEmpty || target.length > 512) {
+        throw const FormatException('播放会话的歌曲关联不完整或无效');
+      }
+      targets[id] = target;
+    }
+    String remap(String id) => targets[id]!;
+    final queue = queueIds.map(remap).toList();
+    final current = queue[currentIndex];
+    List<String> remapUnique(List<String> ids) {
+      final seen = <String>{current};
+      return [
+        for (final id in ids)
+          if (seen.add(remap(id))) remap(id),
+      ];
+    }
+
+    final previousShuffle = shuffle;
+    final result = PlaybackSessionSnapshot(
+      queueIds: queue,
+      currentIndex: currentIndex,
+      position: position,
+      nextUpIds: remapUnique(nextUpIds),
+      shuffle: previousShuffle == null
+          ? null
+          : PlaybackShuffleSnapshot(
+              historyIds: previousShuffle.historyIds.map(remap).toList(),
+              cursor: previousShuffle.cursor,
+              remainingIds: remapUnique(previousShuffle.remainingIds),
+            ),
+    );
+    if (tryDecode(result.encode()) == null) {
+      throw const FormatException('迁移后的播放会话超限或无效');
+    }
+    return result;
+  }
+
   String encode() => jsonEncode({
     'version': 3,
     'queue': queueIds,

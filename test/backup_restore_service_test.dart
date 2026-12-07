@@ -311,6 +311,81 @@ void main() {
   );
 
   test(
+    'same-origin aliases preserve occurrences and normalize successor IDs',
+    () async {
+      final source = _archive();
+      final raw = source.database.tracks.first.track;
+      final canonicalId = backupRestoredTrackId(_origin, raw.id);
+      final alias = raw.copyWith(
+        id: canonicalId,
+        sourceType: MusicSourceType.unresolved,
+        restoredFrom: RestoredTrackOrigin(
+          libraryId: _origin,
+          trackId: raw.id,
+          sourceType: raw.sourceType,
+        ),
+      );
+      final archive = BackupArchive(
+        sourceLibraryId: _origin,
+        createdAtMillis: source.createdAtMillis,
+        database: MusicDatabaseBackupSnapshot(
+          catalogRevision: 0,
+          localRevision: 0,
+          tracks: [
+            source.database.tracks.first,
+            BackupTrackRecord(track: alias, updatedAtMillis: 100),
+            source.database.tracks.last,
+          ],
+          favorites: const [],
+          playlists: const [],
+          playlistItems: const [],
+          history: const [],
+          localRoots: null,
+          reservedIdentityIds: const {},
+        ),
+        preferences: _settings(
+          offsets: const {},
+          session: PlaybackSessionSnapshot(
+            queueIds: [raw.id, 'local:old', canonicalId, raw.id],
+            currentIndex: 2,
+            position: const Duration(microseconds: 1234567),
+            nextUpIds: [raw.id, 'local:old', canonicalId],
+            shuffle: PlaybackShuffleSnapshot(
+              historyIds: [raw.id, 'local:old', canonicalId, raw.id],
+              cursor: 2,
+              remainingIds: [raw.id, 'local:old'],
+            ),
+          ),
+        ),
+      );
+      final receipt = await service.apply(await service.preview(archive));
+      expect(receipt.preferencesPending, isFalse);
+      expect(receipt.addedTracks, 2);
+      final localId = backupRestoredTrackId(_origin, 'local:old');
+      final session = (await preferences.exportSnapshot()).playbackSession!;
+      expect(session.queueIds, [
+        canonicalId,
+        localId,
+        canonicalId,
+        canonicalId,
+      ]);
+      expect(session.currentIndex, 2);
+      expect(session.position, const Duration(microseconds: 1234567));
+      expect(session.nextUpIds, [localId]);
+      expect(session.shuffle!.historyIds, [
+        canonicalId,
+        localId,
+        canonicalId,
+        canonicalId,
+      ]);
+      expect(session.shuffle!.cursor, 2);
+      expect(session.shuffle!.remainingIds, [localId]);
+      expect(PlaybackSessionSnapshot.tryDecode(session.encode()), isNotNull);
+      expect(await database.getPendingBackupRestore(), isNull);
+    },
+  );
+
+  test(
     'source rescans cannot delete imported unresolved associations',
     () async {
       await service.apply(await service.preview(_archive()));

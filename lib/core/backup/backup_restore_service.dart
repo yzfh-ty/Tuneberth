@@ -2,7 +2,6 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 
-import '../../features/playback/domain/playback_session_snapshot.dart';
 import '../storage/app_preferences.dart';
 import '../storage/app_preferences_snapshot.dart';
 import '../storage/music_database.dart';
@@ -408,22 +407,9 @@ final class BackupRestoreService {
       throw const BackupRestoreException('合并后的歌词偏移超过 2000 条，请先清理后重试');
     }
     final original = archive.preferences.playbackSession;
-    final shuffle = original?.shuffle;
-    final session = original == null
-        ? null
-        : PlaybackSessionSnapshot(
-            queueIds: original.queueIds.map(remap).toList(),
-            currentIndex: original.currentIndex,
-            position: original.position,
-            nextUpIds: original.nextUpIds.map(remap).toList(),
-            shuffle: shuffle == null
-                ? null
-                : PlaybackShuffleSnapshot(
-                    historyIds: shuffle.historyIds.map(remap).toList(),
-                    cursor: shuffle.cursor,
-                    remainingIds: shuffle.remainingIds.map(remap).toList(),
-                  ),
-          );
+    final session = original?.remapIdentities({
+      for (final id in original.queueIds) id: remap(id),
+    });
     final incoming = archive.preferences;
     return AppPreferencesSnapshot(
       themeMode: incoming.themeMode,
