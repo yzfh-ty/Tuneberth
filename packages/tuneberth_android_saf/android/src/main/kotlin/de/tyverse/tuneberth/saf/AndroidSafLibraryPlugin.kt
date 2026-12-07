@@ -50,6 +50,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     companion object {
         private const val CHANNEL = "de.tyverse.tuneberth/android_saf_library"
         private const val PICK_TREE = 0x7453
+        private const val PICK_BACKUP = 0x7454
         private const val MAX_COVER = 4 * 1024 * 1024
         private const val MAX_LRC = 512 * 1024
         private const val MAX_RANGE = 8 * 1024 * 1024
@@ -71,9 +72,11 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     private lateinit var channel: MethodChannel
     private var activityBinding: ActivityPluginBinding? = null
     private var picker: MethodChannel.Result? = null
+    private var backupImport: BackupImport? = null
     private val main = Handler(Looper.getMainLooper())
     private val workers = Executors.newFixedThreadPool(2)
     private val rangeWorkers = Executors.newFixedThreadPool(2)
+    private val backupWorker = Executors.newSingleThreadExecutor()
     // Long scans/providers must not hold up media acquisition or FD cleanup.
     private val playbackWorkers = Executors.newFixedThreadPool(2)
     private val scans = ConcurrentHashMap<String, Scan>()
@@ -96,6 +99,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         activityBinding = null
         picker?.error("ENGINE_DETACHED", "The Flutter engine was detached", null)
         picker = null
+        cancelBackupImport("ENGINE_DETACHED")
         scans.values.forEach { it.cancel() }
         scans.clear()
         ranges.values.forEach { it.cancel() }
@@ -107,6 +111,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         }
         workers.shutdownNow()
         rangeWorkers.shutdownNow()
+        backupWorker.shutdownNow()
         playbackWorkers.shutdownNow()
     }
 
@@ -127,12 +132,14 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         onDetachedFromActivityForConfigChanges()
         picker?.error("ACTIVITY_DETACHED", "The folder picker Activity was detached", null)
         picker = null
+        cancelBackupImport("ACTIVITY_DETACHED")
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
                 "pickTree" -> pickTree(call, result)
+                "pickBackupArchive" -> pickBackupArchive(call, result)
                 "persistedTrees" -> background(result) { persistedTrees() }
                 "releaseGrant" -> {
                     val uri = treeUri(requiredString(call, "treeUri"))
@@ -180,7 +187,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     private fun pickTree(call: MethodCall, result: MethodChannel.Result) {
         val activity = activityBinding?.activity
             ?: throw SafFailure("NO_ACTIVITY", "A foreground Activity is required to choose a folder")
-        if (picker != null) throw SafFailure("PICKER_BUSY", "A folder picker is already open")
+        if (picker != null || backupImport != null) throw SafFailure("PICKER_BUSY", "A document picker is already open")
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
@@ -200,6 +207,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode == PICK_BACKUP) return onBackupImportResult(resultCode, data)
         if (requestCode != PICK_TREE) return false
         val result = picker ?: return true
         picker = null
@@ -218,6 +226,87 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
             verifyTree(uri)
         }
         return true
+    }
+
+    private fun pickBackupArchive(call: MethodCall, result: MethodChannel.Result) {
+        val activity = activityBinding?.activity
+            ?: throw SafFailure("NO_ACTIVITY", "A foreground Activity is required to choose a backup")
+        if (picker != null || backupImport != null) {
+            throw SafFailure("PICKER_BUSY", "A document picker is already open")
+        }
+        val limit = nonNegativeLong(call, "maxBytes")
+        if (limit !in 1..BoundedBackupArchiveReader.MAX_ARCHIVE_BYTES.toLong()) {
+            throw SafFailure("INVALID_ARGUMENT", "The backup size limit is invalid")
+        }
+        val request = BackupImport(result, limit.toInt())
+        backupImport = request
+        // Backups need only this transient read. Never persist a directory or
+        // document grant, and never copy the provider's entire file to cache.
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            activity.startActivityForResult(intent, PICK_BACKUP)
+        } catch (error: Exception) {
+            backupImport = null
+            throw SafFailure("READ_FAILED", "The backup picker could not be opened")
+        }
+    }
+
+    private fun onBackupImportResult(resultCode: Int, data: Intent?): Boolean {
+        val request = backupImport ?: return true
+        if (request.reading) return true
+        if (resultCode != Activity.RESULT_OK) {
+            backupImport = null
+            request.result.success(null)
+            return true
+        }
+        try {
+            val uri = data?.data ?: throw SafFailure("INVALID_DOCUMENT", "No backup was selected")
+            if (uri.scheme != "content" || uri.authority.isNullOrBlank() ||
+                uri.path.isNullOrBlank() || uri.userInfo != null || uri.fragment != null ||
+                (((data?.flags ?: 0) and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0)) {
+                throw SafFailure("GRANT_DENIED", "The selected backup is not readable")
+            }
+            request.reading = true
+            backupWorker.execute {
+                try {
+                    val bytes = withStream(uri, request) { stream ->
+                        BoundedBackupArchiveReader.read(stream, request.limit, request::check)
+                    }
+                    main.post {
+                        if (backupImport === request) {
+                            backupImport = null
+                            if (attached.get()) request.result.success(bytes)
+                        }
+                    }
+                } catch (error: Exception) {
+                    main.post { finishBackupImportFailure(request, error) }
+                }
+            }
+        } catch (error: Exception) {
+            finishBackupImportFailure(request, error)
+        }
+        return true
+    }
+
+    private fun finishBackupImportFailure(request: BackupImport, error: Exception) {
+        if (backupImport !== request) return
+        backupImport = null
+        request.cancel()
+        if (attached.get()) {
+            val code = if (error is BackupArchiveTooLargeException) "BACKUP_TOO_LARGE" else "READ_FAILED"
+            request.result.error(code, "The selected backup could not be read", null)
+        }
+    }
+
+    private fun cancelBackupImport(code: String) {
+        val request = backupImport ?: return
+        backupImport = null
+        request.cancel()
+        request.result.error(code, "The backup import was detached", null)
     }
 
     private fun persistedTrees(): List<Map<String, Any?>> = context.contentResolver
@@ -866,6 +955,11 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     private class Scan(val tree: Uri) : IoOperation()
     private class RangeRead(val uri: Uri, val scanId: String?) : IoOperation("READ_CANCELLED")
+    private class BackupImport(val result: MethodChannel.Result, val limit: Int) : IoOperation("BACKUP_CANCELLED") {
+        // Main-thread activity results are consumed once; a duplicate result
+        // must not enqueue a second reader or complete the same method twice.
+        var reading = false
+    }
 
     private class SafFailure(val code: String, message: String) : Exception(message)
 }

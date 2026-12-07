@@ -29,6 +29,7 @@ import 'cloud115_account_actions.dart';
 import 'cloud115_folder_dialog.dart';
 import 'local_folder_relocation_button.dart';
 import 'backup_export_panel.dart';
+import 'backup_import_panel.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
@@ -49,6 +50,8 @@ class SettingsPage extends StatelessWidget {
     this.onRelocateLocalFolder,
     this.relocationFolderPicker,
     this.captureBackupArchive,
+    this.pickBackupArchive,
+    this.prepareRestore,
   });
 
   final ThemeMode themeMode;
@@ -67,6 +70,8 @@ class SettingsPage extends StatelessWidget {
   final LocalFolderRelocator? onRelocateLocalFolder;
   final LocalRelocationFolderPicker? relocationFolderPicker;
   final Future<Uint8List> Function()? captureBackupArchive;
+  final Future<Uint8List?> Function()? pickBackupArchive;
+  final Future<void> Function(Uint8List bytes)? prepareRestore;
 
   @override
   Widget build(BuildContext context) {
@@ -480,6 +485,13 @@ class SettingsPage extends StatelessWidget {
                   if (captureBackupArchive != null) ...[
                     const SizedBox(height: 32),
                     BackupExportPanel(captureArchive: captureBackupArchive!),
+                  ],
+                  if (pickBackupArchive != null && prepareRestore != null) ...[
+                    const SizedBox(height: 24),
+                    BackupImportPanel(
+                      pickArchive: pickBackupArchive!,
+                      prepareRestore: prepareRestore!,
+                    ),
                   ],
                   const SizedBox(height: 32),
                   const _SectionTitle('外观'),

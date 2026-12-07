@@ -57,3 +57,7 @@ extensions.configure(org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtensi
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}

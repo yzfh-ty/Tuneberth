@@ -58,7 +58,7 @@ Future<void> main(List<String> arguments) async {
     }
     rethrow;
   }
-  runApp(TuneberthApp(dependencies: runtime.current));
+  runApp(TuneberthApp(runtime: runtime));
 }
 
 Future<Never> _failDesktopStartup(DesktopWindow window, String message) async {

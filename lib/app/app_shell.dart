@@ -33,12 +33,16 @@ class AppShell extends StatefulWidget {
     required this.themeMode,
     required this.onThemeModeChanged,
     required this.dependencies,
+    this.pickBackupArchive,
+    this.prepareRestore,
     this.initialAudioPaths = const [],
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final AppDependencies dependencies;
+  final Future<Uint8List?> Function()? pickBackupArchive;
+  final Future<void> Function(Uint8List bytes)? prepareRestore;
   final List<String> initialAudioPaths;
 
   @override
@@ -224,6 +228,8 @@ class _AppShellState extends State<AppShell> {
         captureBackupArchive: deps.canExportBackup
             ? deps.captureBackupArchive
             : null,
+        pickBackupArchive: widget.pickBackupArchive,
+        prepareRestore: widget.prepareRestore,
       ),
     };
   }
