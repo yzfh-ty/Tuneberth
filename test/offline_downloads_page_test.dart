@@ -325,7 +325,7 @@ void main() {
     VoidCallback? onBrowse,
     OfflineDownloadManager? source,
   }) => OfflineDownloadsPage(
-    downloads: source ?? downloads,
+    downloads: source ?? deps.offlineDownloads,
     playbackCoordinator: deps.playbackCoordinator,
     libraryController: deps.libraryController,
     onBrowseLibrary: onBrowse ?? () {},
@@ -710,7 +710,7 @@ void main() {
             playbackCoordinator: deps.playbackCoordinator,
             onManageSources: () {},
             compact: true,
-            downloads: downloads,
+            downloads: deps.offlineDownloads,
           ),
         ),
       );
@@ -853,7 +853,7 @@ void main() {
             playbackCoordinator: deps.playbackCoordinator,
             onManageSources: () {},
             compact: true,
-            downloads: downloads,
+            downloads: deps.offlineDownloads,
           ),
         ),
       );

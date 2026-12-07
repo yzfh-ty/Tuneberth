@@ -217,15 +217,38 @@ void main() {
     beforeLibraryClear = null;
   });
 
-  tearDown(() async {
-    final gate = store.gate;
-    if (gate != null && !gate.isCompleted) gate.complete();
-    await deps.dispose();
-  });
+  void registerCleanup(WidgetTester tester) {
+    addTearDown(() async {
+      final gate = store.gate;
+      if (gate != null && !gate.isCompleted) gate.complete();
+      await tester.pumpWidget(const SizedBox.shrink());
+      var done = false;
+      Object? failure;
+      StackTrace? failureStack;
+      // Account persistence Futures were created in the widget's FakeAsync
+      // zone. Pump their final listeners before the binding's postTest hook;
+      // global tearDown can no longer advance that zone after postTest.
+      unawaited(
+        deps.dispose().then<void>(
+          (_) => done = true,
+          onError: (Object error, StackTrace stack) {
+            failure = error;
+            failureStack = stack;
+            done = true;
+          },
+        ),
+      );
+      await _until(tester, () => done);
+      if (failure != null) {
+        Error.throwWithStackTrace(failure!, failureStack!);
+      }
+    });
+  }
 
   testWidgets(
     'clear failure stays retryable without deleting cloud library or leaking error',
     (tester) async {
+      registerCleanup(tester);
       await tester.pumpWidget(host());
       store.fail = true;
       await tester.tap(_disconnect);
@@ -263,6 +286,7 @@ void main() {
   testWidgets(
     'pending clear disables account actions and deduplicates repeated taps',
     (tester) async {
+      registerCleanup(tester);
       final gate = Completer<void>();
       store.gate = gate;
       await tester.pumpWidget(host());
@@ -288,6 +312,7 @@ void main() {
   testWidgets(
     'account controls remain busy until cached library cleanup completes',
     (tester) async {
+      registerCleanup(tester);
       final gate = Completer<void>();
       addTearDown(() {
         if (!gate.isCompleted) gate.complete();
@@ -310,6 +335,7 @@ void main() {
   testWidgets('cloud cleanup failure reports acknowledged logout separately', (
     tester,
   ) async {
+    registerCleanup(tester);
     beforeLibraryClear = () async => throw StateError('private-catalog-error');
     await tester.pumpWidget(host());
     await tester.tap(_disconnect);
@@ -326,6 +352,7 @@ void main() {
   testWidgets(
     'replaced session prevents an old logout from clearing a new library',
     (tester) async {
+      registerCleanup(tester);
       final gate = Completer<void>();
       store.gate = gate;
       await tester.pumpWidget(host());
@@ -350,6 +377,7 @@ void main() {
   testWidgets(
     'unmounting does not cancel an accepted revocation or leak its failure',
     (tester) async {
+      registerCleanup(tester);
       final gate = Completer<void>();
       store.gate = gate;
       store.fail = true;
@@ -371,6 +399,7 @@ void main() {
     final light = size.width > 600;
     final label = light ? '1280-light' : '390-dark';
     testWidgets('logout failure and retry fit $label', (tester) async {
+      registerCleanup(tester);
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = size;
       addTearDown(tester.view.resetPhysicalSize);

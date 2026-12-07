@@ -1021,6 +1021,15 @@ class AppDependencies {
     // internally while preserving the original failed Future for its owner.
     completion.future.ignore();
     _beginExternalRetirement();
+    if (!strict) {
+      // Final shutdown keeps the ordinary controller close/error policy.
+      // Accepted Owner commands may still need the active library to confirm
+      // their catalog revision, so defer that fence until their full drain.
+      crossfade?.beginRetirement();
+      equalizer?.beginRetirement();
+      replayGain?.beginRetirement();
+      audioFiles.beginRetirement();
+    }
     unawaited(() async {
       try {
         await _dispose(strict: strict);
@@ -1047,20 +1056,28 @@ class AppDependencies {
 
   Future<void> _dispose({required bool strict}) async {
     if (_interactiveRetirementStarted) await drainInteractiveForRetirement();
+    if (!strict) {
+      // These views own the complete public command, including an Owner ACK's
+      // later projection reload. Closing the underlying client or download
+      // manager first can invalidate already committed commands.
+      await _releaseResource('external-command-drain', () async {
+        await Future.wait([
+          _settleForShutdown(_accountCommands.drainAccepted),
+          _settleForShutdown(_gatewayCommands.drainAccepted),
+          if (_downloadCommands != null)
+            _settleForShutdown(_downloadCommands.drainAccepted),
+        ]);
+      });
+      // Every admitted external command has now completed its projection
+      // handoff. Retain canPersist for accepted graph continuations while
+      // preventing new controls and automatic successors during final close.
+      _lifecycle.retire();
+      libraryController.beginRetirement();
+    }
     await _releaseResource('account-listener', () {
       authSession.removeListener(_onAuthSessionChanged);
     });
     await _releaseResource('audio-inbox', audioFiles.close);
-    if (!_downloadsClosed) {
-      try {
-        await _closeOfflineDownloads?.call();
-        _downloadsClosed = true;
-      } catch (_) {
-        if (strict) rethrow;
-        // Ordinary final exit retains its historical storage-error policy.
-        debugPrint('离线任务收尾失败，未完成下载将在下次启动后标为可重试');
-      }
-    }
     await _releaseResource('library-listener', () {
       libraryController.removeListener(_refreshPlaybackMetadata);
       libraryController.dispose();
@@ -1086,6 +1103,18 @@ class AppDependencies {
     await _releaseResource('audio-settings', () async {
       await closePlaybackSettings?.call();
     });
+    // Raw playback continuations may still resolve or repair an offline file.
+    // Only close its manager after those consumers have actually stopped.
+    if (!_downloadsClosed) {
+      try {
+        await _closeOfflineDownloads?.call();
+        _downloadsClosed = true;
+      } catch (_) {
+        if (strict) rethrow;
+        // Ordinary final exit retains its historical storage-error policy.
+        debugPrint('离线任务收尾失败，未完成下载将在下次启动后标为可重试');
+      }
+    }
     try {
       await _releaseResource('offline-directory', () async {
         await offlineDirectory?.close();
@@ -1095,6 +1124,26 @@ class AppDependencies {
       debugPrint('离线目录锁收尾失败');
     }
     await _releaseResource('saf', () async => safLibrary?.dispose());
+    if (!strict) {
+      await _releaseResource('final-catalog-drain', () async {
+        await _settleForShutdown(() async {
+          await _offlineCatalogPublication?.sealAndDrain();
+        });
+      });
+      await _releaseResource('raw-account-drain', () async {
+        final account = _rawAuthSession;
+        if (account is AuthSession) {
+          // Public calls, native playback, download source continuations and
+          // cold startup restoration all retain this raw account owner.
+          await _settleForShutdown(account.drainForRetirement);
+        }
+      });
+      await _releaseResource('final-preferences-drain', () async {
+        await _settleForShutdown(() async {
+          await _preferencesWriter?.drainAcceptedWrites();
+        });
+      });
+    }
     await _releaseResource('gateway', () => _disposeCloudGateway?.call());
     await _releaseResource('account', () => _disposeAuthSession?.call());
     await _releaseResource('client', () => _open115Client?.dispose());
@@ -1111,6 +1160,17 @@ class AppDependencies {
         mediaSessionCloseError,
         mediaSessionCloseStack!,
       );
+    }
+  }
+
+  Future<void> _settleForShutdown(Future<void> Function() settle) async {
+    try {
+      await settle();
+    } catch (_) {
+      // These drain APIs report historical durable uncertainty only after
+      // their real operations settle. Final exit may release resources then;
+      // a restore still uses the strict path and must retain that failure.
+      debugPrint('部分数据收尾未能确认，已等待操作结束；下次启动后可重试');
     }
   }
 }
