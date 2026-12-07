@@ -51,6 +51,7 @@ final class AppProcessServices {
   Future<AppOwnerMaintenance>? _creatingOwnerMaintenance;
   Future<AppOwnerMaintenance>? _ensuringOwnerMaintenance;
   AppOwnerMaintenance? _ownerMaintenance;
+  Future<void>? _retryingGraphCleanup;
   Future<void>? _closing;
   bool _closedToAcquisition = false;
   final _constructions = <AppGraphConstruction>{};
@@ -62,7 +63,9 @@ final class AppProcessServices {
     Future<void> Function() rollback,
   ) {
     _checkOpen();
-    if (_constructions.isNotEmpty || _residents.isNotEmpty) {
+    if (_constructions.isNotEmpty ||
+        _residents.isNotEmpty ||
+        _retryingGraphCleanup != null) {
       throw StateError('上一播放器的启动资源尚未释放');
     }
     final construction = AppGraphConstruction._(this, rollback);
@@ -183,6 +186,43 @@ final class AppProcessServices {
   Future<void> stopDesktopRequests() =>
       _desktop?.stopAcceptingAndDrain() ?? Future<void>.value();
 
+  /// Retry only the exact rollback retained by an already failed builder.
+  /// This does not retire a resident graph, revoke maintenance, or close the
+  /// process media/inbox/desktop owners. A builder still acquiring resources
+  /// must finish itself; cleanup is never permission to interrupt it.
+  Future<void> retryFailedGraphCleanup() {
+    try {
+      _checkOpen();
+      final existing = _retryingGraphCleanup;
+      if (existing != null) return existing;
+      if (_constructions.any((item) => !item._finishedBuilding.isCompleted)) {
+        throw StateError('播放器仍在构造，不能重试失败资源清理');
+      }
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final completion = Completer<void>();
+    _retryingGraphCleanup = completion.future;
+    completion.future.ignore();
+    final constructions = _constructions.toList();
+    unawaited(() async {
+      try {
+        for (final construction in constructions) {
+          await construction.rollback();
+        }
+        _checkOpen();
+        completion.complete();
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        if (identical(_retryingGraphCleanup, completion.future)) {
+          _retryingGraphCleanup = null;
+        }
+      }
+    }());
+    return completion.future;
+  }
+
   /// Call only after graph/native-player cleanup has been confirmed. Failed
   /// service cleanup retains the desktop lock; another graph cannot acquire.
   Future<void> close() {
@@ -206,6 +246,9 @@ final class AppProcessServices {
 
   Future<void> _close() async {
     await stopDesktopRequests();
+    // A retry can already own the retained rollback. Settle that same attempt
+    // before final shutdown explicitly retries any still-unconfirmed cleanup.
+    await _retryingGraphCleanup?.catchError((Object _) {});
     for (final construction in _constructions.toList()) {
       await construction._rollbackAfterConstruction();
     }

@@ -155,6 +155,115 @@ void main() {
     },
   );
 
+  test('failed graph cleanup retries exact rollback without closing process services', () async {
+    final actual = _Session();
+    final process = AppProcessServices(createMediaSession: () async => actual);
+    final initialLease = await process.acquireMediaSession();
+    await initialLease.dispose();
+    var allowRollback = false;
+    var rollbacks = 0;
+    Future<void>? reentered;
+    var retrying = false;
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final construction = process.retainGraphConstruction(() async {
+      rollbacks++;
+      if (retrying) {
+        reentered = process.retryFailedGraphCleanup();
+        if (!entered.isCompleted) entered.complete();
+        await release.future;
+      }
+      if (!allowRollback) throw StateError('Native release is unconfirmed');
+    });
+    await expectLater(construction.rollback(), throwsStateError);
+    retrying = true;
+    final first = process.retryFailedGraphCleanup();
+    final firstFailure = expectLater(first, throwsStateError);
+    await entered.future;
+    expect(identical(first, reentered), isTrue);
+    expect(identical(first, process.retryFailedGraphCleanup()), isTrue);
+    expect(
+      () => process.retainGraphConstruction(() async {}),
+      throwsStateError,
+    );
+    release.complete();
+    await firstFailure;
+    expect(rollbacks, 2);
+    expect(actual.closes, 0);
+    expect(
+      () => process.retainGraphConstruction(() async {}),
+      throwsStateError,
+    );
+
+    allowRollback = true;
+    await process.retryFailedGraphCleanup();
+    expect(rollbacks, 3);
+    final next = process.retainGraphConstruction(() async {});
+    next.complete();
+    final replacementLease = await process.acquireMediaSession();
+    await replacementLease.dispose();
+    expect(actual.closes, 0);
+    await process.close();
+    expect(actual.closes, 1);
+    await expectLater(process.retryFailedGraphCleanup(), throwsStateError);
+  });
+
+  test(
+    'failed cleanup cannot interrupt an acquiring builder or retire a resident',
+    () async {
+      final process = AppProcessServices(
+        createMediaSession: () async => _Session(),
+      );
+      var rollbacks = 0;
+      var retirements = 0;
+      final construction = process.retainGraphConstruction(
+        () async => rollbacks++,
+      );
+      await expectLater(process.retryFailedGraphCleanup(), throwsStateError);
+      expect(rollbacks, 0);
+      final resident = construction.completeRetained(() async => retirements++);
+      await process.retryFailedGraphCleanup();
+      expect(rollbacks, 0);
+      expect(retirements, 0);
+      expect(
+        () => process.retainGraphConstruction(() async {}),
+        throwsStateError,
+      );
+      resident.release();
+      await process.close();
+    },
+  );
+
+  test('final shutdown waits a cleanup retry before releasing native process services', () async {
+    final actual = _Session();
+    final process = AppProcessServices(createMediaSession: () async => actual);
+    final lease = await process.acquireMediaSession();
+    await lease.dispose();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    var rollbacks = 0;
+    final construction = process.retainGraphConstruction(() async {
+      rollbacks++;
+      if (rollbacks == 1) throw StateError('First cleanup failed');
+      entered.complete();
+      await release.future;
+    });
+    await expectLater(construction.rollback(), throwsStateError);
+    final retry = process.retryFailedGraphCleanup();
+    final retryResult = expectLater(retry, throwsStateError);
+    await entered.future;
+    var closed = false;
+    final closing = process.close().then((_) => closed = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(closed, isFalse);
+    expect(actual.closes, 0);
+    release.complete();
+    await retryResult;
+    await closing;
+    expect(rollbacks, 2);
+    expect(actual.closes, 1);
+  });
+
   test(
     'failed optional media initialization does not strand process shutdown',
     () async {

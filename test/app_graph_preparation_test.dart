@@ -672,6 +672,48 @@ void main() {
     expect((await service.getBackupRestoreMaintenance()).activeLease, lease);
   });
 
+  test('failed candidate cleanup can recover in the same process before preparing again', () async {
+    final before = await databaseAndPreferencesBytes();
+    final beforePreferences = await store.durableBytes();
+    final engine = _Engine()
+      ..failVolume = true
+      ..failDispose = true;
+    await expectLater(prepare(engine: engine), throwsStateError);
+    final retainedDatabase = candidateConnections.single;
+    await expectLater(process.retryFailedGraphCleanup(), throwsStateError);
+    expect(engine.disposeCalls, 2);
+    expect((await retainedDatabase.getCatalogSnapshot()).tracks, hasLength(3));
+    expect((await service.getBackupRestoreMaintenance()).activeLease, lease);
+    expect(mediaSession.calls, isEmpty);
+    await expectLater(prepare(), throwsStateError);
+    expect(candidateConnections, hasLength(1));
+
+    engine.failDispose = false;
+    await process.retryFailedGraphCleanup();
+    expect(engine.disposeCalls, 3);
+    expect(engine.disposed, isTrue);
+    await expectLater(
+      retainedDatabase.getCatalogSnapshot(),
+      throwsA(
+        isA<DatabaseException>().having(
+          (error) => error.isDatabaseClosedError(),
+          'failed candidate database physically closed',
+          isTrue,
+        ),
+      ),
+    );
+    final replacement = await prepare();
+    expect(replacement.phase, RuntimeGraphPhase.prepared);
+    expect(audioCreations, 2);
+    await replacement.close();
+    expect(mediaSession.calls, isEmpty);
+    expectNoOrdinaryWork();
+    expect(await databaseAndPreferencesBytes(), orderedEquals(before));
+    expect(await store.durableBytes(), beforePreferences);
+    expect(store.writes, isEmpty);
+    expect((await service.getBackupRestoreMaintenance()).activeLease, lease);
+  });
+
   test('live graph residence prevents candidate audio construction until native retirement completes', () async {
     final before = await databaseAndPreferencesBytes();
     // Exercise the exact resident ownership primitive used by createLive,
