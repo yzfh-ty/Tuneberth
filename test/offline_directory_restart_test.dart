@@ -8,11 +8,16 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tuneberth/app/app_dependencies.dart';
 import 'package:tuneberth/core/auth/auth_session.dart';
+import 'package:tuneberth/core/auth/token_store.dart';
 import 'package:tuneberth/core/network/open115_client.dart';
 import 'package:tuneberth/core/network/open115_gateway.dart';
 import 'package:tuneberth/core/storage/app_preferences.dart';
 import 'package:tuneberth/core/storage/music_database.dart';
+import 'package:tuneberth/features/library/data/local_library_scanner.dart';
+import 'package:tuneberth/features/library/data/local_metadata_reader.dart';
+import 'package:tuneberth/features/library/data/tuneberth_library_repository.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
+import 'package:tuneberth/features/library/presentation/library_controller.dart';
 import 'package:tuneberth/features/offline/data/offline_directory_coordinator.dart';
 import 'package:tuneberth/features/offline/data/offline_download_manager.dart';
 import 'package:tuneberth/features/offline/presentation/offline_directory_controller.dart';
@@ -20,6 +25,7 @@ import 'package:tuneberth/features/playback/data/media_kit_playback_engine.dart'
 import 'package:tuneberth/features/playback/domain/playback_engine.dart';
 import 'package:tuneberth/features/playback/domain/playback_session_snapshot.dart';
 import 'package:tuneberth/features/playback/domain/playback_source.dart';
+import 'package:tuneberth/features/playback/presentation/playback_coordinator.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -77,15 +83,51 @@ void main() {
 
     final engine = _RecordingEngine();
     final client = Open115Client();
-    final deps = AppDependencies.createInMemory(
+    final account = AuthSession(
+      tokenStore: InMemoryTokenStore(),
+      client: client,
+      appId: fixture.preferences.open115AppId,
+    );
+    final gateway = Open115Gateway(authSession: account, client: client);
+    final repository = TuneberthLibraryRepository(
+      database: fixture.database,
+      cloudGateway: gateway,
+      localScanner: LocalLibraryScanner(metadataReader: LocalMetadataReader()),
+    );
+    final library = LibraryController(
+      authSession: account,
+      repository: repository,
+      preferences: fixture.preferences,
+    );
+    final playback = PlaybackCoordinator(
+      engine: engine,
+      cloudGateway: gateway,
+      repository: repository,
+      preferences: fixture.preferences,
+      offlineDownloads: second,
+    );
+    final deps = AppDependencies(
       open115Client: client,
       database: fixture.database,
       preferences: fixture.preferences,
+      authSession: account,
+      open115Gateway: gateway,
+      libraryRepository: repository,
+      libraryController: library,
       playbackEngine: engine,
+      playbackCoordinator: playback,
       offlineDownloads: second,
     );
     // Dependency disposal belongs to this fixture; avoid closing its database
     // twice while still draining actual playback/library listeners.
+    addTearDown(() async {
+      await playback.close();
+      await library.close();
+      gateway.dispose();
+      account.dispose();
+      client.dispose();
+      await engine.dispose();
+    });
     await deps.playbackCoordinator.restoreSession();
     expect(deps.playbackCoordinator.status, PlaybackStatus.paused);
     expect(engine.loads, isEmpty);
@@ -93,12 +135,6 @@ void main() {
     expect(engine.loads.single.uri, File(relocated.filePath).uri);
     expect(engine.positions.single, const Duration(milliseconds: 12345));
     expect(fixture.requests, requests);
-    await deps.playbackCoordinator.close();
-    await deps.libraryController.close();
-    (deps.open115Gateway as Open115Gateway).dispose();
-    (deps.authSession as AuthSession).dispose();
-    client.dispose();
-    await engine.dispose();
   });
 
   test('unmounted active directory preserves rows and does not recreate an empty store', () async {

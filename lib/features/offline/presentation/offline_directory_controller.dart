@@ -38,8 +38,13 @@ class OfflineDirectoryController extends ChangeNotifier {
   bool _busy = false;
   bool _disposed = false;
   bool _closing = false;
+  bool _retiring = false;
+  bool _startupRunning = false;
+  Future<void>? _startup;
   Future<void>? _mutation;
   Future<void>? _closeFuture;
+  Future<void>? _retirementDrain;
+  ({Object error, StackTrace stack})? _retirementFailure;
   String? _warning;
   String? _sessionRetainedRoot;
 
@@ -72,6 +77,46 @@ class OfflineDirectoryController extends ChangeNotifier {
     required Future<void> Function(List<MusicTrack>) reconcileCatalog,
     required Future<T> Function(Directory, OfflineDirectoryLease) openManager,
     bool hasExistingOfflineTracks = false,
+  }) {
+    if (_retiring || _closing || _disposed) {
+      return Future.error(StateError('离线目录正在关闭，不能重新接入'));
+    }
+    if (_startupRunning) {
+      return Future.error(StateError('离线目录正在接入'));
+    }
+    _startupRunning = true;
+    final settled = Completer<void>();
+    final completion = Completer<T>();
+    // Install before a factory or coordinator callback can retire this owner.
+    _startup = settled.future;
+    unawaited(
+      Future<T>.sync(
+        () => _openAtStartup<T>(
+          reconcileCatalog: reconcileCatalog,
+          openManager: openManager,
+          hasExistingOfflineTracks: hasExistingOfflineTracks,
+        ),
+      ).then(
+        (value) {
+          _startupRunning = false;
+          settled.complete();
+          completion.complete(value);
+        },
+        onError: (Object error, StackTrace stack) {
+          _rememberRetirementFailure(error, stack);
+          _startupRunning = false;
+          settled.complete();
+          completion.completeError(error, stack);
+        },
+      ),
+    );
+    return completion.future;
+  }
+
+  Future<T> _openAtStartup<T>({
+    required Future<void> Function(List<MusicTrack>) reconcileCatalog,
+    required Future<T> Function(Directory, OfflineDirectoryLease) openManager,
+    required bool hasExistingOfflineTracks,
   }) async {
     if (_configurationInvalid) {
       throw const OfflineDirectoryException('离线目录设置损坏');
@@ -203,7 +248,10 @@ class OfflineDirectoryController extends ChangeNotifier {
   });
 
   Future<void> _change(Future<void> Function() action) {
-    if (_busy || _disposed || _closing) return Future.value();
+    if (_retiring) return Future.error(StateError('离线目录正在关闭，不能修改计划'));
+    if (_busy || _startupRunning || _disposed || _closing) {
+      return Future.value();
+    }
     if (localLibraryMutationInProgress?.call() ?? false) {
       return Future.error(const OfflineDirectoryException('音乐文件夹正在重新定位，请稍后重试'));
     }
@@ -213,8 +261,13 @@ class OfflineDirectoryController extends ChangeNotifier {
     final completion = Completer<void>();
     _mutation = completion.future;
     unawaited(
-      _applyChange(action)
-          .then(completion.complete, onError: completion.completeError),
+      _applyChange(action).then(
+        completion.complete,
+        onError: (Object error, StackTrace stack) {
+          _rememberRetirementFailure(error, stack);
+          completion.completeError(error, stack);
+        },
+      ),
     );
     return completion.future;
   }
@@ -236,7 +289,8 @@ class OfflineDirectoryController extends ChangeNotifier {
     try {
       await preferences.setOfflineDirectoryJson(next.encode());
       _configuration = next;
-    } catch (_) {
+    } catch (error, stack) {
+      _rememberRetirementFailure(error, stack);
       // The platform may accept a write before its acknowledgement fails.
       // Reconcile the visible state with the durable readback in either case.
       try {
@@ -252,11 +306,69 @@ class OfflineDirectoryController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  void _rememberRetirementFailure(Object error, StackTrace stack) {
+    _retirementFailure ??= (error: error, stack: stack);
+  }
+
+  /// Closes plan and startup admission without releasing the coordinator lock.
+  /// Previously accepted operations retain their raw preference writer.
+  void beginRetirement() {
+    _retiring = true;
+  }
+
+  /// Confirms physical operation completion and reloads the durable directory
+  /// record under the existing preference queue. A failed accepted operation is
+  /// still reported; an explicit retry only rereads, never replays its mutation.
+  Future<void> drainForRetirement() {
+    final existing = _retirementDrain;
+    if (existing != null) return existing;
+    beginRetirement();
+    final completion = Completer<void>();
+    _retirementDrain = completion.future;
+    unawaited(() async {
+      try {
+        await _startup;
+        await _mutation?.catchError((Object _) {});
+        final _DirectoryConfiguration confirmed;
+        try {
+          confirmed = await preferences.withExportSnapshot((_) async {
+            return _DirectoryConfiguration.decode(
+              preferences.offlineDirectoryJson,
+            );
+          });
+        } catch (_) {
+          _configurationInvalid = true;
+          _warning = '离线目录设置尚未确认，原有文件与关联已保留，请重试确认后再恢复数据。';
+          rethrow;
+        }
+        _configuration = confirmed;
+        _configurationInvalid = false;
+        // The action's caller keeps its original failure. Report it once more
+        // to the restore owner after durable state has actually been observed.
+        // A later explicit drain may reconfirm that state without new writes.
+        final failure = _retirementFailure;
+        _retirementFailure = null;
+        if (failure != null) {
+          Error.throwWithStackTrace(failure.error, failure.stack);
+        }
+        completion.complete();
+      } catch (error, stack) {
+        if (identical(_retirementDrain, completion.future)) {
+          _retirementDrain = null;
+        }
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+
   Future<void> close() => _closeFuture ??= _close();
 
   Future<void> _close() async {
     _closing = true;
+    beginRetirement();
     try {
+      await _startup;
       await _mutation?.catchError((Object _) {});
       await coordinator.close();
     } finally {

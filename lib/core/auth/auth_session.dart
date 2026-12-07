@@ -34,6 +34,9 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   int? _authorizationGeneration;
   Future<AuthTokens>? _inflightRefresh;
   Future<void> _persistence = Future.value();
+  final _acceptedOperations = <Future<void>>{};
+  Future<void>? _retirementDrain;
+  (Object, StackTrace)? _unconfirmedStoreFailure;
   int? _replacementEpoch;
   Future<void>? _disconnecting;
   int? _disconnectingEpoch;
@@ -106,10 +109,94 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   }
 
   Future<T> _serializePersistence<T>(Future<T> Function() action) {
-    final operation = _persistence.then((_) => action());
+    final operation = _trackOperation(() => _persistence.then((_) => action()));
     // Keep a failed caller's commit from poisoning later clear/sign-in work.
     _persistence = operation.then<void>((_) {}, onError: (Object _) {});
     return operation;
+  }
+
+  Future<T> _trackOperation<T>(Future<T> Function() action) {
+    final completion = Completer<void>();
+    _acceptedOperations.add(completion.future);
+    void release() {
+      _acceptedOperations.remove(completion.future);
+      completion.complete();
+    }
+
+    try {
+      final operation = action();
+      unawaited(
+        operation.then<void>(
+          (_) => release(),
+          onError: (Object _, StackTrace _) => release(),
+        ),
+      );
+      return operation;
+    } catch (error, stack) {
+      release();
+      return Future.error(error, stack);
+    }
+  }
+
+  Future<T> _observeStore<T>(Future<T> Function() action) async {
+    try {
+      final result = await action();
+      _unconfirmedStoreFailure = null;
+      return result;
+    } catch (error, stack) {
+      _unconfirmedStoreFailure = (error, stack);
+      rethrow;
+    }
+  }
+
+  /// Composition calls this after source/download consumers have drained.
+  /// Waits the real cold restore, authenticated requests, refreshes, disconnect
+  /// and persistence callbacks without revoking credentials or replaying I/O.
+  /// Raw execution remains available to already accepted source continuations;
+  /// graph-facing admission is closed separately by AppAccountCommands.
+  Future<void> drainForRetirement() {
+    final existing = _retirementDrain;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _retirementDrain = completion.future;
+    unawaited(() async {
+      try {
+        while (true) {
+          final persistence = _persistence;
+          final refresh = _inflightRefresh;
+          final disconnecting = _disconnecting;
+          await Future.wait<void>([
+            ..._acceptedOperations,
+            persistence,
+            if (refresh != null)
+              refresh.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+            if (disconnecting != null)
+              disconnecting.then<void>(
+                (_) {},
+                onError: (Object _, StackTrace _) {},
+              ),
+          ]);
+          if (_acceptedOperations.isEmpty &&
+              identical(persistence, _persistence) &&
+              identical(refresh, _inflightRefresh) &&
+              identical(disconnecting, _disconnecting)) {
+            final failure = _unconfirmedStoreFailure;
+            if (failure != null) {
+              Error.throwWithStackTrace(failure.$1, failure.$2);
+            }
+            break;
+          }
+        }
+        completion.complete();
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        if (identical(_retirementDrain, completion.future)) {
+          _retirementDrain = null;
+        }
+      }
+    }());
+    return completion.future;
   }
 
   @override
@@ -124,7 +211,9 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   /// Restores saved credentials at startup without wiping them on transient
   /// network failures.
   @override
-  Future<void> restore() async {
+  Future<void> restore() => _trackOperation(_restore);
+
+  Future<void> _restore() async {
     var epoch = _sessionEpoch;
     _checkCurrent(epoch);
     // An explicit sign-in owns this epoch until its profile work finishes.
@@ -151,7 +240,7 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
     try {
       final observation = await _serializePersistence(() async {
         _checkCurrent(epoch);
-        final stored = await _tokenStore.read();
+        final stored = await _observeStore(_tokenStore.read);
         return (stored, _storedAuthorizationGeneration());
       });
       if (!_isCurrent(epoch)) return;
@@ -213,7 +302,10 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
 
   /// Starts a PKCE QR code device authorization session.
   @override
-  Future<Open115DeviceCode> startQrAuth({String? appIdOverride}) async {
+  Future<Open115DeviceCode> startQrAuth({String? appIdOverride}) =>
+      _trackOperation(() => _startQrAuth(appIdOverride: appIdOverride));
+
+  Future<Open115DeviceCode> _startQrAuth({String? appIdOverride}) async {
     final epoch = _sessionEpoch;
     _checkCurrent(epoch);
     final targetAppId = (appIdOverride ?? _appId).trim();
@@ -242,17 +334,21 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   }
 
   @override
-  Future<Open115QrStatus> pollQrStatus(Open115DeviceCode deviceCode) {
-    return _client.qrCodeStatus(
-      uid: deviceCode.uid,
-      time: deviceCode.time,
-      sign: deviceCode.sign,
-    );
-  }
+  Future<Open115QrStatus> pollQrStatus(Open115DeviceCode deviceCode) =>
+      _trackOperation(
+        () => _client.qrCodeStatus(
+          uid: deviceCode.uid,
+          time: deviceCode.time,
+          sign: deviceCode.sign,
+        ),
+      );
 
   /// Exchanges a confirmed device code for OAuth tokens and fetches profile.
   @override
-  Future<Cloud115User> completeQrAuth(Open115DeviceCode deviceCode) async {
+  Future<Cloud115User> completeQrAuth(Open115DeviceCode deviceCode) =>
+      _trackOperation(() => _completeQrAuth(deviceCode));
+
+  Future<Cloud115User> _completeQrAuth(Open115DeviceCode deviceCode) async {
     final epoch = _beginSession();
     _replacementEpoch = epoch;
     _tokens = null;
@@ -312,6 +408,14 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   @override
   Future<Cloud115User> signInWithTokens({
     String accessToken = '',
+    required String refreshToken,
+  }) => _trackOperation(
+    () =>
+        _signInWithTokens(accessToken: accessToken, refreshToken: refreshToken),
+  );
+
+  Future<Cloud115User> _signInWithTokens({
+    required String accessToken,
     required String refreshToken,
   }) async {
     final cleanAccess = accessToken.trim();
@@ -404,6 +508,10 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   /// single-flight refresh if 115 reports an expired token (`99` / `401*`).
   Future<T> runAuthenticated<T>(
     Future<T> Function(String accessToken) action,
+  ) => _trackOperation(() => _runAuthenticated(action));
+
+  Future<T> _runAuthenticated<T>(
+    Future<T> Function(String accessToken) action,
   ) async {
     final epoch = _sessionEpoch;
     _checkCurrent(epoch);
@@ -453,7 +561,8 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
     final existing = _inflightRefresh;
     if (existing != null) return existing;
 
-    final future = _performRefresh();
+    final completion = Completer<AuthTokens>();
+    final future = completion.future;
     _inflightRefresh = future;
     void release() {
       if (identical(_inflightRefresh, future)) {
@@ -464,6 +573,10 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
     // whenComplete would create an unobserved error Future on refresh failure.
     unawaited(
       future.then<void>((_) => release(), onError: (Object _) => release()),
+    );
+    unawaited(
+      _trackOperation(_performRefresh)
+          .then(completion.complete, onError: completion.completeError),
     );
     return future;
   }
@@ -526,7 +639,7 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
       return current;
     }
     try {
-      await _tokenStore.write(tokens);
+      await _observeStore(() => _tokenStore.write(tokens));
     } on TokenStoreException catch (error) {
       _revokeForStoreFailure(error, epoch);
       rethrow;
@@ -544,12 +657,13 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
         final store = _tokenStore;
         try {
           if (store is TokenStoreReplacementObserver) {
-            await (store as TokenStoreReplacementObserver)
-                .observeForReplacement();
+            await _observeStore(
+              (store as TokenStoreReplacementObserver).observeForReplacement,
+            );
           }
           _checkCurrent(epoch);
           if (store is AuthorizationTokenStore) {
-            await store.beginReplacement();
+            await _observeStore(store.beginReplacement);
             _checkCurrent(epoch);
             _authorizationGeneration = store.authorizationGeneration;
             _disconnectPending = false;
@@ -575,7 +689,9 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
   }
 
   @override
-  Future<void> disconnect() {
+  Future<void> disconnect() => _trackOperation(_disconnect);
+
+  Future<void> _disconnect() {
     final existing = _disconnecting;
     if (existing != null && _disconnectingEpoch == _sessionEpoch) {
       return existing;
@@ -591,11 +707,13 @@ class AuthSession extends ChangeNotifier implements Cloud115Account {
     final clearing = _serializePersistence(() async {
       final store = _tokenStore;
       if (store is TokenStoreReplacementObserver) {
-        await (store as TokenStoreReplacementObserver).observeForReplacement();
+        await _observeStore(
+          (store as TokenStoreReplacementObserver).observeForReplacement,
+        );
       }
       // This accepted clear must still drain after a later explicit sign-in
       // changes the in-memory epoch. Its replacement write is queued after it.
-      await store.clear();
+      await _observeStore(store.clear);
       return _storedAuthorizationGeneration();
     });
     final operation = clearing.then<void>(

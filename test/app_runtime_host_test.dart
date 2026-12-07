@@ -10,12 +10,18 @@ import 'package:tuneberth/app/app_runtime_host.dart';
 import 'package:tuneberth/core/platform/desktop_instance.dart';
 import 'package:tuneberth/core/storage/music_database.dart';
 import 'package:tuneberth/core/auth/auth_session.dart';
+import 'package:tuneberth/core/auth/token_store.dart';
 import 'package:tuneberth/core/network/open115_client.dart';
 import 'package:tuneberth/core/network/open115_gateway.dart';
+import 'package:tuneberth/features/library/data/local_library_scanner.dart';
+import 'package:tuneberth/features/library/data/local_metadata_reader.dart';
+import 'package:tuneberth/features/library/data/tuneberth_library_repository.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
+import 'package:tuneberth/features/library/presentation/library_controller.dart';
 import 'package:tuneberth/features/playback/data/media_kit_playback_engine.dart';
 import 'package:tuneberth/features/playback/domain/playback_engine.dart';
 import 'package:tuneberth/features/playback/domain/system_media_session.dart';
+import 'package:tuneberth/features/playback/presentation/playback_coordinator.dart';
 
 final class _Session implements SystemMediaSession {
   int closes = 0;
@@ -373,20 +379,45 @@ void main() {
     final engine = _CancelFailureEngine();
     final database = await MusicDatabase.openInMemory();
     final client = Open115Client();
+    final account = AuthSession(
+      tokenStore: InMemoryTokenStore(),
+      client: client,
+    );
+    final gateway = Open115Gateway(authSession: account, client: client);
+    final repository = TuneberthLibraryRepository(
+      database: database,
+      cloudGateway: gateway,
+      localScanner: LocalLibraryScanner(metadataReader: LocalMetadataReader()),
+    );
+    final library = LibraryController(
+      authSession: account,
+      repository: repository,
+    );
+    final playback = PlaybackCoordinator(
+      engine: engine,
+      cloudGateway: gateway,
+      repository: repository,
+    );
     var ownerCloses = 0;
-    final graph = AppDependencies.createInMemory(
+    final graph = AppDependencies(
+      preferences: null,
       playbackEngine: engine,
       database: database,
       open115Client: client,
+      authSession: account,
+      open115Gateway: gateway,
+      libraryRepository: repository,
+      libraryController: library,
+      playbackCoordinator: playback,
       closeOwnerConnection: () async => ownerCloses++,
     );
     addTearDown(() async {
       // This intentionally unconfirmed cancellation keeps its failure fence.
       // The harness owns and explicitly releases its test-only resources.
-      await graph.crossfade?.close();
+      await library.close();
       await engine.dispose();
-      (graph.open115Gateway as Open115Gateway).dispose();
-      (graph.authSession as AuthSession).dispose();
+      gateway.dispose();
+      account.dispose();
       client.dispose();
       await database.close();
     });

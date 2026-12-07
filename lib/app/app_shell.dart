@@ -221,6 +221,9 @@ class _AppShellState extends State<AppShell> {
         offlineDownloads: deps.offlineDownloads,
         offlineDirectory: deps.offlineDirectory,
         onRelocateLocalFolder: deps.relocateLocalFolder,
+        captureBackupArchive: deps.canExportBackup
+            ? deps.captureBackupArchive
+            : null,
       ),
     };
   }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -27,6 +28,7 @@ import 'cloud115_auth_dialog.dart';
 import 'cloud115_account_actions.dart';
 import 'cloud115_folder_dialog.dart';
 import 'local_folder_relocation_button.dart';
+import 'backup_export_panel.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
@@ -46,6 +48,7 @@ class SettingsPage extends StatelessWidget {
     this.offlineDirectory,
     this.onRelocateLocalFolder,
     this.relocationFolderPicker,
+    this.captureBackupArchive,
   });
 
   final ThemeMode themeMode;
@@ -63,6 +66,7 @@ class SettingsPage extends StatelessWidget {
   final OfflineDirectoryController? offlineDirectory;
   final LocalFolderRelocator? onRelocateLocalFolder;
   final LocalRelocationFolderPicker? relocationFolderPicker;
+  final Future<Uint8List> Function()? captureBackupArchive;
 
   @override
   Widget build(BuildContext context) {
@@ -473,6 +477,10 @@ class SettingsPage extends StatelessWidget {
                   ReplayGainPanel(controller: replayGain),
                   const SizedBox(height: 32),
                   EqualizerPanel(controller: equalizer),
+                  if (captureBackupArchive != null) ...[
+                    const SizedBox(height: 32),
+                    BackupExportPanel(captureArchive: captureBackupArchive!),
+                  ],
                   const SizedBox(height: 32),
                   const _SectionTitle('外观'),
                   const SizedBox(height: 16),

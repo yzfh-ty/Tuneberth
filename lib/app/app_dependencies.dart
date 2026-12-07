@@ -11,6 +11,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
 
 import '../core/auth/auth_session.dart';
+import '../core/backup/backup_export_service.dart';
 import '../core/auth/cloud115_account.dart';
 import '../core/auth/token_store.dart';
 import '../core/network/open115_client.dart';
@@ -53,10 +54,14 @@ import '../features/playback/presentation/equalizer_controller.dart';
 import '../features/playback/presentation/replay_gain_controller.dart';
 import '../features/playback/presentation/playback_coordinator.dart';
 import 'android_ui_owner.dart';
+import 'app_account_commands.dart';
+import 'app_download_commands.dart';
+import 'app_gateway_commands.dart';
 import 'app_process_services.dart';
 import 'app_graph_cleanup.dart';
 import 'app_graph_environment.dart';
 import 'prepared_app_graph.dart';
+import 'offline_catalog_publication.dart';
 
 /// Holds wired application services and manages graceful resource disposal.
 class AppDependencies {
@@ -64,14 +69,17 @@ class AppDependencies {
     required AppPreferences? preferences,
     required this.database,
     this._open115Client,
-    required this.authSession,
-    required this.open115Gateway,
+    required Cloud115Account authSession,
+    required Cloud115Gateway open115Gateway,
     required this.libraryRepository,
     required this.libraryController,
     required this.playbackEngine,
     required this.playbackCoordinator,
     this.safLibrary,
-    this.offlineDownloads,
+    OfflineDownloads? offlineDownloads,
+    Future<void> Function(String value)? saveAccountAppId,
+    this._ensureOwnerMaintenance,
+    this._offlineCatalogPublication,
     Future<void> Function()? closeOfflineDownloads,
     void Function()? onOfflineSessionChanged,
     this.offlineDirectory,
@@ -87,6 +95,8 @@ class AppDependencies {
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
     RuntimeGraphLifecycle? lifecycle,
   }) : _preferencesWriter = preferences,
+       _rawAuthSession = authSession,
+       _rawDownloads = offlineDownloads,
        _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
        _disposeAuthSession =
            disposeAuthSession ??
@@ -107,6 +117,20 @@ class AppDependencies {
     this.preferences = preferences?.withWriteAdmission(
       _requireInteractiveActive,
     );
+    _accountCommands = AppAccountCommands(
+      account: authSession,
+      saveAppId: saveAccountAppId,
+    );
+    this.authSession = _accountCommands;
+    _gatewayCommands = AppGatewayCommands(gateway: open115Gateway);
+    this.open115Gateway = _gatewayCommands;
+    _downloadCommands = offlineDownloads == null
+        ? null
+        : AppDownloadCommands(downloads: offlineDownloads);
+    this.offlineDownloads = _downloadCommands;
+    if (saveAccountAppId != null) {
+      preferences?.delegateOpen115AppIdWrites(_accountCommands.saveAppId);
+    }
     audioFiles = AudioFileOpenController(
       library: libraryController,
       playback: playbackCoordinator,
@@ -125,8 +149,11 @@ class AppDependencies {
   final RuntimeGraphLifecycle _lifecycle;
   final MusicDatabase? database;
   final Open115Client? _open115Client;
-  final Cloud115Account authSession;
-  final Cloud115Gateway open115Gateway;
+  late final Cloud115Account authSession;
+  late final Cloud115Gateway open115Gateway;
+  final Cloud115Account _rawAuthSession;
+  late final AppAccountCommands _accountCommands;
+  late final AppGatewayCommands _gatewayCommands;
   final void Function()? _disposeAuthSession;
   final void Function()? _disposeCloudGateway;
   final TuneberthLibraryRepository? libraryRepository;
@@ -135,7 +162,11 @@ class AppDependencies {
   final PlaybackCoordinator playbackCoordinator;
   late final AudioFileOpenController audioFiles;
   final AndroidSafLibrary? safLibrary;
-  final OfflineDownloads? offlineDownloads;
+  late final OfflineDownloads? offlineDownloads;
+  final OfflineDownloads? _rawDownloads;
+  late final AppDownloadCommands? _downloadCommands;
+  final Future<void> Function()? _ensureOwnerMaintenance;
+  final OfflineCatalogPublication? _offlineCatalogPublication;
   // Composition owns lifecycle. UI/facade consumers cannot close a shared
   // download owner or convert a connection detach into a user cancellation.
   final Future<void> Function()? _closeOfflineDownloads;
@@ -158,6 +189,96 @@ class AppDependencies {
   bool _resourcesReleased = false;
   bool _interactiveRetirementStarted = false;
   Future<void>? _interactiveRetirementDrain;
+  Future<void>? _restoreRetirement;
+  bool _restoreRetirementStarted = false;
+  bool _downloadsSuspended = false;
+  bool _downloadsDrained = false;
+  bool _downloadsCloseStarted = false;
+  bool _downloadsClosed = false;
+  bool _externalProducersDrained = false;
+  bool _maintenanceConnected = false;
+  final _releasedResources = <String>{};
+
+  void _beginExternalRetirement() {
+    _accountCommands.beginRetirement();
+    _gatewayCommands.beginRetirement();
+    _downloadCommands?.beginRetirement();
+    offlineDirectory?.beginRetirement();
+  }
+
+  /// Retire the whole old graph before a restore host acquires DB maintenance.
+  /// Android's process-owned connection is attached before the UI detaches;
+  /// remote writer quiescence still requires its exact maintenance acquire.
+  /// Failure retains this graph and each confirmed stage for an explicit retry.
+  Future<void> retireForRestore() {
+    final existing = _restoreRetirement;
+    if (existing != null) return existing;
+    if ((_disposal != null || _resourcesReleased) &&
+        !_restoreRetirementStarted) {
+      return Future.error(StateError('播放器已开始普通关闭，不能再确认恢复退休'));
+    }
+    final completion = Completer<void>();
+    _restoreRetirement = completion.future;
+    completion.future.ignore();
+    _restoreRetirementStarted = true;
+    // Every public producer is fenced before native/notification callbacks.
+    _beginExternalRetirement();
+    unawaited(() async {
+      try {
+        beginInteractiveRetirement();
+        if (!_maintenanceConnected) {
+          await _ensureOwnerMaintenance?.call();
+          _maintenanceConnected = true;
+        }
+        if (!_externalProducersDrained) {
+          await Future.wait([
+            drainInteractiveForRetirement(),
+            _accountCommands.drainAccepted(),
+            _gatewayCommands.drainAccepted(),
+            if (_downloadCommands != null) _downloadCommands.drainAccepted(),
+            if (offlineDirectory != null)
+              offlineDirectory!.drainForRetirement(),
+          ]);
+          final manager = _rawDownloads;
+          if (manager is OfflineDownloadManager) {
+            if (!_downloadsCloseStarted) {
+              if (!_downloadsSuspended) {
+                await manager.suspendForSystem();
+                _downloadsSuspended = true;
+              }
+              if (!_downloadsDrained) {
+                await manager.drainForMaintenance();
+                _downloadsDrained = true;
+              }
+            }
+            // close is sticky, including uncertainty. Never call suspend on a
+            // closed manager or replace it after losing its close ACK.
+            _downloadsCloseStarted = true;
+            if (!_downloadsClosed) {
+              await manager.close();
+              _downloadsClosed = true;
+            }
+          } else if (_closeOfflineDownloads != null && !_downloadsClosed) {
+            await _closeOfflineDownloads();
+            _downloadsClosed = true;
+          }
+          await _offlineCatalogPublication?.sealAndDrain();
+          final account = _rawAuthSession;
+          if (account is AuthSession) await account.drainForRetirement();
+          await _preferencesWriter?.drainAcceptedWrites();
+          _externalProducersDrained = true;
+        }
+        await _startDisposal(strict: true);
+        completion.complete();
+      } catch (error, stack) {
+        if (identical(_restoreRetirement, completion.future)) {
+          _restoreRetirement = null;
+        }
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
 
   void _requireInteractiveActive() {
     _lifecycle.requireActive();
@@ -215,6 +336,27 @@ class AppDependencies {
   /// Native players, readers, settings and graph stores are confirmed closed.
   /// An optional media-lease clear may still need the process owner's retry.
   bool get hasReleasedGraphResources => _resourcesReleased;
+
+  bool get canExportBackup => database != null && _preferencesWriter != null;
+
+  /// Captures committed user data while retaining this graph's stores. Saving
+  /// the resulting immutable bytes does not hold up playback or retirement.
+  Future<Uint8List> captureBackupArchive() {
+    _requireInteractiveActive();
+    final store = database;
+    final preferences = _preferencesWriter;
+    if (store == null || preferences == null) {
+      return Future.error(StateError('当前音乐库不支持备份'));
+    }
+    return libraryController.withAcceptedContinuation((_) async {
+      await playbackCoordinator.flushSession(requireConfirmation: true);
+      final archive = await BackupExportService(
+        database: store,
+        preferences: preferences,
+      ).capture();
+      return const BackupArchiveCodec().encode(archive);
+    });
+  }
 
   void _onAuthSessionChanged() {
     if (!_lifecycle.isActive) return;
@@ -380,7 +522,6 @@ class AppDependencies {
         authSession = androidOwner.account;
         ownedGateway = androidOwner.gateway;
         disposeOwnedGateway = androidOwner.gateway.dispose;
-        preferences.delegateOpen115AppIdWrites(androidOwner.account.saveAppId);
       } else {
         androidOwner = null;
         final directClient = Open115Client();
@@ -452,6 +593,15 @@ class AppDependencies {
       } else {
         await libraryController.restoreLocalSources();
       }
+      final publication = androidOwner == null
+          ? OfflineCatalogPublication.forGraph(
+              repository: repository,
+              database: database,
+              library: libraryController,
+              lifecycle: lifecycle,
+            )
+          : null;
+      var offlineRollbackUnconfirmed = false;
       Future<OfflineDownloadManager> openOfflineManager(
         Directory directory, [
         OfflineDirectoryLease? lease,
@@ -476,15 +626,21 @@ class AppDependencies {
               forceRefresh: forceRefresh,
             );
           },
-          onCompletedTracksChanged: libraryController.syncOfflineTracks,
+          onCompletedTracksChanged: publication!.publish,
         );
+        // Retain even a partially initialized manager until its exact release
+        // confirms. A failed close cannot become an unavailable/null fallback.
+        cleanup.downloads = manager.close;
         try {
           await manager.initialize();
           return manager;
         } catch (_) {
           try {
             await manager.close();
-          } catch (_) {}
+            cleanup.downloads = null;
+          } catch (_) {
+            offlineRollbackUnconfirmed = true;
+          }
           rethrow;
         }
       }
@@ -506,11 +662,12 @@ class AppDependencies {
                   hasExistingOfflineTracks: (await database.getTracksBySource(
                     MusicSourceType.offline,
                   )).isNotEmpty,
-                  reconcileCatalog: libraryController.syncOfflineTracks,
+                  reconcileCatalog: publication!.publish,
                   openManager: (directory, lease) =>
                       openOfflineManager(directory, lease),
                 );
         } catch (_) {
+          if (offlineRollbackUnconfirmed) rethrow;
           // A full/unavailable download directory must not prevent access to the
           // rest of the player. Never print an exception containing a local path
           // or a credential-bearing transport detail.
@@ -650,6 +807,13 @@ class AppDependencies {
         playbackCoordinator: playbackCoordinator,
         safLibrary: safLibrary,
         offlineDownloads: offlineDownloads,
+        offlineCatalogPublication: publication,
+        saveAccountAppId: androidOwner?.account.saveAppId,
+        ensureOwnerMaintenance: androidOwner == null
+            ? null
+            : () async {
+                await process.ensureOwnerMaintenance();
+              },
         offlineDirectory: offlineDirectory,
         equalizer: equalizer,
         replayGain: replayGain,
@@ -700,7 +864,7 @@ class AppDependencies {
         );
         if (androidOwner == null) {
           unawaited(
-            authSession.restore().catchError((Object _) {
+            deps.authSession.restore().catchError((Object _) {
               debugPrint('115 登录信息恢复未完成，可在设置中重试');
             }),
           );
@@ -844,41 +1008,68 @@ class AppDependencies {
   }
 
   Future<void> dispose() {
-    final existing = _disposal;
-    if (existing != null) return existing;
-    final operation = _dispose();
-    _disposal = operation;
-    unawaited(
-      operation.then<void>(
-        (_) {},
-        onError: (Object _, StackTrace _) {
-          // Native disposal and settings unregister can be retried without
-          // discarding ownership of a deck whose shutdown was unconfirmed.
-          if (!_resourcesReleased) _disposal = null;
-        },
-      ),
-    );
-    return operation;
+    if (_restoreRetirementStarted) return retireForRestore();
+    return _startDisposal(strict: false);
   }
 
-  Future<void> _dispose() async {
+  Future<void> _startDisposal({required bool strict}) {
+    final existing = _disposal;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _disposal = completion.future;
+    // Widget disposal may intentionally be fire-and-forget. Observe errors
+    // internally while preserving the original failed Future for its owner.
+    completion.future.ignore();
+    _beginExternalRetirement();
+    unawaited(() async {
+      try {
+        await _dispose(strict: strict);
+        completion.complete();
+      } catch (error, stack) {
+        if ((strict || !_resourcesReleased) &&
+            identical(_disposal, completion.future)) {
+          _disposal = null;
+        }
+        completion.completeError(error, stack);
+      }
+    }());
+    return completion.future;
+  }
+
+  Future<void> _releaseResource(
+    String name,
+    FutureOr<void> Function() release,
+  ) async {
+    if (_releasedResources.contains(name)) return;
+    await Future<void>.sync(release);
+    _releasedResources.add(name);
+  }
+
+  Future<void> _dispose({required bool strict}) async {
     if (_interactiveRetirementStarted) await drainInteractiveForRetirement();
-    authSession.removeListener(_onAuthSessionChanged);
-    await audioFiles.close();
-    try {
-      await _closeOfflineDownloads?.call();
-    } catch (_) {
-      // Continue releasing the player/DB even when download storage is full.
-      debugPrint('离线任务收尾失败，未完成下载将在下次启动后标为可重试');
+    await _releaseResource('account-listener', () {
+      authSession.removeListener(_onAuthSessionChanged);
+    });
+    await _releaseResource('audio-inbox', audioFiles.close);
+    if (!_downloadsClosed) {
+      try {
+        await _closeOfflineDownloads?.call();
+        _downloadsClosed = true;
+      } catch (_) {
+        if (strict) rethrow;
+        // Ordinary final exit retains its historical storage-error policy.
+        debugPrint('离线任务收尾失败，未完成下载将在下次启动后标为可重试');
+      }
     }
-    libraryController.removeListener(_refreshPlaybackMetadata);
-    libraryController.dispose();
-    _disposeCloudGateway?.call();
-    await libraryController.close();
+    await _releaseResource('library-listener', () {
+      libraryController.removeListener(_refreshPlaybackMetadata);
+      libraryController.dispose();
+    });
+    await _releaseResource('library', libraryController.close);
     Object? mediaSessionCloseError;
     StackTrace? mediaSessionCloseStack;
     try {
-      await playbackCoordinator.close();
+      await _releaseResource('playback', playbackCoordinator.close);
     } catch (error, stackTrace) {
       if (!playbackCoordinator.hasDrainedNonMediaOperations) rethrow;
       // Optional OS controls must not leave the actual player running during
@@ -886,25 +1077,34 @@ class AppDependencies {
       mediaSessionCloseError = error;
       mediaSessionCloseStack = stackTrace;
     }
-    await crossfade?.close();
-    await equalizer?.close();
-    await replayGain?.close();
-    await playbackEngine.dispose();
+    await _releaseResource('crossfade', () async => crossfade?.close());
+    await _releaseResource('equalizer', () async => equalizer?.close());
+    await _releaseResource('replay-gain', () async => replayGain?.close());
+    await _releaseResource('native-audio', playbackEngine.dispose);
     // A failed native disposal deliberately retains its settings participant.
     // Closing this owner earlier would lose the health gate for a live deck.
-    await closePlaybackSettings?.call();
+    await _releaseResource('audio-settings', () async {
+      await closePlaybackSettings?.call();
+    });
     try {
-      await offlineDirectory?.close();
+      await _releaseResource('offline-directory', () async {
+        await offlineDirectory?.close();
+      });
     } catch (_) {
+      if (strict) rethrow;
       debugPrint('离线目录锁收尾失败');
     }
-    await safLibrary?.dispose();
-    _disposeAuthSession?.call();
-    _open115Client?.dispose();
-    await closeOwnerConnection?.call();
-    await database?.close();
+    await _releaseResource('saf', () async => safLibrary?.dispose());
+    await _releaseResource('gateway', () => _disposeCloudGateway?.call());
+    await _releaseResource('account', () => _disposeAuthSession?.call());
+    await _releaseResource('client', () => _open115Client?.dispose());
+    await _releaseResource('owner', () async => closeOwnerConnection?.call());
+    await _releaseResource('database', () async => database?.close());
     _resourcesReleased = true;
-    if (_interactiveRetirementStarted) _lifecycle.finishRetirement();
+    if (_interactiveRetirementStarted &&
+        _lifecycle.phase == RuntimeGraphPhase.retiring) {
+      _lifecycle.finishRetirement();
+    }
     _processResidence?.release();
     if (mediaSessionCloseError != null) {
       Error.throwWithStackTrace(

@@ -1236,11 +1236,21 @@ class PlaybackCoordinator extends ChangeNotifier {
     );
   }
 
-  Future<void> flushSession() => _runSelectionCommand(_flushSessionCommand);
+  Future<void> flushSession({bool requireConfirmation = false}) =>
+      _runSelectionCommand(
+        () => _flushSessionCommand(requireConfirmation: requireConfirmation),
+      );
 
-  Future<void> _flushSessionCommand() async {
+  Future<void> _flushSessionCommand({required bool requireConfirmation}) async {
     _saveCurrentHistory();
-    await Future.wait([_persistSession(), _pendingHistory]);
+    await Future.wait([
+      _persistSession(requireConfirmation: requireConfirmation),
+      _pendingHistory,
+    ]);
+    if (requireConfirmation && _historyPersistenceFailures.isNotEmpty) {
+      final failure = _historyPersistenceFailures.values.first;
+      Error.throwWithStackTrace(failure.error, failure.stack);
+    }
   }
 
   /// Refresh library tags without reloading media or changing queue identities.
