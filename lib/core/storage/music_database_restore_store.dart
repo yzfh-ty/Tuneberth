@@ -281,6 +281,30 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
   Future<BackupRestoreMaintenanceState> getBackupRestoreMaintenance() =>
       _transaction(_readRestoreMaintenance, exclusive: false);
 
+  /// A prepared graph may only become live after its own maintenance interval
+  /// ended. An empty gate after a different interval is not that confirmation.
+  /// The candidate already proved possession of this capability at preparation;
+  /// this read does not release a lease or infer native Owner acknowledgement.
+  Future<void> confirmPreparedGraphMaintenanceReleased(
+    BackupRestoreMaintenanceLease lease,
+  ) => _transaction((txn) async {
+    lease.validate();
+    final state = await _readRestoreMaintenance(txn);
+    final generation = (await txn.query('backup_restore_maintenance_state'))
+        .single['generation'];
+    final ledger = await txn.query(
+      'backup_restore_maintenance_nonce',
+      where: 'boot_id = ? AND connection_id = ? AND nonce = ?',
+      whereArgs: [lease.bootId, lease.connectionId, lease.nonce],
+    );
+    if (state.blocked ||
+        generation != lease.generation ||
+        ledger.length != 1 ||
+        ledger.single['generation'] != lease.generation) {
+      throw const BackupRestoreException('候选播放器的维护释放尚未确认', stale: true);
+    }
+  }, exclusive: false);
+
   Future<void> requireBackupRestoreMaintenance(
     BackupRestoreMaintenanceLease lease,
   ) => _transaction(

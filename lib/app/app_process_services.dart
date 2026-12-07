@@ -337,11 +337,29 @@ final class AppGraphConstruction {
 final class AppGraphResidence {
   AppGraphResidence._(this._process, this._retire);
   final AppProcessServices _process;
-  final Future<void> Function() _retire;
+  Future<void> Function() _retire;
+  bool _transferred = false;
+  bool _closing = false;
+  bool _released = false;
 
-  void release() => _process._residents.remove(this);
+  /// A candidate and its activated graph occupy the same process reservation.
+  /// Transfer happens synchronously before public graph admission opens.
+  void transferRetirement(Future<void> Function() retire) {
+    _process._checkOpen();
+    if (_transferred || _closing || _released) {
+      throw StateError('播放器资源所有权不能再次转移');
+    }
+    _retire = retire;
+    _transferred = true;
+  }
+
+  void release() {
+    _released = true;
+    _process._residents.remove(this);
+  }
 
   Future<void> _close() async {
+    _closing = true;
     await _retire();
     release();
   }

@@ -302,6 +302,210 @@ void main() {
       expect(ownerClosed, isTrue);
     },
   );
+
+  test('strict activation uses status acknowledgements and confirms facade catalog before success', () async {
+    final transport = _OwnerTransport();
+    final reloading = Completer<void>();
+    final release = Completer<void>();
+    final owner = AndroidUiOwner(
+      initialAppId: '1001',
+      reloadCatalog: (revision) async {
+        expect(revision, 42);
+        if (!reloading.isCompleted) reloading.complete();
+        await release.future;
+      },
+      transport: transport,
+    );
+    addTearDown(() async {
+      if (!release.isCompleted) release.complete();
+      await owner.close();
+      await transport.close();
+    });
+    var initialized = false;
+    final first = owner.initializeForActivation();
+    expect(owner.initializeForActivation(), same(first));
+    unawaited(first.then((_) => initialized = true));
+    await reloading.future;
+    expect(initialized, isFalse);
+    await expectLater(
+      owner.initialize(),
+      throwsA(isA<OwnerUnavailableException>()),
+    );
+    release.complete();
+    await first;
+    expect(owner.account.isConnected, isTrue);
+    expect(owner.downloads.connectionState, OfflineConnectionState.ready);
+    expect(
+      transport.operations.where(
+        (operation) => operation == 'maintenance.status',
+      ),
+      hasLength(3),
+    );
+    expect(transport.operations, isNot(contains('maintenance.refresh')));
+    expect(transport.operations, isNot(contains('maintenance.release')));
+    expect(transport.attachments, 1);
+    expect(transport.detachments, 0);
+  });
+
+  test('strict activation rejects a different Owner boot before account initialization', () async {
+    final transport = _OwnerTransport();
+    final owner = AndroidUiOwner(
+      initialAppId: '1001',
+      reloadCatalog: (_) async {},
+      transport: transport,
+    );
+    addTearDown(() async {
+      await owner.close();
+      await transport.close();
+    });
+    await expectLater(
+      owner.initializeForActivation(
+        expectedBootId: 'different-maintenance-boot',
+      ),
+      throwsA(isA<OwnerUnavailableException>()),
+    );
+    expect(transport.operations, contains('maintenance.status'));
+    expect(transport.operations, isNot(contains('account.snapshot')));
+    expect(transport.attachments, 1);
+    expect(transport.detachments, 0);
+    await owner.initializeForActivation(expectedBootId: 'android-boot');
+    expect(owner.account.isConnected, isTrue);
+    expect(transport.attachments, 1);
+  });
+
+  for (final persistent in [false, true]) {
+    test(
+      'strict activation refuses ${persistent ? 'persistent' : 'recovery'} maintenance and explicitly retries the same connection',
+      () async {
+        final transport = _OwnerTransport()
+          ..recoveryRequired = !persistent
+          ..persistentBlocked = persistent;
+        final owner = AndroidUiOwner(
+          initialAppId: '1001',
+          reloadCatalog: (_) async {},
+          transport: transport,
+        );
+        addTearDown(() async {
+          await owner.close();
+          await transport.close();
+        });
+        await expectLater(
+          owner.initializeForActivation(),
+          throwsA(isA<OwnerUnavailableException>()),
+        );
+        expect(transport.operations, isNot(contains('account.snapshot')));
+        expect(transport.operations, isNot(contains('maintenance.refresh')));
+        expect(transport.attachments, 1);
+        expect(transport.detachments, 0);
+        transport
+          ..recoveryRequired = false
+          ..persistentBlocked = false;
+        await owner.initializeForActivation();
+        expect(owner.downloads.connectionState, OfflineConnectionState.ready);
+        expect(transport.attachments, 1);
+        expect(transport.detachments, 0);
+      },
+    );
+  }
+
+  test('strict account failure propagates and does not replace the UI lease on explicit retry', () async {
+    final transport = _OwnerTransport()..rejectAccount = true;
+    final owner = AndroidUiOwner(
+      initialAppId: '1001',
+      reloadCatalog: (_) async {},
+      transport: transport,
+    );
+    addTearDown(() async {
+      await owner.close();
+      await transport.close();
+    });
+    await expectLater(
+      owner.initializeForActivation(),
+      throwsA(isA<OwnerUnavailableException>()),
+    );
+    transport.rejectAccount = false;
+    await owner.initializeForActivation();
+    expect(owner.account.isConnected, isTrue);
+    expect(transport.attachments, 1);
+    expect(transport.detachments, 0);
+    expect(
+      transport.operations.where(
+        (operation) => operation == 'account.snapshot',
+      ),
+      hasLength(2),
+    );
+  });
+
+  test('strict catalog acknowledgement failure remains a failure and can refresh on the same facade', () async {
+    final transport = _OwnerTransport();
+    var rejectReload = true;
+    var reloads = 0;
+    final owner = AndroidUiOwner(
+      initialAppId: '1001',
+      reloadCatalog: (_) async {
+        reloads++;
+        if (rejectReload) {
+          throw StateError('Catalog acknowledgement unavailable');
+        }
+      },
+      transport: transport,
+    );
+    addTearDown(() async {
+      await owner.close();
+      await transport.close();
+    });
+    await expectLater(owner.initializeForActivation(), throwsStateError);
+    expect(owner.downloads.connectionState, OfflineConnectionState.unavailable);
+    rejectReload = false;
+    await owner.initializeForActivation();
+    expect(owner.downloads.connectionState, OfflineConnectionState.ready);
+    expect(reloads, greaterThanOrEqualTo(2));
+    expect(transport.attachments, 1);
+    expect(transport.detachments, 0);
+  });
+
+  test(
+    'close drains the accepted strict activation before detaching its lease',
+    () async {
+      final transport = _OwnerTransport();
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      transport.onStatus = () async {
+        if (!entered.isCompleted) entered.complete();
+        await release.future;
+      };
+      final owner = AndroidUiOwner(
+        initialAppId: '1001',
+        reloadCatalog: (_) async {},
+        transport: transport,
+      );
+      addTearDown(() async {
+        if (!release.isCompleted) release.complete();
+        await owner.close();
+        await transport.close();
+      });
+      final initialization = owner.initializeForActivation();
+      final rejected = expectLater(
+        initialization,
+        throwsA(isA<OwnerUnavailableException>()),
+      );
+      await entered.future;
+      var closed = false;
+      final closing = owner.close().then((_) => closed = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(closed, isFalse);
+      expect(transport.detachments, 0);
+      await expectLater(
+        owner.initializeForActivation(),
+        throwsA(isA<OwnerUnavailableException>()),
+      );
+      release.complete();
+      await rejected;
+      await closing;
+      expect(transport.detachments, 1);
+      expect(transport.operations, isNot(contains('account.snapshot')));
+    },
+  );
 }
 
 Future<void> _until(bool Function() condition) async {
@@ -414,12 +618,19 @@ final class _OwnerTransport implements OwnerTransport {
         operations.add(operation);
         connectionIds.add(context.connectionId);
         switch (operation) {
+          case 'maintenance.status':
+            await onStatus?.call();
+            return {
+              'recoveryRequired': recoveryRequired,
+              'persistentBlocked': persistentBlocked || recoveryRequired,
+            };
           case 'maintenance.refresh':
             return {
               'recoveryRequired': recoveryRequired,
-              'persistentBlocked': recoveryRequired,
+              'persistentBlocked': persistentBlocked || recoveryRequired,
             };
           case 'account.snapshot':
+            if (rejectAccount) throw const OwnerUnavailableException();
             return {'state': accountState, 'value': null};
           case 'account.setAppId':
             appId = payload['value']! as String;
@@ -428,7 +639,7 @@ final class _OwnerTransport implements OwnerTransport {
           case 'gateway.listFolders':
             return {'folders': <Object?>[]};
           case 'downloads.page':
-            if (!authorizationReady || recoveryRequired) {
+            if (!authorizationReady || recoveryRequired || persistentBlocked) {
               throw const OwnerUnavailableException();
             }
             return {
@@ -466,6 +677,9 @@ final class _OwnerTransport implements OwnerTransport {
   int revision = 1;
   bool authorizationReady = true;
   bool recoveryRequired = false;
+  bool persistentBlocked = false;
+  bool rejectAccount = false;
+  Future<void> Function()? onStatus;
   String appId = '1001';
 
   Map<String, Object?> get accountState => {

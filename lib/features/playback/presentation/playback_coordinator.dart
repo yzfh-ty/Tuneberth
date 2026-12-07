@@ -156,10 +156,101 @@ class PlaybackCoordinator extends ChangeNotifier {
   final TuneberthLibraryRepository? _repository;
   final AppPreferences? _preferences;
   final SystemMediaSession _mediaSession;
-  final OfflineDownloads? _offlineDownloads;
+  OfflineDownloads? _offlineDownloads;
   final RuntimeGraphLifecycle _lifecycle;
   final Random _random;
   late final Future<void> _initialEngineConfig;
+
+  /// The unpublished host transfers its download projection only after the
+  /// preparation fence has ended. Installing a reference performs no reads or
+  /// commands and does not open ordinary playback admission.
+  void installOfflineDownloadsForActivation(OfflineDownloads downloads) {
+    if (_lifecycle.phase != RuntimeGraphPhase.activating ||
+        _disposed ||
+        _closeRequested ||
+        _retirementAdmission) {
+      throw StateError('离线播放依赖只能在候选播放器激活时安装');
+    }
+    final previous = _offlineDownloads;
+    if (previous != null && !identical(previous, downloads)) {
+      throw StateError('候选播放器已安装其他离线播放依赖');
+    }
+    _offlineDownloads = downloads;
+  }
+
+  void _requirePreparedActivation() {
+    if (_lifecycle.phase != RuntimeGraphPhase.activating ||
+        !_preparedHydrated ||
+        _disposed ||
+        _closeRequested ||
+        _retirementAdmission) {
+      throw StateError('播放器快照只能在已准备的候选运行图激活时更新');
+    }
+  }
+
+  /// Refreshes logical rows after maintenance release without selecting,
+  /// pruning or loading any queue occurrence. Missing identities require a
+  /// host recovery decision rather than silently losing their provenance.
+  void refreshPreparedCatalogForActivation(List<MusicTrack> tracks) {
+    _requirePreparedActivation();
+    final byId = <String, MusicTrack>{};
+    for (final track in tracks) {
+      if (track.isTemporary) continue;
+      if (byId.containsKey(track.id)) {
+        throw StateError('候选播放器曲库包含重复身份');
+      }
+      byId[track.id] = track;
+    }
+    final refreshed = <MusicTrack>[];
+    for (final track in _queue) {
+      final replacement = byId[track.id];
+      if (replacement == null) {
+        throw StateError('候选播放会话仍有缺失曲目，请先保留其来源');
+      }
+      refreshed.add(replacement);
+    }
+    _queue = refreshed;
+    final selected = currentTrack;
+    if (selected != null) {
+      _state = _state.copyWith(
+        duration: selected.duration,
+        clearDuration: selected.duration == null,
+      );
+      _loadLyricsForTrack(selected);
+      _updateActiveLyric(position);
+    }
+  }
+
+  /// The host first activates the process media lease, then explicitly awaits
+  /// this strict snapshot publication. Errors remain retryable and visible;
+  /// this path never opens a source or saves preferences/history.
+  Future<void> publishActivationSnapshot() {
+    try {
+      _requirePreparedActivation();
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final queue = List<MusicTrack>.unmodifiable(_queue);
+    final index = _queueIndex;
+    final selected = currentTrack;
+    final snapshot = state.copyWith(
+      status: selected == null ? PlaybackStatus.idle : PlaybackStatus.paused,
+    );
+    final next = canGoNext;
+    final previous = canGoPrevious;
+    return _trackOperation(() async {
+      await _mediaSession.updateQueueMetadata(queue, index);
+      _requirePreparedActivation();
+      await _mediaSession.updateMetadata(selected);
+      _requirePreparedActivation();
+      await _mediaSession.updatePlaybackState(
+        snapshot,
+        canGoNext: next,
+        canGoPrevious: previous,
+      );
+      _requirePreparedActivation();
+    });
+  }
 
   StreamSubscription<PlaybackState>? _engineSub;
   StreamSubscription<PlaybackTransition>? _transitionSub;

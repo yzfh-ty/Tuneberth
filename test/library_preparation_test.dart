@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -41,10 +42,20 @@ final class _Store extends InMemorySharedPreferencesStore {
   _Store() : super.empty();
 
   final writes = <String>[];
+  bool rejectRoots = false;
+  bool commitRootsThenThrow = false;
+  bool acknowledgeRootsWithoutWrite = false;
 
   @override
-  Future<bool> setValue(String valueType, String key, Object value) {
+  Future<bool> setValue(String valueType, String key, Object value) async {
     writes.add(key);
+    if (key.endsWith('tuneberth.local.folders')) {
+      if (rejectRoots) return false;
+      if (acknowledgeRootsWithoutWrite) return true;
+      final saved = await super.setValue(valueType, key, value);
+      if (commitRootsThenThrow) throw StateError('Root mirror ACK lost');
+      return saved;
+    }
     return super.setValue(valueType, key, value);
   }
 }
@@ -366,5 +377,211 @@ void main() {
     expect(controller.rawTracks, isEmpty);
     await hydrate();
     expect(controller.rawTracks, hasLength(2));
+  });
+
+  test('strict activation confirms authoritative roots and latest pure catalog while public admission stays closed', () async {
+    await database.setLocalSources(['/authoritative-root']);
+    await hydrate();
+    lifecycle.markPrepared();
+    lifecycle.beginActivation();
+    await database.upsertTracks([_local.copyWith(title: 'Latest metadata')]);
+    account.emitConnected();
+    await controller.initializeForActivation(
+      readCatalog: database.getCatalogSnapshot,
+    );
+    expect(controller.localFolders, ['/authoritative-root']);
+    expect(preferences.localFolders, ['/authoritative-root']);
+    expect(controller.rawTracks.first.title, 'Latest metadata');
+    expect(controller.catalogRevision, await database.getCatalogRevision());
+    expect(repository.calls, ['initializeLocalSources']);
+    expect(gateway.registered, isEmpty);
+    expect(controller.isEnrichingCloudMetadata, isFalse);
+    expect(() => controller.initialize(), throwsStateError);
+    expect(
+      () => controller.reloadCatalog(minimumRevision: 0),
+      throwsStateError,
+    );
+    expect(() => controller.toggleFavorite(_local.id), throwsStateError);
+    expect(() => controller.setSearchQuery('forbidden'), throwsStateError);
+    lifecycle.activate();
+    await controller.initialize();
+    expect(repository.calls, ['initializeLocalSources']);
+  });
+
+  test('activation initialization shares its full Future and confirms an uninitialized root once', () async {
+    await hydrate();
+    lifecycle.markPrepared();
+    lifecycle.beginActivation();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final first = controller.initializeForActivation(
+      readCatalog: () async {
+        entered.complete();
+        await release.future;
+        return database.getCatalogSnapshot();
+      },
+    );
+    final second = controller.initializeForActivation(
+      readCatalog: () => throw StateError('Second reader must not run'),
+    );
+    expect(second, same(first));
+    await entered.future;
+    expect(controller.isLoading, isTrue);
+    expect((await database.getLocalLibrarySnapshot()).roots, [
+      '/legacy-preference-root',
+    ]);
+    release.complete();
+    await first;
+    expect(controller.isLoading, isFalse);
+    expect(repository.calls, ['initializeLocalSources']);
+  });
+
+  test('failed roots mirror confirmation propagates and the same candidate retries without ordinary bootstrap', () async {
+    await database.setLocalSources([]);
+    await hydrate();
+    lifecycle.markPrepared();
+    lifecycle.beginActivation();
+    store.rejectRoots = true;
+    await expectLater(
+      controller.initializeForActivation(
+        readCatalog: database.getCatalogSnapshot,
+      ),
+      throwsStateError,
+    );
+    expect(preferences.localFolders, ['/legacy-preference-root']);
+    expect(controller.isLoading, isFalse);
+    expect(gateway.registered, isEmpty);
+    store.rejectRoots = false;
+    await controller.initializeForActivation(
+      readCatalog: database.getCatalogSnapshot,
+    );
+    expect(preferences.localFolders, isEmpty);
+    expect(controller.localFolders, isEmpty);
+    expect(repository.calls, [
+      'initializeLocalSources',
+      'initializeLocalSources',
+    ]);
+    expect(gateway.registered, isEmpty);
+  });
+
+  test('strict catalog reads propagate failure and reject an unconfirmed minimum without replacing the projection', () async {
+    await hydrate();
+    lifecycle.markPrepared();
+    lifecycle.beginActivation();
+    final revision = controller.catalogRevision;
+    await expectLater(
+      controller.reloadCatalogForActivation(
+        minimumRevision: revision,
+        readCatalog: () => Future.error(StateError('Read unavailable')),
+      ),
+      throwsStateError,
+    );
+    await expectLater(
+      controller.reloadCatalogForActivation(
+        minimumRevision: revision + 1,
+        readCatalog: database.getCatalogSnapshot,
+      ),
+      throwsA(isA<LibraryCatalogUnavailableException>()),
+    );
+    expect(controller.catalogRevision, revision);
+    await database.upsertTracks([_local.copyWith(title: 'Confirmed')]);
+    await controller.reloadCatalogForActivation(
+      minimumRevision: revision + 1,
+      readCatalog: database.getCatalogSnapshot,
+    );
+    expect(controller.rawTracks.first.title, 'Confirmed');
+    expect(repository.calls, isEmpty);
+    expect(gateway.registered, isEmpty);
+  });
+
+  for (final committed in [true, false]) {
+    test(
+      'strict root mirror requires durable readback and retries uncertain ACK ($committed) without replaying a confirmed assignment',
+      () async {
+        await database.setLocalSources([]);
+        await hydrate();
+        lifecycle.markPrepared();
+        lifecycle.beginActivation();
+        store
+          ..commitRootsThenThrow = committed
+          ..acknowledgeRootsWithoutWrite = !committed;
+        await expectLater(
+          controller.initializeForActivation(
+            readCatalog: database.getCatalogSnapshot,
+          ),
+          throwsStateError,
+        );
+        expect(
+          preferences.localFolders,
+          committed ? isEmpty : ['/legacy-preference-root'],
+        );
+        final attempts = store.writes.length;
+        store
+          ..commitRootsThenThrow = false
+          ..acknowledgeRootsWithoutWrite = false;
+        await controller.initializeForActivation(
+          readCatalog: database.getCatalogSnapshot,
+        );
+        expect(preferences.localFolders, isEmpty);
+        expect(controller.localFolders, isEmpty);
+        expect(store.writes.length, attempts + (committed ? 0 : 1));
+        expect(gateway.registered, isEmpty);
+      },
+    );
+  }
+
+  test('activation-only APIs reject before hydration, after publication and after close', () async {
+    void rejects() {
+      expect(
+        () => controller.initializeForActivation(
+          readCatalog: database.getCatalogSnapshot,
+        ),
+        throwsStateError,
+      );
+      expect(
+        () => controller.reloadCatalogForActivation(
+          minimumRevision: 0,
+          readCatalog: database.getCatalogSnapshot,
+        ),
+        throwsStateError,
+      );
+    }
+
+    rejects();
+    await hydrate();
+    rejects();
+    activate();
+    rejects();
+    await controller.close();
+    rejects();
+    expect(repository.calls, isEmpty);
+    expect(store.writes, isEmpty);
+  });
+
+  test('close waits the exact activation read and prevents its late projection install', () async {
+    await hydrate();
+    lifecycle.markPrepared();
+    lifecycle.beginActivation();
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    final revision = controller.catalogRevision;
+    final initializing = controller.initializeForActivation(
+      readCatalog: () async {
+        entered.complete();
+        await release.future;
+        return database.getCatalogSnapshot();
+      },
+    );
+    final failed = expectLater(initializing, throwsStateError);
+    await entered.future;
+    var closed = false;
+    final closing = controller.close().then((_) => closed = true);
+    await Future<void>.delayed(Duration.zero);
+    expect(closed, isFalse);
+    release.complete();
+    await failed;
+    await closing;
+    expect(controller.catalogRevision, revision);
+    expect(gateway.registered, isEmpty);
   });
 }

@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../../../core/lifecycle/runtime_graph_lifecycle.dart';
 import '../domain/crossfade_control.dart';
 
 typedef CrossfadeOperationAdmission = Future<void> Function(
@@ -15,9 +16,16 @@ final class CrossfadeController extends ChangeNotifier {
     this.backend,
     CrossfadeSettings? initialSettings,
     this.saveSettings,
-    this.applySettings,
-    this.acceptOperation,
-  }) : _initialSettings = _validated(initialSettings),
+    // Preserve the public names while activation can install private handlers.
+    Future<void> Function(CrossfadeSettings)? applySettings,
+    CrossfadeOperationAdmission? acceptOperation,
+    RuntimeGraphLifecycle? lifecycle,
+    // ignore: prefer_initializing_formals
+  }) : _applySettings = applySettings,
+       // ignore: prefer_initializing_formals
+       _acceptOperation = acceptOperation,
+       _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
+       _initialSettings = _validated(initialSettings),
        _settings = _validated(initialSettings).copyWith(enabled: false),
        _requested = _validated(initialSettings);
 
@@ -26,8 +34,11 @@ final class CrossfadeController extends ChangeNotifier {
 
   /// Allows the coordinator to invalidate and rebuild its successor plan in
   /// the same operation. The backend still confirms the resulting settings.
-  final Future<void> Function(CrossfadeSettings)? applySettings;
-  final CrossfadeOperationAdmission? acceptOperation;
+  Future<void> Function(CrossfadeSettings)? get applySettings => _applySettings;
+  CrossfadeOperationAdmission? get acceptOperation => _acceptOperation;
+  Future<void> Function(CrossfadeSettings)? _applySettings;
+  CrossfadeOperationAdmission? _acceptOperation;
+  final RuntimeGraphLifecycle _lifecycle;
   final CrossfadeSettings _initialSettings;
   CrossfadeSettings _settings;
   CrossfadeSettings _requested;
@@ -40,6 +51,28 @@ final class CrossfadeController extends ChangeNotifier {
   bool _accepting = true;
   bool _disposed = false;
   String? _errorMessage;
+
+  /// Preparation initializes the backend directly without admitting a player
+  /// command. Activation installs the coordinator handoff for future edits.
+  /// Function objects must be retained by the host for an idempotent retry.
+  void installOperationHandlersForActivation({
+    required Future<void> Function(CrossfadeSettings) applySettings,
+    required CrossfadeOperationAdmission acceptOperation,
+  }) {
+    if (_lifecycle.phase != RuntimeGraphPhase.activating ||
+        !_accepting ||
+        _disposed ||
+        _closing != null ||
+        busy) {
+      throw StateError('交叉淡化操作只能在候选播放器激活时安装');
+    }
+    if ((_applySettings != null && _applySettings != applySettings) ||
+        (_acceptOperation != null && _acceptOperation != acceptOperation)) {
+      throw StateError('候选播放器已安装其他交叉淡化操作');
+    }
+    _applySettings = applySettings;
+    _acceptOperation = acceptOperation;
+  }
 
   CrossfadeSettings get settings => _settings;
   bool get supported => backend != null;
@@ -60,12 +93,21 @@ final class CrossfadeController extends ChangeNotifier {
 
   Future<void> initialize() {
     if (!_accepting) return Future.value();
+    if (_lifecycle.phase == RuntimeGraphPhase.retiring ||
+        _lifecycle.phase == RuntimeGraphPhase.retired) {
+      return Future.error(StateError('交叉淡化运行图正在关闭'));
+    }
     if (_started) return _initialization ?? _tail;
     _started = true;
-    return _initialization = _submit(_initialSettings, persist: false);
+    return _initialization = _lifecycle.isActive
+        ? _submit(_initialSettings, persist: false)
+        : _enqueue(_initialSettings, persist: false, backendOnly: true);
   }
 
   Future<void> update(CrossfadeSettings settings) {
+    if (!_lifecycle.isActive) {
+      return Future.error(StateError('交叉淡化操作尚未激活'));
+    }
     if (!_accepting) return Future.value();
     settings.validate();
     _started = true;
@@ -73,6 +115,9 @@ final class CrossfadeController extends ChangeNotifier {
   }
 
   Future<void> retry() {
+    if (!_lifecycle.isActive) {
+      return Future.error(StateError('交叉淡化操作尚未激活'));
+    }
     if (!_accepting) return Future.value();
     _started = true;
     return _submit(_requested, persist: true);
@@ -92,6 +137,7 @@ final class CrossfadeController extends ChangeNotifier {
     CrossfadeSettings target, {
     required bool persist,
     Future<void> Function(CrossfadeSettings)? apply,
+    bool backendOnly = false,
   }) {
     _requested = target;
     final targetBackend = backend;
@@ -105,9 +151,10 @@ final class CrossfadeController extends ChangeNotifier {
     final operation = _tail.then((_) async {
       if (generation != _generation) return;
       try {
-        await (apply ?? applySettings ?? targetBackend.setCrossfadeSettings)(
-          target,
-        );
+        final applyTarget = backendOnly
+            ? targetBackend.setCrossfadeSettings
+            : apply ?? applySettings ?? targetBackend.setCrossfadeSettings;
+        await applyTarget(target);
         if (targetBackend.crossfadeSettings != target) {
           throw StateError('Crossfade settings were not confirmed');
         }

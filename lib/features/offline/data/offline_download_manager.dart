@@ -81,10 +81,13 @@ class OfflineDownloadManager extends ChangeNotifier
   Future<void> _storageOperations = Future.value();
   Future<void> _pauseOperations = Future.value();
   Future<void> _systemOperations = Future.value();
+  Future<void>? _foregroundResuming;
+  _ForegroundExecutionRequest? _foregroundResumeRequest;
   Future<void>? _maintenanceDrain;
   final _sourceResolutions = <Future<void>>{};
   bool _executionPermitted;
   int _executionGeneration = 0;
+  int _executionHostGeneration = 0;
   final _pauseGenerations = <String, int>{};
   final _ownedMediaBytes = <String, int>{};
   int? _storageQuotaBytes;
@@ -1416,6 +1419,7 @@ class OfflineDownloadManager extends ChangeNotifier
   Future<void> suspendForSystem() {
     if (_closed) return Future.error(StateError('离线下载管理器已关闭'));
     _executionGeneration++;
+    _executionHostGeneration++;
     _executionPermitted = false;
     final admissions = _admissionOperations;
     final completions = _completionOperations;
@@ -1453,6 +1457,7 @@ class OfflineDownloadManager extends ChangeNotifier
     // This tail deliberately never joins _systemOperations: a prior host or
     // resume may be waiting for that tail while maintenance is draining it.
     _executionGeneration++;
+    _executionHostGeneration++;
     _executionPermitted = false;
     _markSystemInterrupted();
     unawaited(() async {
@@ -1695,6 +1700,129 @@ class OfflineDownloadManager extends ChangeNotifier
       _startWorker();
     });
   }
+
+  /// Activates a resident desktop host without borrowing an account's system
+  /// job permit. The host remains permitted across later logins; every queued
+  /// task still needs its own current account and durable authorization.
+  /// Paused/cancelled tasks and other accounts' interrupted intent are retained.
+  ///
+  /// Concurrent calls share one acknowledgement. A call after an account change
+  /// refreshes that attempt's requested authority before any worker is started.
+  /// A system/maintenance stop always rejects the old shared attempt; callers
+  /// must request a new permit after that stop and failed attempt have settled.
+  /// Failure retains this manager and requires an explicit retry; it never
+  /// creates another directory owner or changes a task's user intent.
+  Future<void> resumeForegroundExecution() {
+    try {
+      _checkOpen();
+      if (_maintenanceDrain != null) {
+        throw StateError('离线维护仍在排空，请等待完成后重试');
+      }
+      _foregroundResumeRequest = _currentForegroundExecutionRequest;
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final existing = _foregroundResuming;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    final operation = completion.future;
+    _foregroundResuming = operation;
+    final hostGeneration = _executionHostGeneration;
+    // Capture the preceding tail before registering this operation. Waiting on
+    // the newly combined tail from inside itself would deadlock a system stop.
+    final precedingSystem = _systemOperations;
+    _systemOperations = Future.wait([precedingSystem, operation])
+        .then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    unawaited(() async {
+      try {
+        await precedingSystem;
+        await _serializeAdmission(() async {
+          await initialize();
+          while (true) {
+            _checkOpen();
+            final request = _foregroundResumeRequest!;
+            if (hostGeneration != _executionHostGeneration ||
+                request != _currentForegroundExecutionRequest) {
+              throw StateError('前台下载执行许可已失效，请重试');
+            }
+            _queue.clear();
+            final resumable = <String>[];
+            final ordered = _entries.values.toList()
+              ..sort((a, b) => a.queueOrdinal.compareTo(b.queueOrdinal));
+            for (final entry in ordered) {
+              if (entry.status != OfflineDownloadStatus.queued ||
+                  !_scheduleEligible(entry)) {
+                continue;
+              }
+              final account = request.account;
+              final authorized =
+                  account != null &&
+                  account.isNotEmpty &&
+                  _admissionSessionMatches(
+                    account,
+                    request.epoch,
+                    request.authorizationGeneration,
+                  ) &&
+                  entry.accountId == account &&
+                  entry.authorizationGeneration ==
+                      request.authorizationGeneration;
+              _entries[entry.id] = entry.copyWith(
+                systemInterrupted: !authorized,
+              );
+              if (authorized) resumable.add(entry.id);
+            }
+            await _persist();
+            _checkOpen();
+            if (hostGeneration != _executionHostGeneration) {
+              throw StateError('前台下载执行许可已失效，请重试');
+            }
+            // A later explicit call can refresh the requested login while the
+            // manifest is writing. Rebuild before granting any execution. A
+            // stop without a newer explicit request remains a failed grant.
+            if (request != _foregroundResumeRequest) continue;
+            if (hostGeneration != _executionHostGeneration ||
+                request != _currentForegroundExecutionRequest) {
+              throw StateError('前台下载执行许可已失效，请重试');
+            }
+            _executionPermitSession = null;
+            _executionPermitTargets = null;
+            _executionPermitted = true;
+            _queue.addAll(resumable);
+            _notify();
+            if (request != _foregroundResumeRequest) continue;
+            _checkOpen();
+            if (hostGeneration != _executionHostGeneration ||
+                request != _currentForegroundExecutionRequest) {
+              throw StateError('前台下载执行许可已失效，请重试');
+            }
+            _startWorker();
+            return;
+          }
+        });
+        completion.complete();
+      } catch (_, stack) {
+        if (!_closed) {
+          _executionPermitted = false;
+          _markSystemInterrupted();
+          _notify();
+        }
+        completion.completeError(StateError('前台下载执行许可未能确认，请重试'), stack);
+      } finally {
+        if (identical(_foregroundResuming, operation)) {
+          _foregroundResuming = null;
+          _foregroundResumeRequest = null;
+        }
+      }
+    }());
+    return operation;
+  }
+
+  _ForegroundExecutionRequest get _currentForegroundExecutionRequest => (
+    generation: _executionGeneration,
+    account: _accountId(),
+    epoch: _sessionEpoch(),
+    authorizationGeneration: _authorizationGeneration?.call(),
+  );
 
   /// Admit a selection with linear-size preflight and one manifest commit.
   /// Invalid items fail independently; local, duplicate and already admitted
@@ -3406,6 +3534,11 @@ class OfflineDownloadManager extends ChangeNotifier
     _closed = true;
     _connectionState = OfflineConnectionState.closed;
     _errorMessage = null;
+    if (_foregroundResuming != null) {
+      _executionGeneration++;
+      _executionPermitted = false;
+      _markSystemInterrupted();
+    }
     _queue.clear();
     _active?.cancel();
     for (final entry in _entries.values.toList()) {
@@ -3429,6 +3562,7 @@ class OfflineDownloadManager extends ChangeNotifier
       }
       await _worker;
       await _admissionOperations;
+      await _systemOperations;
       await _completionOperations.catchError((Object _) {});
       await _catalog.catchError((Object _) {});
       await _storageOperations;
@@ -3462,6 +3596,13 @@ class OfflineDownloadManager extends ChangeNotifier
       error.osError?.errorCode == 2 ||
       (Platform.isWindows && error.osError?.errorCode == 3);
 }
+
+typedef _ForegroundExecutionRequest = ({
+  int generation,
+  String? account,
+  int epoch,
+  int? authorizationGeneration,
+});
 
 final class _BatchAdmission {
   const _BatchAdmission(this.entry, this.previous, {required this.repair});

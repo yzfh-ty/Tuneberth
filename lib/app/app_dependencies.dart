@@ -127,7 +127,6 @@ class AppDependencies {
     _downloadCommands = offlineDownloads == null
         ? null
         : AppDownloadCommands(downloads: offlineDownloads);
-    this.offlineDownloads = _downloadCommands;
     if (saveAccountAppId != null) {
       preferences?.delegateOpen115AppIdWrites(_accountCommands.saveAppId);
     }
@@ -138,6 +137,7 @@ class AppDependencies {
       picker: audioFilesPicker,
       androidOpen: audioFilesAndroidOpen,
       allowPlatformAudioOpen: _lifecycle.isActive,
+      lifecycle: _lifecycle,
     );
     libraryController.addListener(_refreshPlaybackMetadata);
     _authSessionEpoch = authSession.sessionEpoch;
@@ -162,9 +162,9 @@ class AppDependencies {
   final PlaybackCoordinator playbackCoordinator;
   late final AudioFileOpenController audioFiles;
   final AndroidSafLibrary? safLibrary;
-  late final OfflineDownloads? offlineDownloads;
-  final OfflineDownloads? _rawDownloads;
-  late final AppDownloadCommands? _downloadCommands;
+  OfflineDownloads? get offlineDownloads => _downloadCommands;
+  OfflineDownloads? _rawDownloads;
+  late AppDownloadCommands? _downloadCommands;
   final Future<void> Function()? _ensureOwnerMaintenance;
   final OfflineCatalogPublication? _offlineCatalogPublication;
   // Composition owns lifecycle. UI/facade consumers cannot close a shared
@@ -198,6 +198,48 @@ class AppDependencies {
   bool _externalProducersDrained = false;
   bool _maintenanceConnected = false;
   final _releasedResources = <String>{};
+
+  void _installDownloadsForActivation(OfflineDownloads downloads) {
+    if (_lifecycle.phase != RuntimeGraphPhase.activating ||
+        _disposal != null ||
+        (_rawDownloads != null && !identical(_rawDownloads, downloads))) {
+      throw StateError('候选播放器不能安装离线下载');
+    }
+    if (_rawDownloads != null) return;
+    _rawDownloads = downloads;
+    _downloadCommands = AppDownloadCommands(downloads: downloads);
+    playbackCoordinator.installOfflineDownloadsForActivation(downloads);
+  }
+
+  void _startRestoredGraphBackgroundWork() {
+    final manager = _rawDownloads;
+    if (manager is OfflineDownloadManager) {
+      unawaited(
+        manager.resumeForegroundExecution().catchError((Object _) {
+          debugPrint('离线执行许可未能恢复，可在下载页面重试');
+        }),
+      );
+    }
+    if (authSession.isConnected) {
+      unawaited(
+        libraryController.enrichCloudMetadata().catchError((Object _) {
+          debugPrint('云端音乐信息未能刷新，可在曲库中重试');
+        }),
+      );
+    }
+    if (_rawAuthSession is! AuthSession) return;
+    unawaited(() async {
+      try {
+        await authSession.restore();
+        final manager = _rawDownloads;
+        if (_lifecycle.isActive && manager is OfflineDownloadManager) {
+          await manager.resumeForegroundExecution();
+        }
+      } catch (_) {
+        debugPrint('115 登录或离线执行状态未能恢复，可在设置中重试');
+      }
+    }());
+  }
 
   void _beginExternalRetirement() {
     _accountCommands.beginRetirement();
@@ -235,7 +277,7 @@ class AppDependencies {
             drainInteractiveForRetirement(),
             _accountCommands.drainAccepted(),
             _gatewayCommands.drainAccepted(),
-            if (_downloadCommands != null) _downloadCommands.drainAccepted(),
+            if (_downloadCommands != null) _downloadCommands!.drainAccepted(),
             if (offlineDirectory != null)
               offlineDirectory!.drainForRetirement(),
           ]);
@@ -441,6 +483,13 @@ class AppDependencies {
         snapshot: built.preparation!,
         session: built.session,
         onClosed: () => residence.release(),
+        activate: built.activate!,
+        onActivated: built.dependencies._startRestoredGraphBackgroundWork,
+        closeDependencies: built.closeCandidate!,
+        transferOwnership: () {
+          residence.transferRetirement(built.dependencies.dispose);
+          built.dependencies._processResidence = residence;
+        },
       );
       residence = built.construction!.completeRetained(candidate.close);
       return candidate;
@@ -515,7 +564,14 @@ class AppDependencies {
         androidOwner = AndroidUiOwner(
           initialAppId: preferences.open115AppId,
           reloadCatalog: (minimumRevision) =>
-              libraryController.reloadCatalog(minimumRevision: minimumRevision),
+              lifecycle.phase == RuntimeGraphPhase.activating
+              ? libraryController.reloadCatalogForActivation(
+                  minimumRevision: minimumRevision,
+                  readCatalog: database.getCatalogSnapshot,
+                )
+              : libraryController.reloadCatalog(
+                  minimumRevision: minimumRevision,
+                ),
         );
         cleanup.owner = androidOwner.close;
         client = null;
@@ -602,10 +658,16 @@ class AppDependencies {
             )
           : null;
       var offlineRollbackUnconfirmed = false;
+      OfflineDownloadManager? desktopDownloads;
       Future<OfflineDownloadManager> openOfflineManager(
         Directory directory, [
         OfflineDirectoryLease? lease,
       ]) async {
+        if (offlineRollbackUnconfirmed) {
+          // A migration may try its source fallback after a target factory
+          // throws. That is not permission to overwrite an uncertain owner.
+          throw StateError('离线下载初始化资源尚未确认释放');
+        }
         final manager = OfflineDownloadManager(
           directory: directory,
           directoryLease: lease,
@@ -627,7 +689,9 @@ class AppDependencies {
             );
           },
           onCompletedTracksChanged: publication!.publish,
+          executionPermitted: !prepared,
         );
+        if (prepared) desktopDownloads = manager;
         // Retain even a partially initialized manager until its exact release
         // confirms. A failed close cannot become an unavailable/null fallback.
         cleanup.downloads = manager.close;
@@ -646,7 +710,6 @@ class AppDependencies {
       }
 
       final OfflineDownloads? offlineDownloads;
-      OfflineDownloadManager? desktopDownloads;
       if (androidOwner != null) {
         // The UI owns a separate SQLite connection and only reloads commits
         // acknowledged by the headless owner; it never replays its projection.
@@ -786,6 +849,7 @@ class AppDependencies {
             : (operation) => playbackCoordinator.withAcceptedContinuation(
                 (playback) => operation(playback.setCrossfadeSettings),
               ),
+        lifecycle: lifecycle,
       );
       cleanup.crossfade = crossfade.close;
       await crossfade.initialize();
@@ -807,6 +871,22 @@ class AppDependencies {
         playbackCoordinator: playbackCoordinator,
         safLibrary: safLibrary,
         offlineDownloads: offlineDownloads,
+        closeOfflineDownloads: prepared && androidOwner == null
+            ? () async => desktopDownloads?.close()
+            : null,
+        onOfflineSessionChanged: prepared && androidOwner == null
+            ? () {
+                final manager = desktopDownloads;
+                manager?.cancelForSessionChange();
+                if (manager != null) {
+                  unawaited(
+                    manager.resumeForegroundExecution().catchError((Object _) {
+                      debugPrint('离线执行许可未能刷新，可在下载页面重试');
+                    }),
+                  );
+                }
+              }
+            : null,
         offlineCatalogPublication: publication,
         saveAccountAppId: androidOwner?.account.saveAppId,
         ensureOwnerMaintenance: androidOwner == null
@@ -871,6 +951,148 @@ class AppDependencies {
         }
       }
 
+      Future<void> Function()? activate;
+      Future<void> Function()? closeCandidate;
+      if (prepared) {
+        var releaseAttempted = false;
+        var released = false;
+        var downloadsInstalled = androidOwner != null;
+        var downloadsInitializationFailed = false;
+        var inboxInstalled = false;
+        final applyCrossfade = playbackCoordinator.setCrossfadeSettings;
+        Future<void> acceptCrossfade(
+          Future<void> Function(Future<void> Function(CrossfadeSettings))
+          operation,
+        ) => playbackCoordinator.withAcceptedContinuation(
+          (playback) => operation(playback.setCrossfadeSettings),
+        );
+        activate = () async {
+          if (!released) {
+            if (!releaseAttempted) {
+              // Final preparation confirmation precedes the first release. A
+              // lost release ACK must retry that exact release, not require a
+              // lease which may already have been durably removed.
+              await preferences.withExportSnapshot((settings) async {
+                final confirmed = await database.captureGraphPreparation(
+                  maintenanceLease,
+                );
+                if (confirmed.catalog.revision !=
+                        preparation!.catalog.revision ||
+                    confirmed.local.revision != preparation!.local.revision ||
+                    BackupArchiveCodec.encodePreferences(settings) !=
+                        preparedPreferences) {
+                  throw const BackupRestoreException(
+                    '恢复数据已变化，请重新准备播放器',
+                    stale: true,
+                  );
+                }
+              });
+              releaseAttempted = true;
+            }
+            if (androidOwner == null) {
+              final status = await database.releaseBackupRestoreMaintenance(
+                maintenanceLease,
+              );
+              if (status.blocked) {
+                throw const BackupRestoreException('恢复维护释放尚未确认');
+              }
+            } else {
+              final owner = await process.ensureOwnerMaintenance();
+              final status = await owner.release(maintenanceLease);
+              if (status.recoveryRequired ||
+                  status.persistentBlocked ||
+                  owner.releaseNeedsConfirmation) {
+                throw const BackupRestoreException('Android 恢复维护释放尚未确认');
+              }
+            }
+            released = true;
+          }
+          await database.confirmPreparedGraphMaintenanceReleased(
+            maintenanceLease,
+          );
+          await libraryController.initializeForActivation(
+            readCatalog: database.getCatalogSnapshot,
+          );
+          if (androidOwner != null) {
+            await androidOwner.initializeForActivation(
+              expectedBootId: maintenanceLease.bootId,
+            );
+          } else if (!downloadsInstalled) {
+            // A failed acquisition retains its exact manager until close is
+            // confirmed. Retrying cannot create a competing directory owner.
+            if (downloadsInitializationFailed) {
+              await desktopDownloads?.close();
+              desktopDownloads = null;
+              offlineRollbackUnconfirmed = false;
+              downloadsInitializationFailed = false;
+            }
+            try {
+              desktopDownloads = offlineDirectory == null
+                  ? await openOfflineManager(defaultOfflineDirectory)
+                  : await offlineDirectory
+                        .openAtStartup<OfflineDownloadManager>(
+                          hasExistingOfflineTracks:
+                              (await database.getTracksBySource(
+                                MusicSourceType.offline,
+                              )).isNotEmpty,
+                          reconcileCatalog: publication!.publish,
+                          openManager: (directory, lease) =>
+                              openOfflineManager(directory, lease),
+                        );
+            } catch (_) {
+              downloadsInitializationFailed = true;
+              rethrow;
+            }
+            deps._installDownloadsForActivation(desktopDownloads!);
+            downloadsInstalled = true;
+          }
+          await libraryController.reloadCatalogForActivation(
+            minimumRevision: await database.getCatalogRevision(),
+            readCatalog: database.getCatalogSnapshot,
+          );
+          // Registration is deferred until maintenance is positively released.
+          // It supplies identity hints, never authorization or a media load.
+          for (final track in libraryController.rawTracks) {
+            if (track.isCloud) gateway.registerKnownTrack(track);
+          }
+          playbackCoordinator.refreshPreparedCatalogForActivation(
+            libraryController.rawTracks,
+          );
+          crossfade.installOperationHandlersForActivation(
+            applySettings: applyCrossfade,
+            acceptOperation: acceptCrossfade,
+          );
+          if (!inboxInstalled) {
+            final inbox = process.acquireAndroidAudioOpen();
+            if (inbox != null) {
+              deps.audioFiles.installAndroidOpenForActivation(inbox);
+            }
+            inboxInstalled = true;
+          }
+          await mediaSession.activate();
+          await playbackCoordinator.publishActivationSnapshot();
+          await database.confirmPreparedGraphMaintenanceReleased(
+            maintenanceLease,
+          );
+        };
+        closeCandidate = () async {
+          // Unpublished downloads never receive execution permission. Their
+          // initialization can nevertheless own real manifest/catalog writes;
+          // first stop that exact producer, then settle its independent lane.
+          // A historical catalog ACK failure does not represent a live writer
+          // after the manager closed. A later graph reconciles durable files.
+          if (!deps._downloadsClosed) {
+            await desktopDownloads?.close();
+            deps._downloadsClosed = true;
+          }
+          try {
+            await publication?.sealAndDrain();
+          } catch (_) {
+            debugPrint('候选离线曲库发布未能确认，已等待写入结束');
+          }
+          await deps._startDisposal(strict: true);
+        };
+      }
       if (!prepared) {
         deps._processResidence = construction.completeRetained(deps.dispose);
       }
@@ -879,6 +1101,8 @@ class AppDependencies {
         preparation,
         preparedSession,
         prepared ? construction : null,
+        activate,
+        closeCandidate,
       );
     } catch (_) {
       try {
@@ -1065,7 +1289,7 @@ class AppDependencies {
           _settleForShutdown(_accountCommands.drainAccepted),
           _settleForShutdown(_gatewayCommands.drainAccepted),
           if (_downloadCommands != null)
-            _settleForShutdown(_downloadCommands.drainAccepted),
+            _settleForShutdown(_downloadCommands!.drainAccepted),
         ]);
       });
       // Every admitted external command has now completed its projection
@@ -1181,12 +1405,16 @@ final class _BuiltAppGraph {
     this.preparation,
     this.session,
     this.construction,
+    this.activate,
+    this.closeCandidate,
   );
 
   final AppDependencies dependencies;
   final MusicDatabasePreparationSnapshot? preparation;
   final PlaybackSessionSnapshot? session;
   final AppGraphConstruction? construction;
+  final Future<void> Function()? activate;
+  final Future<void> Function()? closeCandidate;
 }
 
 /// Owns native per-deck resources. A second player never shares a transport

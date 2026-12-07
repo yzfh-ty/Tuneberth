@@ -40,10 +40,11 @@ final class AndroidUiOwner {
   final OwnerGatewayFacade gateway;
   final OfflineOwnerDownloads downloads;
   Future<void>? _initialization;
+  Future<void>? _activationInitialization;
   Future<void>? _closing;
 
   Future<void> initialize() {
-    if (_closing != null) {
+    if (_closing != null || _activationInitialization != null) {
       return Future.error(const OwnerUnavailableException());
     }
     // Keep subscriptions/facades, but let a later explicit initialization retry
@@ -80,10 +81,55 @@ final class AndroidUiOwner {
     }
   }
 
+  /// Strict ordinary-facade startup after the process maintenance connection
+  /// has confirmed its exact release ACK. Status cannot establish ownership of
+  /// a release attempt, so composition must retain that separate confirmation.
+  /// This never refreshes/releases maintenance or replaces this UI connection.
+  Future<void> initializeForActivation({String? expectedBootId}) {
+    if (_closing != null || _initialization != null) {
+      return Future.error(const OwnerUnavailableException());
+    }
+    final existing = _activationInitialization;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _activationInitialization = completion.future;
+    completion.future.ignore();
+    unawaited(() async {
+      try {
+        final maintenance = OwnerMaintenanceClient(rpc: client);
+        Future<void> confirmOpen() async {
+          if (_closing != null) throw const OwnerUnavailableException();
+          final status = await maintenance.status();
+          if (_closing != null ||
+              status.recoveryRequired ||
+              status.persistentBlocked ||
+              (expectedBootId != null && client.bootId != expectedBootId)) {
+            throw const OwnerUnavailableException();
+          }
+        }
+
+        await confirmOpen();
+        await account.initialize();
+        await confirmOpen();
+        await downloads.refresh();
+        await confirmOpen();
+        completion.complete();
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        if (identical(_activationInitialization, completion.future)) {
+          _activationInitialization = null;
+        }
+      }
+    }());
+    return completion.future;
+  }
+
   /// Called only after the library, player, HTTP and SAF consumers have drained.
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
+    await _activationInitialization?.catchError((Object _) {});
     try {
       await downloads.detach();
     } finally {

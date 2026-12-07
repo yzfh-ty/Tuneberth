@@ -85,6 +85,7 @@ class LibraryController extends ChangeNotifier {
   final AppPreferences? _preferences;
   final RuntimeGraphLifecycle _lifecycle;
   bool _preparedSnapshotHydrated = false;
+  Future<void>? _activationInitialization;
   bool _retiring = false;
   Future<void>? _retirementDrain;
 
@@ -372,6 +373,113 @@ class LibraryController extends ChangeNotifier {
       }
       if (published) notifyListeners();
     });
+  }
+
+  void _requireActivation() {
+    if (_lifecycle.phase != RuntimeGraphPhase.activating ||
+        !_preparedSnapshotHydrated ||
+        _retiring ||
+        _disposed) {
+      throw StateError('曲库只能在候选运行图激活期间接入');
+    }
+  }
+
+  /// A host-only projection acknowledgement after exact maintenance release.
+  /// The injected reader is a pure database snapshot, unlike the repository's
+  /// ordinary load path which also registers cloud identities with the Owner.
+  /// Public library commands remain unavailable throughout this operation.
+  Future<void> reloadCatalogForActivation({
+    required int minimumRevision,
+    required Future<LibraryCatalogSnapshot> Function() readCatalog,
+  }) {
+    _requireActivation();
+    if (minimumRevision < 0) {
+      return Future.error(ArgumentError.value(minimumRevision));
+    }
+    return _trackLocalTask(() async {
+      _requireActivation();
+      final snapshot = await readCatalog();
+      _requireActivation();
+      if (snapshot.revision < minimumRevision || snapshot.revision < 0) {
+        throw const LibraryCatalogUnavailableException();
+      }
+      // Concurrent Owner acknowledgements can finish in reverse order. A
+      // newer installed projection confirms an older minimum without rollback.
+      if (snapshot.revision >= _catalogRevision) {
+        _rawTracks = snapshot.tracks;
+        _catalogRevision = snapshot.revision;
+        _tracksRevision++;
+        _favoriteIds = snapshot.favoriteIds;
+        _favoritesRevision++;
+        _playlists = snapshot.playlists;
+        _recomputeVisibleTracks();
+        notifyListeners();
+      }
+      if (_catalogRevision < minimumRevision) {
+        throw const LibraryCatalogUnavailableException();
+      }
+    });
+  }
+
+  /// Strict deferred roots/mirror initialization for an unpublished candidate.
+  /// Failure keeps ordinary commands closed and permits an explicit retry on
+  /// this same controller. No scan, metadata worker or cloud registration runs.
+  Future<void> initializeForActivation({
+    required Future<LibraryCatalogSnapshot> Function() readCatalog,
+  }) {
+    _requireActivation();
+    final existing = _activationInitialization;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _activationInitialization = completion.future;
+    completion.future.ignore();
+    unawaited(
+      _trackLocalTask(() async {
+        _requireActivation();
+        final repo = _repository;
+        if (repo == null) throw const LibraryCatalogUnavailableException();
+        _isLoading = true;
+        notifyListeners();
+        try {
+          _requireActivation();
+          final roots = await repo.initializeLocalSources(_initialLocalFolders);
+          _requireActivation();
+          final prefs = _preferences;
+          if (prefs != null) {
+            // Reload first: an earlier lost ACK may have committed its mirror.
+            // Confirm before deciding whether another assignment is needed.
+            await prefs.withExportSnapshot((_) async {});
+            _requireActivation();
+            if (!listEquals(prefs.localFolders, roots)) {
+              await prefs.setLocalFolders(roots);
+              _requireActivation();
+            }
+          }
+          _localFolders = List<String>.of(roots);
+          await reloadCatalogForActivation(
+            minimumRevision: _catalogRevision,
+            readCatalog: readCatalog,
+          );
+          _requireActivation();
+          // Normal post-publication initialization need not replay bootstrap.
+          _localSourceRestoration = Future.value();
+          _initialization = Future.value();
+          _errorMessage = null;
+        } finally {
+          _isLoading = false;
+          notifyListeners();
+        }
+      }).then(
+        completion.complete,
+        onError: (Object error, StackTrace stack) {
+          if (identical(_activationInitialization, completion.future)) {
+            _activationInitialization = null;
+          }
+          completion.completeError(error, stack);
+        },
+      ),
+    );
+    return completion.future;
   }
 
   List<MusicTrack> tracksForPlaylist(MusicPlaylist playlist) {
