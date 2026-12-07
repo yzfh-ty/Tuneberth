@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/backup/backup_restore_identity.dart';
 import '../../../core/lifecycle/runtime_graph_lifecycle.dart';
 import '../../../core/network/cloud115_gateway.dart';
 import '../../../core/storage/app_preferences.dart';
@@ -193,14 +194,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   /// host recovery decision rather than silently losing their provenance.
   void refreshPreparedCatalogForActivation(List<MusicTrack> tracks) {
     _requirePreparedActivation();
-    final byId = <String, MusicTrack>{};
-    for (final track in tracks) {
-      if (track.isTemporary) continue;
-      if (byId.containsKey(track.id)) {
-        throw StateError('候选播放器曲库包含重复身份');
-      }
-      byId[track.id] = track;
-    }
+    final byId = _sessionTrackCatalog(tracks, _restoredTrackReferences);
     final refreshed = <MusicTrack>[];
     for (final track in _queue) {
       final replacement = byId[track.id];
@@ -265,6 +259,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       Map<Object, ({MusicTrack track, int generation})>.identity();
 
   List<MusicTrack> _queue = const [];
+  Map<String, RestoredTrackReference> _restoredTrackReferences = const {};
   int _queueIndex = -1;
   PlaybackState _state = const PlaybackState(status: PlaybackStatus.idle);
   PlaybackFailure? _playbackFailure;
@@ -1107,12 +1102,19 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   /// Restores a paused selection without opening a file, networking or autoplay.
-  Future<void> restoreSession({List<MusicTrack>? availableTracks}) {
+  Future<void> restoreSession({
+    List<MusicTrack>? availableTracks,
+    Map<String, RestoredTrackReference> trackReferences = const {},
+  }) {
     final snapshot = availableTracks == null
         ? null
         : List<MusicTrack>.of(availableTracks);
+    final references = Map<String, RestoredTrackReference>.of(trackReferences);
     return _runSelectionCommand(
-      () => _restoreSessionCommand(availableTracks: snapshot),
+      () => _restoreSessionCommand(
+        availableTracks: snapshot,
+        trackReferences: references,
+      ),
     );
   }
 
@@ -1123,6 +1125,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> hydratePreparedSession({
     required PlaybackSessionSnapshot? snapshot,
     required List<MusicTrack> tracks,
+    Map<String, RestoredTrackReference> trackReferences = const {},
   }) async {
     if (!_lifecycle.isPrepared ||
         _disposed ||
@@ -1131,25 +1134,26 @@ class PlaybackCoordinator extends ChangeNotifier {
         _queue.isNotEmpty) {
       throw StateError('播放会话只能在候选运行图准备时恢复一次');
     }
+    final references = Map<String, RestoredTrackReference>.of(trackReferences);
+    final byId = _sessionTrackCatalog(List<MusicTrack>.of(tracks), references);
+    final validated = snapshot == null
+        ? null
+        : PlaybackSessionSnapshot.tryDecode(snapshot.encode());
+    if (snapshot != null && validated == null) {
+      throw StateError('待恢复的播放会话无效');
+    }
+    if (validated != null &&
+        validated.queueIds.any((id) => !byId.containsKey(id))) {
+      throw StateError('待恢复会话包含缺失曲目，需先保留其来源再继续恢复');
+    }
     // Reserve before awaiting native settings, including synchronous reentry.
     _preparedHydrated = true;
     await _initialEngineConfig;
     if (!_lifecycle.isPrepared || _disposed || _closeRequested) {
       throw StateError('播放会话候选准备已结束');
     }
-    if (snapshot == null) return;
-    final validated = PlaybackSessionSnapshot.tryDecode(snapshot.encode());
-    if (validated == null) throw StateError('待恢复的播放会话无效');
-    final byId = <String, MusicTrack>{};
-    for (final track in tracks) {
-      if (!track.isTemporary && byId.containsKey(track.id)) {
-        throw StateError('待恢复曲库包含重复身份');
-      }
-      if (!track.isTemporary) byId[track.id] = track;
-    }
-    if (validated.queueIds.any((id) => !byId.containsKey(id))) {
-      throw StateError('待恢复会话包含缺失曲目，需先保留其来源再继续恢复');
-    }
+    _restoredTrackReferences = references;
+    if (validated == null) return;
     _queue = [for (final id in validated.queueIds) byId[id]!];
     _queueIndex = validated.currentIndex;
     _selectionNeedsLoad = true;
@@ -1183,20 +1187,19 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   Future<void> _restoreSessionCommand({
     List<MusicTrack>? availableTracks,
+    required Map<String, RestoredTrackReference> trackReferences,
   }) async {
     final snapshot = _preferences?.playbackSession;
     if (snapshot == null || _disposed || _queue.isNotEmpty) return;
     final generation = _requestGeneration;
     final tracks = availableTracks ?? await _repository?.loadAllRawTracks();
     if (tracks == null || _disposed || generation != _requestGeneration) return;
-    final byId = {
-      for (final track in tracks)
-        if (!track.isTemporary) track.id: track,
-    };
+    final byId = _sessionTrackCatalog(tracks, trackReferences);
     final retainedIndices = [
       for (var index = 0; index < snapshot.queueIds.length; index++)
         if (byId.containsKey(snapshot.queueIds[index])) index,
     ];
+    _restoredTrackReferences = trackReferences;
     _queue = [
       for (final index in retainedIndices) byId[snapshot.queueIds[index]]!,
     ];
@@ -1251,6 +1254,59 @@ class PlaybackCoordinator extends ChangeNotifier {
     await _publishMediaQueue(track: track);
     await _persistSession();
     if (!_disposed) notifyListeners();
+  }
+
+  /// Resolves logical identities without opening their media sources. A
+  /// persistent reference can supply an in-memory missing-row projection, but
+  /// can never bless an unrelated playable row with the same destination ID.
+  static Map<String, MusicTrack> _sessionTrackCatalog(
+    List<MusicTrack> tracks,
+    Map<String, RestoredTrackReference> references,
+  ) {
+    for (final entry in references.entries) {
+      entry.value.validate();
+      if (entry.key != entry.value.mappedId) {
+        throw const FormatException('恢复歌曲引用的目标身份不一致');
+      }
+    }
+    final byId = <String, MusicTrack>{};
+    for (final track in tracks) {
+      if (track.isTemporary) continue;
+      if (byId.containsKey(track.id)) {
+        throw StateError('待恢复曲库包含重复身份');
+      }
+      byId[track.id] = track;
+    }
+    for (final entry in references.entries) {
+      final reference = entry.value;
+      final track = byId[entry.key];
+      if (track == null) {
+        byId[entry.key] = MusicTrack(
+          id: entry.key,
+          sourceId: '',
+          sourceType: MusicSourceType.unresolved,
+          title: '来源缺失',
+          restoredFrom: reference.knownOrigin,
+        );
+        continue;
+      }
+      final origin = track.restoredFrom;
+      if (track.sourceType != MusicSourceType.unresolved ||
+          origin == null ||
+          track.localIdentityPinned) {
+        throw const FormatException('恢复歌曲引用与已有曲目冲突');
+      }
+      // mergedWith checks namespace, original identity and known source type;
+      // a later pinned-identity hint is additional knowledge, not a conflict.
+      reference.mergedWith(
+        RestoredTrackReference(
+          libraryId: origin.libraryId,
+          trackId: origin.trackId,
+          knownOrigin: origin,
+        ),
+      );
+    }
+    return byId;
   }
 
   Future<void> _persistSession({
@@ -1354,9 +1410,9 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   void _updateLibraryTracksCommand(List<MusicTrack> tracks) {
     if (_disposed || _queue.isEmpty) return;
-    final byId = {
-      for (final track in tracks) track.id: _currentLocalSource(track),
-    };
+    final byId = _sessionTrackCatalog([
+      for (final track in tracks) _currentLocalSource(track),
+    ], _restoredTrackReferences);
     final sourceChanged = _queue.any((track) {
       final replacement = byId[track.id];
       return replacement != null && !_sameSourceVersion(track, replacement);

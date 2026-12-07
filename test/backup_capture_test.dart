@@ -5,10 +5,13 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:tuneberth/core/backup/backup_export_service.dart';
+import 'package:tuneberth/core/backup/backup_archive.dart';
+import 'package:tuneberth/core/backup/backup_restore_identity.dart';
 import 'package:tuneberth/core/storage/app_preferences.dart';
 import 'package:tuneberth/core/storage/music_database.dart';
 import 'package:tuneberth/core/storage/music_database_restore.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
+import 'package:tuneberth/features/playback/domain/playback_session_snapshot.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -103,6 +106,7 @@ void main() {
         'backup_restore_receipt',
         'backup_playlist_origin',
         'restored_identity_reservation',
+        'restored_track_reference',
       ]) {
         await old.execute('DROP TABLE $table');
       }
@@ -126,7 +130,7 @@ void main() {
       expect(await (await open()).getBackupLibraryId(), id);
       expect(
         (await (await raw()).rawQuery('PRAGMA user_version')).single.values,
-        [7],
+        [8],
       );
     },
   );
@@ -137,6 +141,58 @@ void main() {
     await sql.delete('backup_origin');
     await expectLater(db.getBackupLibraryId(), throwsStateError);
     expect(await sql.query('backup_origin'), isEmpty);
+  });
+
+  test('capture adds unknown references for trackless settings without writing SQLite', () async {
+    final db = await open();
+    final preferences = await AppPreferences.load();
+    await preferences.setPlaybackSession(
+      PlaybackSessionSnapshot(
+        queueIds: ['missing:a', 'missing:b', 'missing:a'],
+        currentIndex: 2,
+        position: const Duration(microseconds: 1234567),
+        nextUpIds: ['missing:b'],
+        shuffle: PlaybackShuffleSnapshot(
+          historyIds: ['missing:a', 'missing:b', 'missing:a'],
+          cursor: 2,
+          remainingIds: ['missing:b'],
+        ),
+      ),
+    );
+    await preferences.setLyricOffset(
+      'missing:offset',
+      const Duration(milliseconds: 123),
+    );
+    final before = await db.getBackupSnapshot();
+    final captured = await BackupExportService(
+      database: db,
+      preferences: preferences,
+    ).capture();
+    expect(captured.database.tracks, isEmpty);
+    expect(captured.database.trackReferences.keys.toSet(), {
+      'missing:a',
+      'missing:b',
+      'missing:offset',
+    });
+    for (final entry in captured.database.trackReferences.entries) {
+      expect(
+        entry.value,
+        RestoredTrackReference(
+          libraryId: captured.sourceLibraryId,
+          trackId: entry.key,
+        ),
+      );
+      expect(entry.value.knownOrigin, isNull);
+    }
+    const codec = BackupArchiveCodec();
+    expect(
+      codec.decode(codec.encode(captured)).database.trackReferences,
+      captured.database.trackReferences,
+    );
+    final after = await db.getBackupSnapshot();
+    expect(after.catalogRevision, before.catalogRevision);
+    expect(after.localRevision, before.localRevision);
+    expect(after.trackReferences, isEmpty);
   });
 
   test('corrupt origin fails without exposing its raw stored value', () async {

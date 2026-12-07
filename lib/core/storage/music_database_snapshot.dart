@@ -1,4 +1,5 @@
 import '../../features/library/domain/music_track.dart';
+import '../backup/backup_restore_identity.dart';
 
 /// One transaction-consistent, immutable copy of user data stored in SQLite.
 ///
@@ -23,6 +24,7 @@ final class MusicDatabaseBackupSnapshot {
     Iterable<RestoredTrackOrigin> restoredIdentityReservations = const [],
     Iterable<BackupPlaylistOriginTombstone> restoredPlaylistTombstones =
         const [],
+    Map<String, RestoredTrackReference> trackReferences = const {},
   }) : tracks = List.unmodifiable(tracks),
        favorites = List.unmodifiable(favorites),
        playlists = List.unmodifiable(playlists),
@@ -35,7 +37,8 @@ final class MusicDatabaseBackupSnapshot {
        ),
        restoredPlaylistTombstones = List.unmodifiable(
          restoredPlaylistTombstones,
-       );
+       ),
+       trackReferences = Map.unmodifiable(trackReferences);
 
   final int catalogRevision;
   final int localRevision;
@@ -62,6 +65,10 @@ final class MusicDatabaseBackupSnapshot {
   /// reserving another library's raw ID in this device's local scanner.
   final List<RestoredTrackOrigin> restoredIdentityReservations;
   final List<BackupPlaylistOriginTombstone> restoredPlaylistTombstones;
+
+  /// Keys are identities used inside this snapshot's settings. Database
+  /// captures use canonical mapped IDs; imported archives may use raw IDs.
+  final Map<String, RestoredTrackReference> trackReferences;
 }
 
 final class BackupPlaylistOriginTombstone {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -607,6 +608,8 @@ void main() {
     'rebackup keeps original identity instead of nesting restore IDs',
     () async {
       await service.apply(await service.preview(_archive()));
+      final originalSession =
+          (await preferences.exportSnapshot()).playbackSession!;
       final exported = await BackupExportService(
         database: database,
         preferences: preferences,
@@ -627,6 +630,128 @@ void main() {
         tracks.every((row) => row.track.restoredFrom!.libraryId == _origin),
         isTrue,
       );
+      final missingId = backupRestoredTrackId(_origin, 'deleted:old');
+      final references =
+          (await destination.getBackupSnapshot()).trackReferences;
+      expect(
+        references[missingId],
+        const RestoredTrackReference(
+          libraryId: _origin,
+          trackId: 'deleted:old',
+        ),
+      );
+      final restored = (await preferences.exportSnapshot()).playbackSession!;
+      expect(restored.encode(), originalSession.encode());
+      expect(
+        preferences.lyricOffsetFor(missingId),
+        const Duration(milliseconds: -250),
+      );
+      final reexported = await BackupExportService(
+        database: destination,
+        preferences: preferences,
+      ).capture();
+      expect(
+        reexported.database.trackReferences[missingId],
+        references[missingId],
+      );
+      final codec = const BackupArchiveCodec();
+      expect(
+        codec
+            .decode(codec.encode(reexported))
+            .database
+            .trackReferences[missingId],
+        references[missingId],
+      );
+    },
+  );
+
+  test(
+    'v2 completed receipt stays a no-op after the archive format upgrade',
+    () async {
+      const codec = BackupArchiveCodec();
+      final archive = _archive();
+      final legacyDigest = sha256
+          .convert(codec.previousVersionBytes(archive)!)
+          .toString();
+      final before = await database.getBackupSnapshot();
+      final lease = await database.acquireBackupRestoreMaintenance(
+        bootId: 'legacy',
+        connectionId: 'legacy',
+        nonce: 'legacy',
+      );
+      await database.commitBackupRestore(
+        BackupRestoreDatabaseRequest(
+          archiveDigest: legacyDigest,
+          sourceLibraryId: archive.sourceLibraryId,
+          incoming: archive.database,
+          expectedCatalogRevision: before.catalogRevision,
+          expectedLocalRevision: before.localRevision,
+          preferencesPayload: BackupArchiveCodec.encodePreferences(
+            await preferences.exportSnapshot(),
+          ),
+          maintenanceLease: lease,
+        ),
+      );
+      await database.completeBackupRestore(
+        legacyDigest,
+        maintenanceLease: lease,
+      );
+      await database.releaseBackupRestoreMaintenance(lease);
+      await preferences.setVolume(0.77);
+      store.writes.clear();
+      final preview = await service.preview(
+        codec.decode(codec.previousVersionBytes(archive)!),
+      );
+      expect(preview.archiveDigest, legacyDigest);
+      expect(preview.alreadyApplied, isTrue);
+      await service.apply(preview);
+      expect((await preferences.exportSnapshot()).volume, 0.77);
+      expect(store.writes, isEmpty);
+      expect((await database.getBackupSnapshot()).tracks, hasLength(2));
+    },
+  );
+
+  test(
+    'v2 pending receipt resumes its exact preference journal after upgrade',
+    () async {
+      const codec = BackupArchiveCodec();
+      final archive = _archive();
+      final legacyDigest = sha256
+          .convert(codec.previousVersionBytes(archive)!)
+          .toString();
+      final before = await database.getBackupSnapshot();
+      final lease = await database.acquireBackupRestoreMaintenance(
+        bootId: 'legacy-pending',
+        connectionId: 'legacy-pending',
+        nonce: 'legacy-pending',
+      );
+      final target = _settings(offsets: const {}, includeSession: false);
+      await database.commitBackupRestore(
+        BackupRestoreDatabaseRequest(
+          archiveDigest: legacyDigest,
+          sourceLibraryId: archive.sourceLibraryId,
+          incoming: archive.database,
+          expectedCatalogRevision: before.catalogRevision,
+          expectedLocalRevision: before.localRevision,
+          preferencesPayload: BackupArchiveCodec.encodePreferences(target),
+          maintenanceLease: lease,
+        ),
+      );
+      await database.releaseBackupRestoreMaintenance(lease);
+      await preferences.setVolume(0.77);
+      final preview = await service.preview(
+        codec.decode(codec.previousVersionBytes(archive)!),
+      );
+      expect(preview.archiveDigest, legacyDigest);
+      expect(preview.alreadyApplied, isFalse);
+      await service.apply(preview);
+      final restored = await preferences.exportSnapshot();
+      expect(
+        BackupArchiveCodec.encodePreferences(restored),
+        BackupArchiveCodec.encodePreferences(target),
+      );
+      expect((await database.getBackupSnapshot()).tracks, hasLength(2));
+      expect(await database.getPendingBackupRestore(), isNull);
     },
   );
 

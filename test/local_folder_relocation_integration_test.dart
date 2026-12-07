@@ -239,7 +239,7 @@ void main() {
       options: OpenDatabaseOptions(singleInstance: false),
     );
     try {
-      expect(await inspected.getVersion(), 7);
+      expect(await inspected.getVersion(), 8);
       expect(await inspected.rawQuery('PRAGMA foreign_key_check'), isEmpty);
     } finally {
       await inspected.close();

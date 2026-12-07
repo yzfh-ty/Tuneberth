@@ -1,16 +1,33 @@
 import 'music_database_snapshot.dart';
 import '../../features/library/domain/library_catalog_snapshot.dart';
 import '../../features/library/domain/local_folder_relocation.dart';
+import '../../features/library/domain/music_track.dart';
+import '../backup/backup_restore_identity.dart';
 
 /// Pure catalog/local-source hydration captured under the exact live fence.
 final class MusicDatabasePreparationSnapshot {
-  const MusicDatabasePreparationSnapshot({
+  MusicDatabasePreparationSnapshot({
     required this.catalog,
     required this.local,
-  });
+    Map<String, RestoredTrackReference> trackReferences = const {},
+  }) : trackReferences = Map.unmodifiable(trackReferences);
 
   final LibraryCatalogSnapshot catalog;
   final LocalLibrarySnapshot local;
+  final Map<String, RestoredTrackReference> trackReferences;
+}
+
+/// One ordinary-startup SQLite snapshot. References preserve known missing
+/// queue entries without adding pretend media rows to the library catalog.
+final class MusicDatabaseSessionSnapshot {
+  MusicDatabaseSessionSnapshot({
+    required Iterable<MusicTrack> tracks,
+    Map<String, RestoredTrackReference> trackReferences = const {},
+  }) : tracks = List.unmodifiable(tracks),
+       trackReferences = Map.unmodifiable(trackReferences);
+
+  final List<MusicTrack> tracks;
+  final Map<String, RestoredTrackReference> trackReferences;
 }
 
 /// A bounded durable replay ledger is never silently evicted: old acquire
@@ -123,6 +140,7 @@ final class BackupRestoreDatabaseRequest {
     required this.expectedLocalRevision,
     required this.preferencesPayload,
     required this.maintenanceLease,
+    this.trackReferences = const {},
   });
 
   final String archiveDigest;
@@ -132,6 +150,7 @@ final class BackupRestoreDatabaseRequest {
   final int expectedLocalRevision;
   final String preferencesPayload;
   final BackupRestoreMaintenanceLease maintenanceLease;
+  final Map<String, RestoredTrackReference> trackReferences;
 }
 
 final class BackupRestoreReceipt {

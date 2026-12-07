@@ -10,7 +10,210 @@ const _restoreFencedTables = [
   'local_identity_reservation',
   'restored_identity_reservation',
   'backup_playlist_origin',
+  'restored_track_reference',
 ];
+
+// Match the archive's maximum logical collection size. References survive
+// deletions, so several individually valid imports must not grow it unbounded.
+const _maxRestoredTrackReferences = 500000;
+
+Future<void> _createRestoredTrackReferenceState(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE restored_track_reference (
+      mapped_id TEXT NOT NULL PRIMARY KEY,
+      origin_library_id TEXT NOT NULL,
+      origin_track_id TEXT NOT NULL,
+      known_origin_json TEXT,
+      UNIQUE(origin_library_id, origin_track_id)
+    )
+  ''');
+}
+
+Future<void> _createRestoredTrackReferenceCatalogTriggers(
+  DatabaseExecutor db,
+) async {
+  for (final action in const ['INSERT', 'UPDATE', 'DELETE']) {
+    await db.execute('''
+      CREATE TRIGGER catalog_restored_track_reference_${action.toLowerCase()}
+      AFTER $action ON restored_track_reference
+      BEGIN
+        UPDATE library_catalog_state SET revision = revision + 1
+          WHERE singleton = 1;
+      END
+    ''');
+  }
+}
+
+Future<void> _installRestoredTrackReferenceFences(DatabaseExecutor db) async {
+  for (final action in const ['INSERT', 'UPDATE', 'DELETE']) {
+    final name =
+        'restore_fence_restored_track_reference_${action.toLowerCase()}';
+    await db.execute('DROP TRIGGER IF EXISTS $name');
+    await db.execute('''
+      CREATE TRIGGER $name BEFORE $action ON restored_track_reference
+      WHEN EXISTS(SELECT 1 FROM backup_restore_pending)
+        OR EXISTS(SELECT 1 FROM backup_restore_maintenance)
+      BEGIN
+        SELECT RAISE(ABORT, 'Backup restore requires recovery');
+      END
+    ''');
+  }
+}
+
+RestoredTrackReference _referenceForOrigin(RestoredTrackOrigin origin) =>
+    RestoredTrackReference(
+      libraryId: origin.libraryId,
+      trackId: origin.trackId,
+      knownOrigin: origin,
+    );
+
+bool _validReferenceKey(String key) =>
+    key.isNotEmpty && key.length <= 512 && utf8.decode(utf8.encode(key)) == key;
+
+RestoredTrackReference _referenceMatchingTrack(
+  RestoredTrackReference reference,
+  MusicTrack track,
+) {
+  final origin = track.restoredFrom;
+  if (track.sourceType != MusicSourceType.unresolved ||
+      origin == null ||
+      track.localIdentityPinned ||
+      track.id != reference.mappedId) {
+    throw const FormatException('恢复歌曲引用与歌曲身份冲突');
+  }
+  return reference.mergedWith(_referenceForOrigin(origin));
+}
+
+Future<Map<String, RestoredTrackReference>> _readTrackReferences(
+  DatabaseExecutor db, {
+  required Iterable<MusicTrack> tracks,
+  List<Map<String, Object?>>? rows,
+}) async {
+  final byId = {for (final track in tracks) track.id: track};
+  final references = <String, RestoredTrackReference>{};
+  try {
+    final storedRows =
+        rows ??
+        await db.query(
+          'restored_track_reference',
+          orderBy: 'mapped_id ASC',
+          limit: _maxRestoredTrackReferences + 1,
+        );
+    if (storedRows.length > _maxRestoredTrackReferences) {
+      throw const FormatException();
+    }
+    for (final row in storedRows) {
+      final known = row['known_origin_json'];
+      if (known != null && known is! String) {
+        throw const FormatException();
+      }
+      final reference = RestoredTrackReference(
+        libraryId: MusicDatabase._backupText(row, 'origin_library_id'),
+        trackId: MusicDatabase._backupText(row, 'origin_track_id'),
+        knownOrigin: known == null
+            ? null
+            : RestoredTrackOrigin.decode(known as String),
+      );
+      reference.validate();
+      final id = MusicDatabase._backupText(row, 'mapped_id');
+      if (id != reference.mappedId || references.containsKey(id)) {
+        throw const FormatException();
+      }
+      final track = byId[id];
+      references[id] = track == null
+          ? reference
+          : _referenceMatchingTrack(reference, track);
+    }
+    return references;
+  } on FormatException {
+    throw MusicDatabase._invalidBackupData();
+  }
+}
+
+/// Persists only logical provenance. No path, account or grant is inferred.
+/// The caller owns the same transaction as any accompanying music-row writes.
+Future<void> _mergeStoredTrackReferences(
+  DatabaseExecutor db,
+  Iterable<RestoredTrackReference> incoming,
+) async {
+  final accepted = <String, RestoredTrackReference>{};
+  for (final candidate in incoming) {
+    candidate.validate();
+    final id = candidate.mappedId;
+    accepted[id] = accepted[id]?.mergedWith(candidate) ?? candidate;
+    if (accepted.length > _maxRestoredTrackReferences) {
+      throw const BackupRestoreException('恢复歌曲引用超过上限，未更改曲库');
+    }
+  }
+  final storedRows = await db.query(
+    'restored_track_reference',
+    limit: _maxRestoredTrackReferences + 1,
+  );
+  if (accepted.isEmpty && storedRows.isEmpty) return;
+  final tracks = (await db.query('music_track'))
+      .map(MusicDatabase._backupTrackFromRow)
+      .toList(growable: false);
+  final byId = {for (final track in tracks) track.id: track};
+  final stored = await _readTrackReferences(
+    db,
+    tracks: tracks,
+    rows: storedRows,
+  );
+  if ({...stored.keys, ...accepted.keys}.length > _maxRestoredTrackReferences) {
+    throw const BackupRestoreException('合并后的恢复歌曲引用超过上限，未更改曲库');
+  }
+  final previousRows = {
+    for (final row in storedRows) row['mapped_id'] as String: row,
+  };
+  for (final candidate in accepted.values) {
+    final id = candidate.mappedId;
+    var reference = stored[id]?.mergedWith(candidate) ?? candidate;
+    final track = byId[id];
+    if (track != null) reference = _referenceMatchingTrack(reference, track);
+    // Skip equal writes: a no-op retry must not invalidate another preview.
+    final previous = previousRows[id];
+    if (previous != null &&
+        previous['origin_library_id'] == reference.libraryId &&
+        previous['origin_track_id'] == reference.trackId &&
+        previous['known_origin_json'] == reference.knownOrigin?.encode()) {
+      stored[id] = reference;
+      continue;
+    }
+    await db.rawInsert(
+      '''
+      INSERT INTO restored_track_reference(
+        mapped_id, origin_library_id, origin_track_id, known_origin_json
+      ) VALUES(?, ?, ?, ?)
+      ON CONFLICT(mapped_id) DO UPDATE SET known_origin_json = excluded.known_origin_json
+    ''',
+      [
+        id,
+        reference.libraryId,
+        reference.trackId,
+        reference.knownOrigin?.encode(),
+      ],
+    );
+    previousRows[id] = {
+      'mapped_id': id,
+      'origin_library_id': reference.libraryId,
+      'origin_track_id': reference.trackId,
+      'known_origin_json': reference.knownOrigin?.encode(),
+    };
+    stored[id] = reference;
+  }
+}
+
+Future<void> _backfillRestoredTrackReferences(DatabaseExecutor db) async {
+  final tracks = (await db.query(
+    'music_track',
+    where: 'source_type = ?',
+    whereArgs: [MusicSourceType.unresolved.name],
+  )).map(MusicDatabase._backupTrackFromRow).toList(growable: false);
+  _validateTrackOrigins(tracks);
+  await _mergeStoredTrackReferences(db, [
+    for (final track in tracks) _referenceForOrigin(track.restoredFrom!),
+  ]);
+}
 
 Future<void> _createBackupRestoreMaintenanceState(DatabaseExecutor db) async {
   await db.execute('''
@@ -47,7 +250,7 @@ Future<void> _createBackupRestoreMaintenanceState(DatabaseExecutor db) async {
   for (final table in _restoreFencedTables) {
     for (final action in const ['INSERT', 'UPDATE', 'DELETE']) {
       final name = 'restore_fence_${table}_${action.toLowerCase()}';
-      await db.execute('DROP TRIGGER $name');
+      await db.execute('DROP TRIGGER IF EXISTS $name');
       await db.execute('''
         CREATE TRIGGER $name BEFORE $action ON $table
         WHEN EXISTS(SELECT 1 FROM backup_restore_pending)
@@ -251,8 +454,9 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
     final local = (await txn.query('local_library_state')).single;
     final reservations = await txn.query('local_identity_reservation');
     final tracks = rows
-        .map(MusicDatabase._trackFromRow)
+        .map(MusicDatabase._backupTrackFromRow)
         .toList(growable: false);
+    final references = await _readTrackReferences(txn, tracks: tracks);
     return MusicDatabasePreparationSnapshot(
       catalog: LibraryCatalogSnapshot(
         revision: revision,
@@ -273,8 +477,25 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
           (row) => row['track_id'] as String,
         ),
       ),
+      trackReferences: references,
     );
   }, exclusive: false);
+
+  /// Ordinary session hydration must not observe a partially restored library
+  /// with an earlier preference target. The gate and rows share one snapshot.
+  Future<MusicDatabaseSessionSnapshot> captureSessionRestoration() =>
+      _transaction((txn) async {
+        if ((await _readRestoreMaintenance(txn)).blocked) {
+          throw const BackupRestoreException('恢复维护尚未完成，暂时无法恢复播放会话');
+        }
+        final tracks = (await txn.query('music_track'))
+            .map(MusicDatabase._backupTrackFromRow)
+            .toList(growable: false);
+        return MusicDatabaseSessionSnapshot(
+          tracks: tracks,
+          trackReferences: await _readTrackReferences(txn, tracks: tracks),
+        );
+      }, exclusive: false);
 
   /// One SQLite snapshot of the persistent gate, including a journal left by a
   /// prior connection. Different boot IDs do not authorize takeover.
@@ -477,6 +698,11 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
   Future<BackupRestoreReceipt> commitBackupRestore(
     BackupRestoreDatabaseRequest request,
   ) async {
+    // Request maps may be caller-owned. Freeze before the first asynchronous
+    // database operation, just as the incoming snapshot freezes its own map.
+    final requestedReferences = Map<String, RestoredTrackReference>.of(
+      request.trackReferences,
+    );
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(request.archiveDigest) ||
         !RegExp(r'^[0-9a-f]{32}$').hasMatch(request.sourceLibraryId) ||
         request.expectedCatalogRevision < 0 ||
@@ -489,6 +715,31 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
     final mapped = <String, MusicTrack>{};
     final origins = <String, RestoredTrackOrigin>{};
     final canonicalRecords = <String, BackupTrackRecord>{};
+    final sourceReferences = <String, RestoredTrackReference>{};
+    final canonicalReferences = <String, RestoredTrackReference>{};
+    void acceptReference(String key, RestoredTrackReference candidate) {
+      if (!_validReferenceKey(key)) {
+        throw const BackupRestoreException('恢复歌曲引用身份无效');
+      }
+      candidate.validate();
+      final reference =
+          sourceReferences[key]?.mergedWith(candidate) ?? candidate;
+      sourceReferences[key] = reference;
+      final id = reference.mappedId;
+      canonicalReferences[id] =
+          canonicalReferences[id]?.mergedWith(reference) ?? reference;
+      if (sourceReferences.length > _maxRestoredTrackReferences ||
+          canonicalReferences.length > _maxRestoredTrackReferences) {
+        throw const BackupRestoreException('恢复歌曲引用超过上限，未更改曲库');
+      }
+    }
+
+    for (final entry in incoming.trackReferences.entries) {
+      acceptReference(entry.key, entry.value);
+    }
+    for (final entry in requestedReferences.entries) {
+      acceptReference(entry.key, entry.value);
+    }
     final uniqueIds = <String>{};
     for (final record in incoming.tracks) {
       if (!uniqueIds.add(record.track.id)) {
@@ -496,6 +747,7 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
       }
       final origin = backupTrackOrigin(request.sourceLibraryId, record.track);
       origin.validate();
+      acceptReference(record.track.id, _referenceForOrigin(origin));
       final id = backupMappedTrackId(request.sourceLibraryId, record.track);
       if (origins[id] != null && origins[id]!.sourceType != origin.sourceType) {
         throw const BackupRestoreException('恢复歌曲来源冲突');
@@ -511,6 +763,13 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
         sourceType: MusicSourceType.unresolved,
         localIdentityPinned: false,
         restoredFrom: origin,
+      );
+    }
+    // Several archive IDs may identify one original song. Their pin flag is
+    // conservative source knowledge, not a right to pin a destination file.
+    for (final entry in mapped.entries.toList(growable: false)) {
+      mapped[entry.key] = entry.value.copyWith(
+        restoredFrom: canonicalReferences[entry.value.id]!.knownOrigin!,
       );
     }
     _validateTrackOrigins(mapped.values);
@@ -551,6 +810,7 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
         for (final row in await txn.query('music_track'))
           row['id'] as String: row,
       };
+      await _mergeStoredTrackReferences(txn, canonicalReferences.values);
       var addedTracks = 0;
       for (final record in canonicalRecords.values) {
         final track = mapped[record.track.id]!;

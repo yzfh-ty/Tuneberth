@@ -4,6 +4,8 @@ import '../storage/app_preferences.dart';
 import '../storage/music_database.dart';
 import 'backup_archive.dart';
 import 'backup_archive_file_store.dart';
+import 'backup_restore_identity.dart';
+import '../storage/music_database_snapshot.dart';
 
 /// Captures a common durable database/settings state, not uncommitted player
 /// runtime state. Encoding and file I/O happen after releasing the preference
@@ -38,10 +40,41 @@ final class BackupExportService {
       final database = await _database.getBackupSnapshot(
         requireNoRestoreMaintenance: true,
       );
+      final references = {...database.trackReferences};
+      final trackIds = {for (final record in database.tracks) record.track.id};
+      final session = preferences.playbackSession;
+      final referencedIds = <String>{
+        ...preferences.lyricOffsetsMs.keys,
+        ...?session?.queueIds,
+        ...?session?.nextUpIds,
+        ...?session?.shuffle?.historyIds,
+        ...?session?.shuffle?.remainingIds,
+      };
+      for (final id in referencedIds) {
+        if (!trackIds.contains(id)) {
+          references.putIfAbsent(
+            id,
+            () => RestoredTrackReference(libraryId: libraryId, trackId: id),
+          );
+        }
+      }
       return BackupArchive(
         sourceLibraryId: libraryId,
         createdAtMillis: _clock().millisecondsSinceEpoch,
-        database: database,
+        database: MusicDatabaseBackupSnapshot(
+          catalogRevision: database.catalogRevision,
+          localRevision: database.localRevision,
+          tracks: database.tracks,
+          favorites: database.favorites,
+          playlists: database.playlists,
+          playlistItems: database.playlistItems,
+          history: database.history,
+          localRoots: database.localRoots,
+          reservedIdentityIds: database.reservedIdentityIds,
+          restoredIdentityReservations: database.restoredIdentityReservations,
+          restoredPlaylistTombstones: database.restoredPlaylistTombstones,
+          trackReferences: references,
+        ),
         preferences: preferences,
       );
     });

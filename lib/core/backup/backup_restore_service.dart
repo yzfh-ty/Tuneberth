@@ -29,13 +29,15 @@ final class BackupRestorePreview {
     required this.expectedLocalRevision,
     required this._destinationPreferences,
     required this._targetPreferences,
+    required Map<String, RestoredTrackReference> trackReferences,
     required this.alreadyApplied,
-  });
+  }) : _trackReferences = Map.unmodifiable(trackReferences);
 
   final Object _owner;
   final BackupArchive _archive;
   final String _destinationPreferences;
   final String _targetPreferences;
+  final Map<String, RestoredTrackReference> _trackReferences;
   bool _claimed = false;
 
   final String archiveDigest;
@@ -96,17 +98,24 @@ final class BackupRestoreService {
   Future<BackupRestorePreview> preview(BackupArchive archive) async {
     final bytes = _codec.encode(archive);
     final frozen = _codec.decode(bytes);
-    final digest = sha256.convert(bytes).toString();
+    var digest = sha256.convert(bytes).toString();
+    final legacyBytes = _codec.previousVersionBytes(frozen);
+    final references = _archiveReferences(frozen);
     try {
       return await _preferences.withExportSnapshot((destination) async {
         final database = await _database.getBackupSnapshot();
-        final receipt = await _database.getBackupRestoreReceipt(digest);
+        var receipt = await _database.getBackupRestoreReceipt(digest);
+        if (receipt == null && legacyBytes != null) {
+          final legacyDigest = sha256.convert(legacyBytes).toString();
+          receipt = await _database.getBackupRestoreReceipt(legacyDigest);
+          if (receipt != null) digest = legacyDigest;
+        }
         // A completed import is a no-op even if the user subsequently changed
         // settings. A pending import must retain its already committed target.
         final String target;
         if (receipt == null) {
           target = BackupArchiveCodec.encodePreferences(
-            _targetPreferences(frozen, destination),
+            _targetPreferences(frozen, destination, references),
           );
         } else if (!receipt.preferencesPending) {
           target = BackupArchiveCodec.encodePreferences(destination);
@@ -128,6 +137,7 @@ final class BackupRestoreService {
             destination,
           ),
           targetPreferences: target,
+          trackReferences: references,
           alreadyApplied: receipt != null && !receipt.preferencesPending,
         );
       });
@@ -187,6 +197,7 @@ final class BackupRestoreService {
                 expectedCatalogRevision: preview.expectedCatalogRevision,
                 expectedLocalRevision: preview.expectedLocalRevision,
                 preferencesPayload: preview._targetPreferences,
+                trackReferences: preview._trackReferences,
               ),
             );
           } catch (error) {
@@ -387,16 +398,9 @@ final class BackupRestoreService {
   static AppPreferencesSnapshot _targetPreferences(
     BackupArchive archive,
     AppPreferencesSnapshot destination,
+    Map<String, RestoredTrackReference> references,
   ) {
-    final ids = {
-      for (final record in archive.database.tracks)
-        record.track.id: backupMappedTrackId(
-          archive.sourceLibraryId,
-          record.track,
-        ),
-    };
-    String remap(String id) =>
-        ids[id] ?? backupRestoredTrackId(archive.sourceLibraryId, id);
+    String remap(String id) => references[id]!.mappedId;
 
     final offsets = <String, int>{
       ...destination.lyricOffsetsMs,
@@ -423,5 +427,40 @@ final class BackupRestoreService {
       lyricOffsetsMs: offsets,
       playbackSession: session,
     );
+  }
+
+  static Map<String, RestoredTrackReference> _archiveReferences(
+    BackupArchive archive,
+  ) {
+    final references = {...archive.database.trackReferences};
+    for (final record in archive.database.tracks) {
+      final origin = backupTrackOrigin(archive.sourceLibraryId, record.track);
+      final reference = RestoredTrackReference(
+        libraryId: origin.libraryId,
+        trackId: origin.trackId,
+        knownOrigin: origin,
+      );
+      final previous = references[record.track.id];
+      references[record.track.id] = previous == null
+          ? reference
+          : previous.mergedWith(reference);
+    }
+    final session = archive.preferences.playbackSession;
+    for (final id in <String>{
+      ...archive.preferences.lyricOffsetsMs.keys,
+      ...?session?.queueIds,
+      ...?session?.nextUpIds,
+      ...?session?.shuffle?.historyIds,
+      ...?session?.shuffle?.remainingIds,
+    }) {
+      references.putIfAbsent(
+        id,
+        () => RestoredTrackReference(
+          libraryId: archive.sourceLibraryId,
+          trackId: id,
+        ),
+      );
+    }
+    return Map.unmodifiable(references);
   }
 }

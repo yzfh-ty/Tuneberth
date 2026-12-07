@@ -219,12 +219,21 @@ final class _OversizedBytes extends ListBase<int> {
 }
 
 void main() {
+  test('v2 receipt encoding matches the fixed pre-upgrade writer digest', () {
+    // Independently captured with the v2 writer in commit 495955e, not with
+    // previousVersionBytes. Covers envelope/payload order and every old field.
+    expect(
+      sha256.convert(_codec.previousVersionBytes(_archive())!).toString(),
+      '6173beb7cce83d442766c4beec16a0d2e3c6abd5e0134b880dbfd298f9f6a6bc',
+    );
+  });
+
   test('complete archive roundtrips every field without rebinding media', () {
     final original = _archive();
     final bytes = _codec.encode(original);
     final envelope = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
     expect(envelope['format'], 'tuneberth.backup');
-    expect(envelope['version'], 2);
+    expect(envelope['version'], 3);
     expect(envelope.keys.toSet(), {'format', 'version', 'payload', 'sha256'});
     expect(
       envelope['sha256'],
@@ -302,6 +311,7 @@ void main() {
     final database = payload['database'] as Map<String, dynamic>;
     database.remove('restoredIdentityReservations');
     database.remove('restoredPlaylistTombstones');
+    database.remove('trackReferences');
     for (final track in database['tracks'] as List) {
       (track as Map).remove('restoredFrom');
     }
@@ -340,7 +350,7 @@ void main() {
       restored.preferences.playbackSession!.position.inMicroseconds,
       12000123,
     );
-    expect(jsonDecode(utf8.decode(_codec.encode(restored)))['version'], 2);
+    expect(jsonDecode(utf8.decode(_codec.encode(restored)))['version'], 3);
   });
 
   test(
@@ -531,7 +541,7 @@ void main() {
     );
   });
 
-  for (final version in [-1, 0, 3, 2147483647]) {
+  for (final version in [-1, 0, 4, 2147483647]) {
     test('unknown version $version is explicit and never guessed', () {
       final envelope = _envelope()..['version'] = version;
       expect(
@@ -685,8 +695,8 @@ void main() {
   test('duplicate and escaped-equivalent JSON keys cannot shadow fields', () {
     final envelope = utf8.decode(_codec.encode(_archive()));
     final duplicateEnvelope = envelope.replaceFirst(
-      '"version":2',
-      '"version":1,"version":2',
+      '"version":3',
+      '"version":1,"version":3',
     );
     expect(
       () => _codec.decode(utf8.encode(duplicateEnvelope)),

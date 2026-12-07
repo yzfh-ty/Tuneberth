@@ -70,7 +70,7 @@ Future<void> _removeRestoreSchema(DatabaseExecutor db) async {
   final fences = await db.rawQuery(
     "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_%'",
   );
-  expect(fences, hasLength(27));
+  expect(fences, hasLength(30));
   for (final fence in fences) {
     final name = (fence['name'] as String).replaceAll('"', '""');
     await db.execute('DROP TRIGGER "$name"');
@@ -80,6 +80,7 @@ Future<void> _removeRestoreSchema(DatabaseExecutor db) async {
     'backup_restore_receipt',
     'backup_playlist_origin',
     'restored_identity_reservation',
+    'restored_track_reference',
     'backup_restore_maintenance',
     'backup_restore_maintenance_state',
     'backup_restore_maintenance_nonce',
@@ -209,7 +210,7 @@ void main() {
 
   for (final versionThree in [false, true]) {
     test(
-      'simultaneous independent opens establish schema seven on ${versionThree ? 'a version three' : 'an empty'} file',
+      'simultaneous independent opens establish schema eight on ${versionThree ? 'a version three' : 'an empty'} file',
       () async {
         final savedTrack = _track('parallel-migration');
         Map<String, Object?>? preservedRows;
@@ -237,7 +238,7 @@ void main() {
             await _removeRestoreSchema(txn);
             for (final trigger in triggers) {
               final name = (trigger['name'] as String).replaceAll('"', '""');
-              await txn.execute('DROP TRIGGER "$name"');
+              await txn.execute('DROP TRIGGER IF EXISTS "$name"');
             }
             await txn.execute('DROP TABLE library_catalog_state');
             await txn.execute('DROP TABLE backup_origin');
@@ -253,7 +254,7 @@ void main() {
         first = opened[0];
         second = opened[1];
         final raw = await rawConnection();
-        expect(await raw.getVersion(), 7);
+        expect(await raw.getVersion(), 8);
         final origin = await first.getBackupLibraryId();
         expect(origin, matches(RegExp(r'^[0-9a-f]{32}$')));
         expect(await second.getBackupLibraryId(), origin);
@@ -606,12 +607,12 @@ void main() {
       final triggers = await raw.rawQuery(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
       );
-      expect(triggers, hasLength(15));
+      expect(triggers, hasLength(18));
       await raw.transaction((txn) async {
         await _removeRestoreSchema(txn);
         for (final trigger in triggers) {
           final name = (trigger['name'] as String).replaceAll('"', '""');
-          await txn.execute('DROP TRIGGER "$name"');
+          await txn.execute('DROP TRIGGER IF EXISTS "$name"');
         }
         await txn.execute('DROP TABLE library_catalog_state');
         await txn.execute('DROP TABLE backup_origin');
@@ -624,7 +625,7 @@ void main() {
       first = await openConnection();
       second = await openConnection();
       final inspect = await rawConnection();
-      expect(await inspect.getVersion(), 7);
+      expect(await inspect.getVersion(), 8);
       expect(
         (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
         'wal',

@@ -635,6 +635,7 @@ void main() {
         'backup_restore_pending',
         'backup_playlist_origin',
         'restored_identity_reservation',
+        'restored_track_reference',
         'backup_restore_maintenance',
         'backup_restore_maintenance_state',
         'backup_restore_maintenance_nonce',
@@ -651,7 +652,7 @@ void main() {
           columns: ['name'],
           where: "type = 'trigger' AND name LIKE 'restore_fence_%'",
         );
-        expect(triggers.length, 27);
+        expect(triggers.length, 30);
         for (final trigger in triggers) {
           final name = (trigger['name'] as String).replaceAll('"', '""');
           await oldSchema.execute('DROP TRIGGER "$name"');
@@ -660,6 +661,7 @@ void main() {
         await oldSchema.execute('DROP TABLE backup_restore_receipt');
         await oldSchema.execute('DROP TABLE backup_playlist_origin');
         await oldSchema.execute('DROP TABLE restored_identity_reservation');
+        await oldSchema.execute('DROP TABLE restored_track_reference');
         await oldSchema.execute('DROP TABLE backup_restore_maintenance');
         await oldSchema.execute('DROP TABLE backup_restore_maintenance_state');
         await oldSchema.execute('DROP TABLE backup_restore_maintenance_nonce');
@@ -749,7 +751,7 @@ void main() {
           options: OpenDatabaseOptions(singleInstance: false),
         );
         try {
-          expect(await inspection.getVersion(), 7);
+          expect(await inspection.getVersion(), 8);
           final restoredTables = await inspection.query(
             'sqlite_master',
             columns: ['name'],
@@ -767,7 +769,7 @@ void main() {
               'sqlite_master',
               where: "type = 'trigger' AND name LIKE 'restore_fence_%'",
             )).length,
-            27,
+            30,
           );
           final stored = (await inspection.query('music_track')).single;
           expect(stored['duration_ms'], 654321);

@@ -448,6 +448,7 @@ void main() {
     await database.releaseBackupRestoreMaintenance(lease);
     final before = await database.getBackupSnapshot();
     await raw.transaction((txn) async {
+      await txn.execute('DROP TABLE restored_track_reference');
       for (final table in [
         'music_track',
         'favorite',

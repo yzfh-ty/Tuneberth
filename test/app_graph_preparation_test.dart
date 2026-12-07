@@ -444,6 +444,66 @@ void main() {
     expectNoOrdinaryWork();
   });
 
+  test('real prepared graph preserves persistent missing-source occurrences without media work', () async {
+    const reference = RestoredTrackReference(
+      libraryId: '33333333333333333333333333333333',
+      trackId: 'deleted:trackless',
+    );
+    final missingId = reference.mappedId;
+    session = PlaybackSessionSnapshot(
+      queueIds: [_local.id, missingId, _cloud.id, missingId],
+      currentIndex: 3,
+      position: const Duration(microseconds: 1234567),
+      nextUpIds: [_cloud.id, _local.id],
+      shuffle: PlaybackShuffleSnapshot(
+        historyIds: [_local.id, missingId, _cloud.id, missingId],
+        cursor: 3,
+        remainingIds: [_local.id, _cloud.id],
+      ),
+    );
+    await preferences.setPlaybackSession(session);
+    final snapshot = await service.getBackupSnapshot();
+    await service.commitBackupRestore(
+      BackupRestoreDatabaseRequest(
+        archiveDigest: 'a' * 64,
+        sourceLibraryId: reference.libraryId,
+        incoming: MusicDatabaseBackupSnapshot(
+          catalogRevision: 0,
+          localRevision: 0,
+          tracks: const [],
+          favorites: const [],
+          playlists: const [],
+          playlistItems: const [],
+          history: const [],
+          localRoots: null,
+          reservedIdentityIds: const {},
+        ),
+        expectedCatalogRevision: snapshot.catalogRevision,
+        expectedLocalRevision: snapshot.localRevision,
+        preferencesPayload: BackupArchiveCodec.encodePreferences(
+          await preferences.exportSnapshot(),
+        ),
+        maintenanceLease: lease,
+        trackReferences: {missingId: reference},
+      ),
+    );
+    await service.completeBackupRestore('a' * 64, maintenanceLease: lease);
+    store.writes.clear();
+    final before = await databaseAndPreferencesBytes();
+    final beforePreferences = await store.durableBytes();
+    final graph = await prepare();
+    expect(graph.phase, RuntimeGraphPhase.prepared);
+    expect(graph.snapshot.trackReferences[missingId], reference);
+    expect(graph.snapshot.catalog.tracks, hasLength(3));
+    expect(graph.session!.encode(), session.encode());
+    expectNoOrdinaryWork();
+    await graph.close();
+    expectNoOrdinaryWork();
+    expect(await databaseAndPreferencesBytes(), orderedEquals(before));
+    expect(await store.durableBytes(), beforePreferences);
+    expect(store.writes, isEmpty);
+  });
+
   test(
     'a mismatched capability fails before acquiring audio or media services',
     () async {

@@ -66,7 +66,7 @@ class MusicDatabase {
         final db = await factory.openDatabase(
           path,
           options: OpenDatabaseOptions(
-            version: 7,
+            version: 8,
             // Native sqflite shares database IDs across engines by default,
             // but does not reference-count their closes. Each owner closes
             // only its own connection after draining its operations.
@@ -222,8 +222,10 @@ class MusicDatabase {
     await _createLocalIdentityState(db);
     await _createCatalogState(db);
     await _createBackupOrigin(db);
+    await _createRestoredTrackReferenceState(db);
     await _createBackupRestoreState(db);
     await _createBackupRestoreMaintenanceState(db);
+    await _createRestoredTrackReferenceCatalogTriggers(db);
   }
 
   static Future<void> _createBackupOrigin(Database db) async {
@@ -315,6 +317,10 @@ class MusicDatabase {
     int oldVersion,
     int newVersion,
   ) async {
+    // New reference storage must exist before older restore migrations install
+    // their table fences. Backfill later, after provenance columns exist and
+    // before installing this new table's maintenance/catalog triggers.
+    if (oldVersion < 8) await _createRestoredTrackReferenceState(db);
     if (oldVersion < 2) {
       await db.execute('''
         ALTER TABLE music_track
@@ -347,8 +353,13 @@ class MusicDatabase {
       // or advancing the catalog revision during schema-only migration.
       await _createBackupRestoreState(db);
     }
+    if (oldVersion < 8) await _backfillRestoredTrackReferences(db);
     if (oldVersion < 7) {
       await _createBackupRestoreMaintenanceState(db);
+    }
+    if (oldVersion < 8) {
+      await _createRestoredTrackReferenceCatalogTriggers(db);
+      await _installRestoredTrackReferenceFences(db);
     }
   }
 
@@ -411,6 +422,11 @@ class MusicDatabase {
         batch.rawInsert(_upsertTrackSql, _trackToArgs(track, now));
       }
       await batch.commit(noResult: true);
+      await _mergeStoredTrackReferences(txn, [
+        for (final track in tracks)
+          if (track.restoredFrom != null)
+            _referenceForOrigin(track.restoredFrom!),
+      ]);
       await _reservePinnedIdentities(txn, tracks);
       if (tracks.any((track) => track.sourceType == MusicSourceType.local)) {
         await _advanceLocalRevision(txn);
@@ -730,6 +746,11 @@ class MusicDatabase {
         }
       }
       await deletions.commit(noResult: true);
+      await _mergeStoredTrackReferences(txn, [
+        for (final track in tracks)
+          if (track.restoredFrom != null)
+            _referenceForOrigin(track.restoredFrom!),
+      ]);
       await _reservePinnedIdentities(txn, tracks);
       if (sourceType == MusicSourceType.local) {
         if (localRoots != null) {
@@ -879,6 +900,10 @@ class MusicDatabase {
       }
       final localState = localStates.single;
       final tracks = await txn.query('music_track', orderBy: 'id ASC');
+      final trackReferences = await _readTrackReferences(
+        txn,
+        tracks: tracks.map(_backupTrackFromRow),
+      );
       final favorites = await txn.query('favorite', orderBy: 'track_id ASC');
       final playlists = await txn.rawQuery('''
         SELECT p.*, o.origin_library_id, o.origin_playlist_id FROM playlist p
@@ -907,6 +932,7 @@ class MusicDatabase {
         catalogRevision: catalogRevision,
         localState: localState,
         tracks: tracks,
+        trackReferences: trackReferences,
         favorites: favorites,
         playlists: playlists,
         playlistItems: playlistItems,
@@ -977,6 +1003,7 @@ class MusicDatabase {
             playlistId: _backupInteger(row, 'origin_playlist_id'),
           ),
       ],
+      trackReferences: data.trackReferences,
     );
   }
 

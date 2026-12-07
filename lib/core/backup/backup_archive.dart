@@ -57,7 +57,7 @@ final class BackupArchiveException implements Exception {
   String toString() => message;
 }
 
-/// Versions 1 and 2 use a UTF-8 JSON envelope with exactly four keys: format, version,
+/// Versions 1–3 use a UTF-8 JSON envelope with exactly four keys: format, version,
 /// payload and sha256. The payload is a JSON *string*, so its SHA-256 covers the
 /// exact UTF-8 bytes without relying on another implementation's JSON ordering
 /// or number formatting. The checksum detects damage; it is not a signature,
@@ -71,7 +71,7 @@ final class BackupArchiveCodec {
   const BackupArchiveCodec();
 
   static const format = 'tuneberth.backup';
-  static const version = 2;
+  static const version = 3;
   static const maxArchiveBytes = 64 * 1024 * 1024;
   static const maxPayloadBytes = 32 * 1024 * 1024;
   static const maxStringCodeUnits = 1024 * 1024;
@@ -111,18 +111,30 @@ final class BackupArchiveCodec {
     }
   }
 
-  Uint8List encode(BackupArchive archive) {
+  Uint8List encode(BackupArchive archive) => _encodeArchive(archive, version);
+
+  /// Exact v2 canonical bytes for looking up receipts written before v3.
+  /// Never discard references to manufacture a legacy receipt match.
+  Uint8List? previousVersionBytes(BackupArchive archive) =>
+      archive.database.trackReferences.isEmpty
+      ? _encodeArchive(archive, 2)
+      : null;
+
+  Uint8List _encodeArchive(BackupArchive archive, int archiveVersion) {
     try {
       _checkDatabaseCounts(archive.database);
-      final payloadValue = _writeArchive(archive);
+      final payloadValue = _writeArchive(
+        archive,
+        archiveVersion: archiveVersion,
+      );
       // Export follows precisely the same contract as import. In particular,
       // no constructors' tolerant defaults may silently repair invalid input.
-      _readArchive(payloadValue);
+      _readArchive(payloadValue, archiveVersion: archiveVersion);
       final payloadBytes = _encodeBounded(payloadValue, maxPayloadBytes);
       final payload = utf8.decode(payloadBytes);
       return _encodeBounded({
         'format': format,
-        'version': version,
+        'version': archiveVersion,
         'payload': payload,
         'sha256': sha256.convert(payloadBytes).toString(),
       }, maxArchiveBytes);
@@ -143,7 +155,8 @@ final class BackupArchiveCodec {
                 database.history.length +
                 database.reservedIdentityIds.length +
                 database.restoredIdentityReservations.length +
-                database.restoredPlaylistTombstones.length >
+                database.restoredPlaylistTombstones.length +
+                database.trackReferences.length >
             maxCollectionRows) {
       _tooLarge();
     }
@@ -170,7 +183,7 @@ final class BackupArchiveCodec {
         _invalid();
       }
       final archiveVersion = envelope['version'] as int;
-      if (archiveVersion != 1 && archiveVersion != version) {
+      if (!const {1, 2, version}.contains(archiveVersion)) {
         throw const BackupArchiveException(
           BackupArchiveFailure.unsupportedVersion,
         );
@@ -193,10 +206,16 @@ final class BackupArchiveCodec {
     }
   }
 
-  static Map<String, Object?> _writeArchive(BackupArchive archive) => {
+  static Map<String, Object?> _writeArchive(
+    BackupArchive archive, {
+    int archiveVersion = version,
+  }) => {
     'sourceLibraryId': archive.sourceLibraryId,
     'createdAtMillis': archive.createdAtMillis,
-    'database': _writeDatabase(archive.database),
+    'database': _writeDatabase(
+      archive.database,
+      archiveVersion: archiveVersion,
+    ),
     'preferences': _writePreferences(archive.preferences),
   };
 
@@ -217,6 +236,7 @@ final class BackupArchiveCodec {
       createdAtMillis: _integer(object['createdAtMillis'], minimum: 0),
       database: _readDatabase(
         object['database'],
+        sourceLibraryId: sourceLibraryId,
         archiveVersion: archiveVersion,
       ),
       preferences: _readPreferences(object['preferences']),
@@ -224,8 +244,9 @@ final class BackupArchiveCodec {
   }
 
   static Map<String, Object?> _writeDatabase(
-    MusicDatabaseBackupSnapshot snapshot,
-  ) => {
+    MusicDatabaseBackupSnapshot snapshot, {
+    required int archiveVersion,
+  }) => {
     'catalogRevision': snapshot.catalogRevision,
     'localRevision': snapshot.localRevision,
     'tracks': [for (final record in snapshot.tracks) _writeTrack(record)],
@@ -271,10 +292,16 @@ final class BackupArchiveCodec {
       for (final origin in snapshot.restoredPlaylistTombstones)
         {'libraryId': origin.libraryId, 'playlistId': origin.playlistId},
     ],
+    if (archiveVersion >= 3)
+      'trackReferences': [
+        for (final entry in snapshot.trackReferences.entries)
+          {'id': entry.key, 'reference': entry.value.toJson()},
+      ],
   };
 
   static MusicDatabaseBackupSnapshot _readDatabase(
     Object? value, {
+    required String sourceLibraryId,
     required int archiveVersion,
   }) {
     final object = _object(value, {
@@ -289,6 +316,7 @@ final class BackupArchiveCodec {
       'reservedIdentityIds',
       if (archiveVersion >= 2) 'restoredIdentityReservations',
       if (archiveVersion >= 2) 'restoredPlaylistTombstones',
+      if (archiveVersion >= 3) 'trackReferences',
     });
     final rawTracks = _list(object['tracks'], maximum: maxTracks);
     final rawFavorites = _list(object['favorites']);
@@ -302,6 +330,9 @@ final class BackupArchiveCodec {
     final rawPlaylistTombstones = archiveVersion >= 2
         ? _list(object['restoredPlaylistTombstones'])
         : const <Object?>[];
+    final rawReferences = archiveVersion >= 3
+        ? _list(object['trackReferences'])
+        : const <Object?>[];
     if (rawTracks.length +
             rawFavorites.length +
             rawPlaylists.length +
@@ -309,7 +340,8 @@ final class BackupArchiveCodec {
             rawHistory.length +
             rawReservations.length +
             rawRestoredReservations.length +
-            rawPlaylistTombstones.length >
+            rawPlaylistTombstones.length +
+            rawReferences.length >
         maxCollectionRows) {
       _tooLarge();
     }
@@ -320,6 +352,40 @@ final class BackupArchiveCodec {
     final trackIds = <String>{};
     for (final track in tracks) {
       if (!trackIds.add(track.track.id)) _invalid();
+    }
+    final references = <String, RestoredTrackReference>{};
+    final canonicalReferences = <String, RestoredTrackReference>{};
+    void retainReference(RestoredTrackReference reference) {
+      reference.validate();
+      final previous = canonicalReferences[reference.mappedId];
+      canonicalReferences[reference.mappedId] = previous == null
+          ? reference
+          : previous.mergedWith(reference);
+    }
+
+    for (final raw in rawReferences) {
+      final row = _object(raw, const {'id', 'reference'});
+      final id = _identity(row['id']);
+      if (references.containsKey(id)) _invalid();
+      final reference = RestoredTrackReference.fromJson(row['reference']);
+      references[id] = reference;
+      retainReference(reference);
+    }
+    // Keep the legacy codec's acceptance domain when reading/re-encoding v1/v2.
+    // V3 introduces canonical reference consistency. Restore still rejects a
+    // contradictory legacy identity before applying any library mutation.
+    if (archiveVersion >= 3) {
+      for (final record in tracks) {
+        final origin = backupTrackOrigin(sourceLibraryId, record.track);
+        final reference = RestoredTrackReference(
+          libraryId: origin.libraryId,
+          trackId: origin.trackId,
+          knownOrigin: origin,
+        );
+        final explicit = references[record.track.id];
+        if (explicit != null) explicit.mergedWith(reference);
+        retainReference(reference);
+      }
     }
     final favoriteIds = <String>{};
     final favorites = <BackupFavoriteRecord>[];
@@ -456,6 +522,7 @@ final class BackupArchiveCodec {
       reservedIdentityIds: reservations,
       restoredIdentityReservations: restoredReservations,
       restoredPlaylistTombstones: playlistTombstones,
+      trackReferences: references,
     );
   }
 

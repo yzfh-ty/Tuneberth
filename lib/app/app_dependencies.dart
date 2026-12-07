@@ -915,6 +915,7 @@ class AppDependencies {
         await playbackCoordinator.hydratePreparedSession(
           snapshot: preparedSession,
           tracks: preparation!.catalog.tracks,
+          trackReferences: preparation!.trackReferences,
         );
         // Async native setup cannot turn a released/replaced capability or a
         // changed preference target into a successfully prepared candidate.
@@ -931,7 +932,11 @@ class AppDependencies {
         });
       } else {
         try {
-          await playbackCoordinator.restoreSession();
+          final restoration = await database.captureSessionRestoration();
+          await playbackCoordinator.restoreSession(
+            availableTracks: restoration.tracks,
+            trackReferences: restoration.trackReferences,
+          );
         } catch (error) {
           debugPrint('恢复播放会话失败：${error.runtimeType}');
         }
