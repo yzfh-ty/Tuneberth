@@ -94,7 +94,14 @@ final class PreparedAppGraph {
     unawaited(() async {
       try {
         await _activating?.catchError((Object _) => _dependencies);
-        await _closeDependencies();
+        try {
+          await _closeDependencies();
+        } catch (_) {
+          // Activation can reach the process media session before its snapshot
+          // fails. Once graph resources are confirmed gone, release this
+          // residence so the process can finish optional media cleanup.
+          if (!_dependencies.hasReleasedGraphResources) rethrow;
+        }
         _lifecycle.retire();
         _lifecycle.finishRetirement();
         _closed = true;

@@ -51,6 +51,15 @@ final class BackupRestorePreview {
   int get historyCount => _archive.database.history.length;
   int get sessionEntryCount =>
       _archive.preferences.playbackSession?.queueIds.length ?? 0;
+
+  /// Compare the exact destination frozen in each preview's common settings
+  /// queue slot. A separate preference read could silently accept a change
+  /// that happened after the user-visible final preview was captured.
+  bool hasSameDestinationAs(BackupRestorePreview other) =>
+      identical(_owner, other._owner) &&
+      expectedCatalogRevision == other.expectedCatalogRevision &&
+      expectedLocalRevision == other.expectedLocalRevision &&
+      _destinationPreferences == other._destinationPreferences;
 }
 
 /// Coordinates a durable SQLite merge with deterministic preference recovery.

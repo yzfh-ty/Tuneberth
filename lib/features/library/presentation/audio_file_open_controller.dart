@@ -206,21 +206,45 @@ class AudioFileOpenController extends ChangeNotifier {
     }
     final selected = List<String>.unmodifiable(paths);
     if (!_accepting || selected.isEmpty) return Future.value();
+    return _schedule(
+      (library, playback) => _openPaths(selected, library, playback),
+    );
+  }
+
+  /// A process request reserves its complete graph continuation synchronously,
+  /// including a window-focus or ordering wait. Retirement may fence public
+  /// commands immediately afterward without revoking this accepted request.
+  /// Empty requests still reserve their activation acknowledgement.
+  Future<void> dispatchExternalPaths(
+    List<String> paths, {
+    Future<void> Function()? beforeOpen,
+  }) {
+    if (!_canAccept) return Future.error(StateError('播放器不能接收外部音频请求'));
+    final selected = List<String>.unmodifiable(paths);
     return _schedule((library, playback) async {
-      final result = await library.importLocalFiles(selected);
-      if (_closed) return;
-      if (result.tracks.isEmpty) {
-        _report(result.message);
-        return;
-      }
-      await playback.playQueue(result.tracks);
-      if (_closed) return;
-      _report(
-        result.failedCount + result.unsupportedCount + result.skippedCount > 0
-            ? '已打开 ${result.tracks.length} 首。${result.message}'
-            : '已打开 ${result.tracks.length} 首音频。',
-      );
+      await beforeOpen?.call();
+      if (selected.isNotEmpty) await _openPaths(selected, library, playback);
     });
+  }
+
+  Future<void> _openPaths(
+    List<String> selected,
+    LibraryContinuation library,
+    PlaybackContinuation playback,
+  ) async {
+    final result = await library.importLocalFiles(selected);
+    if (_closed) return;
+    if (result.tracks.isEmpty) {
+      _report(result.message);
+      return;
+    }
+    await playback.playQueue(result.tracks);
+    if (_closed) return;
+    _report(
+      result.failedCount + result.unsupportedCount + result.skippedCount > 0
+          ? '已打开 ${result.tracks.length} 首。${result.message}'
+          : '已打开 ${result.tracks.length} 首音频。',
+    );
   }
 
   Future<void> _openAndroidRequest(
