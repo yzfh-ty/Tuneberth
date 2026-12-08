@@ -66,8 +66,8 @@ class CrossfadePanel extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               supported
-                  ? '下一首提前淡入，上一首逐渐淡出。当前仅支持 Windows 本机文件；云端与 Android 文件授权来源仍使用普通衔接。'
-                  : '交叉淡化当前仅在 Windows 本机文件播放中开放，其他平台仍使用普通衔接。',
+                  ? '下一首提前淡入，上一首逐渐淡出。支持本地音频、已接入的云端来源和可定位的授权文档；不能安全重叠的来源继续使用普通衔接。'
+                  : '当前播放输出未提供交叉淡化，歌曲继续使用普通衔接。',
               key: const ValueKey('crossfade-description'),
               style: secondary,
             ),

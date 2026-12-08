@@ -54,6 +54,8 @@ final class _Deck implements CrossfadeDeck {
   Completer<void>? cancelBarrier;
   PlaybackSource? nativeSource;
   bool emitPlaying = true;
+  bool supportsHttp = true;
+  bool supportsDescriptors = false;
   @override
   Stream<PlaybackState> get states => updates.stream;
   @override
@@ -71,9 +73,10 @@ final class _Deck implements CrossfadeDeck {
   @override
   double get playbackRate => rate;
   @override
-  SuccessorCapability get successorCapability => const SuccessorCapability(
+  SuccessorCapability get successorCapability => SuccessorCapability(
     nativeAvailable: true,
-    supportsHttpSources: true,
+    supportsHttpSources: supportsHttp,
+    supportsFileDescriptors: supportsDescriptors,
   );
 
   void emit(PlaybackStatus status, {Duration? position, Duration? duration}) {
@@ -234,6 +237,8 @@ final class _Fixture {
   _Fixture({
     bool enabled = true,
     bool outputAvailable = true,
+    bool supportsHttpSources = false,
+    bool supportsFileDescriptors = false,
     Future<void> Function(CrossfadeDeck)? configure,
     Future<void> Function(Future<void> Function())? settingsGate,
     Duration startTimeout = const Duration(milliseconds: 60),
@@ -255,7 +260,11 @@ final class _Fixture {
           },
       runWhenSettingsConfirmed: settingsGate ?? (action) => action(),
       settings: CrossfadeSettings(enabled: enabled),
-      outputCapability: CrossfadeCapability(available: outputAvailable),
+      outputCapability: CrossfadeCapability(
+        available: outputAvailable,
+        supportsHttpSources: supportsHttpSources,
+        supportsFileDescriptors: supportsFileDescriptors,
+      ),
       elapsed: () => now,
       automaticTick: false,
       startTimeout: startTimeout,
@@ -318,6 +327,184 @@ extension on Completer<void> {
 Future<void> _flush() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  PlaybackSource httpSource(String id) => PlaybackSource(
+    trackId: id,
+    uri: Uri.https('music.test', '/same-source'),
+    headers: {'Authorization': 'credential-$id'},
+    expiresAt: DateTime.utc(2030),
+  );
+
+  test(
+    'HTTP overlap needs both host permission and a current deck bridge',
+    () async {
+      final defaultHost = _Fixture();
+      addTearDown(defaultHost.close);
+      await defaultHost.start();
+      expect(
+        defaultHost.engine.crossfadeCapability.supportsHttpSources,
+        isFalse,
+      );
+      await expectLater(
+        defaultHost.engine.prepareNext(
+          defaultHost.plan(source: httpSource('b')),
+        ),
+        throwsStateError,
+      );
+      expect(defaultHost.decks, isEmpty);
+
+      final missingBridge = _Fixture(supportsHttpSources: true);
+      addTearDown(missingBridge.close);
+      missingBridge.primary.supportsHttp = false;
+      await missingBridge.start();
+      expect(
+        missingBridge.engine.successorCapability.supportsHttpSources,
+        isFalse,
+      );
+      await expectLater(
+        missingBridge.engine.prepareNext(
+          missingBridge.plan(source: httpSource('b')),
+        ),
+        throwsStateError,
+      );
+      expect(missingBridge.decks, isEmpty);
+    },
+  );
+
+  test(
+    'paused standby is independently checked before receiving an HTTP source',
+    () async {
+      final f = _Fixture(supportsHttpSources: true);
+      addTearDown(f.close);
+      f.onCreate = (deck) => deck.supportsHttp = false;
+      await f.start();
+      final outgoing = f.engine.currentOccurrence;
+      await expectLater(
+        f.engine.prepareNext(f.plan(source: httpSource('b'))),
+        throwsStateError,
+      );
+      expect(f.incoming.loaded, isEmpty);
+      expect(f.incoming.disposed, isTrue);
+      expect(f.engine.currentOccurrence, same(outgoing));
+      expect(f.primary.paused, isFalse);
+      expect(f.primary.gain, 1);
+    },
+  );
+
+  test('HTTP current to file overlap keeps gain, identity, pause and seek boundaries', () async {
+    final f = _Fixture(supportsHttpSources: true);
+    addTearDown(f.close);
+    await f.engine.load(httpSource('a'));
+    await f.engine.play();
+    expect(f.engine.crossfadeCapability.available, isTrue);
+    expect(f.engine.successorCapability.supportsHttpSources, isTrue);
+    final transitions = <PlaybackTransition>[];
+    final tails = <OutgoingPlaybackEnded>[];
+    f.engine.transitions.listen(transitions.add);
+    f.engine.outgoingPlaybackEnded.listen(tails.add);
+    final plan = await f.arm();
+    f.primary.emit(
+      PlaybackStatus.playing,
+      position: const Duration(seconds: 6),
+    );
+    await f.engine.pump();
+    expect(transitions.single.toOccurrence, same(plan.toOccurrence));
+    expect(f.engine.currentOccurrence, same(plan.toOccurrence));
+    expect(f.primary.nativeSource!.headers['Authorization'], 'credential-a');
+    expect(f.incoming.nativeSource!.uri.isScheme('file'), isTrue);
+    expect(f.incoming.gain, greaterThan(0));
+    final gain = f.incoming.gain;
+    await f.engine.pause();
+    f.now += const Duration(seconds: 3);
+    await f.engine.pump();
+    expect(f.primary.paused, isTrue);
+    expect(f.incoming.paused, isTrue);
+    expect(f.incoming.gain, gain);
+    await f.engine.play();
+    await f.engine.seek(const Duration(seconds: 2));
+    expect(f.primary.disposed, isTrue);
+    expect(f.engine.currentOccurrence, same(plan.toOccurrence));
+    expect(f.incoming.state.position, const Duration(seconds: 2));
+    expect(f.incoming.gain, 1);
+    expect(tails.single.occurrence, same(plan.fromOccurrence));
+  });
+
+  test('a failed HTTP tail retires privately without replacing the local incoming item', () async {
+    final f = _Fixture(supportsHttpSources: true);
+    addTearDown(f.close);
+    await f.engine.load(httpSource('a'));
+    await f.engine.play();
+    final plan = await f.arm();
+    f.primary.emit(
+      PlaybackStatus.playing,
+      position: const Duration(seconds: 6),
+    );
+    await f.engine.pump();
+    final tails = <OutgoingPlaybackEnded>[];
+    f.engine.outgoingPlaybackEnded.listen(tails.add);
+    f.primary.emit(PlaybackStatus.error);
+    await _flush();
+    await f.engine.pump();
+    expect(f.primary.disposed, isTrue);
+    expect(f.engine.currentOccurrence, same(plan.toOccurrence));
+    expect(f.incoming.state.status, PlaybackStatus.playing);
+    expect(tails.single.completed, isFalse);
+  });
+
+  test(
+    'descriptor overlap is opt-in and refuses credential-bearing descriptors',
+    () async {
+      final f = _Fixture(supportsFileDescriptors: true);
+      addTearDown(f.close);
+      f.primary.supportsDescriptors = true;
+      f.onCreate = (deck) => deck.supportsDescriptors = true;
+      final source = PlaybackSource(trackId: 'a', uri: Uri.parse('fd://10'));
+      await f.engine.load(source);
+      await f.engine.play();
+      expect(f.engine.crossfadeCapability.available, isTrue);
+      expect(f.engine.successorCapability.supportsFileDescriptors, isTrue);
+      final retired = <PlaybackOccurrence>[];
+      f.engine.retiredOccurrences.listen(retired.add);
+      final invalid = f.plan(
+        source: PlaybackSource(
+          trackId: 'b',
+          uri: Uri.parse('fd://11'),
+          headers: {'Authorization': 'private'},
+        ),
+      );
+      await expectLater(f.engine.prepareNext(invalid), throwsStateError);
+      expect(retired.single, same(invalid.toOccurrence));
+      expect(f.decks, isEmpty);
+      expect(f.primary.disposed, isFalse);
+      expect(f.engine.currentOccurrence, same(invalid.fromOccurrence));
+    },
+  );
+
+  test(
+    'invalid descriptor preflight never retires a reused active occurrence',
+    () async {
+      final f = _Fixture(supportsFileDescriptors: true);
+      addTearDown(f.close);
+      f.primary.supportsDescriptors = true;
+      await f.engine.load(
+        PlaybackSource(trackId: 'a', uri: Uri.parse('fd://10')),
+      );
+      await f.engine.play();
+      final retired = <PlaybackOccurrence>[];
+      f.engine.retiredOccurrences.listen(retired.add);
+      final occurrence = f.engine.currentOccurrence!;
+      final invalid = SuccessorPlan(
+        planToken: Object(),
+        fromOccurrence: occurrence,
+        toOccurrence: occurrence,
+        source: PlaybackSource(trackId: 'a', uri: Uri.parse('fd://11')),
+        strategy: SuccessorTransitionStrategy.crossfade,
+      );
+      await expectLater(f.engine.prepareNext(invalid), throwsStateError);
+      expect(retired, isEmpty);
+      expect(f.primary.disposed, isFalse);
+    },
+  );
+
   test('delegated native transition updates source capability before enabling overlap', () async {
     final f = _Fixture(enabled: false);
     addTearDown(f.close);

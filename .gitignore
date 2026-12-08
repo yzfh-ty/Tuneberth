@@ -86,6 +86,7 @@ Desktop.ini
 /credentials/
 android/key.properties
 android/local.properties
+android/**/.uuid
 
 # Distribution output
 /dist/

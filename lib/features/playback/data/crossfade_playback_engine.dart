@@ -11,8 +11,8 @@ import '../domain/playback_transition.dart';
 /// does not infer audible overlap from a Player's playing property and is not
 /// enabled in the application until common-output platform validation passes.
 ///
-/// The initial overlap path intentionally accepts local files only. The normal
-/// single-deck native successor path remains available when overlap is off.
+/// HTTP and descriptor overlap require explicit host and per-deck support.
+/// The normal single-deck successor path remains available when overlap is off.
 final class CrossfadePlaybackEngine
     implements
         PlaybackEngine,
@@ -112,11 +112,18 @@ final class CrossfadePlaybackEngine
       ? _settings.duration + const Duration(seconds: 5)
       : const Duration(seconds: 5);
 
-  bool _isLocal(PlaybackSource? source) =>
-      source != null &&
-      source.uri.isScheme('file') &&
-      source.headers.isEmpty &&
-      source.expiresAt == null;
+  bool _supportsOverlapSource(PlaybackSource? source, CrossfadeDeck deck) {
+    if (source == null || !outputCapability.supportsSource(source)) {
+      return false;
+    }
+    if (source.uri.isScheme('http') || source.uri.isScheme('https')) {
+      return deck.successorCapability.supportsHttpSources;
+    }
+    if (source.uri.isScheme('fd')) {
+      return deck.successorCapability.supportsFileDescriptors;
+    }
+    return source.uri.isScheme('file');
+  }
 
   bool get _sourceConfirmed =>
       _occurrence != null &&
@@ -134,14 +141,20 @@ final class CrossfadePlaybackEngine
         _sourceConfirmed &&
         _outputConfirmed &&
         outputCapability.available &&
-        _isLocal(_current.source),
+        _supportsOverlapSource(_current.source, _current.deck),
     outputVerified: outputCapability.outputVerified,
+    supportsHttpSources:
+        outputCapability.supportsHttpSources &&
+        _current.deck.successorCapability.supportsHttpSources,
+    supportsFileDescriptors:
+        outputCapability.supportsFileDescriptors &&
+        _current.deck.successorCapability.supportsFileDescriptors,
     unavailableReason: !outputCapability.available
         ? outputCapability.unavailableReason ?? '当前输出尚未开放双播放器重叠'
         : !_sourceConfirmed
         ? '当前音源尚未确认装载'
-        : !_isLocal(_current.source)
-        ? '交叉淡化当前仅支持无凭据的本机文件'
+        : !_supportsOverlapSource(_current.source, _current.deck)
+        ? '当前来源未提供已确认的独立传输或描述符生命周期'
         : null,
   );
 
@@ -162,7 +175,9 @@ final class CrossfadePlaybackEngine
     }
     return SuccessorCapability(
       nativeAvailable: _occurrence != null && _rateConfirmed,
-      unavailableReason: '交叉淡化只准备本机文件，重叠尾部退休后才能准备下一项',
+      supportsHttpSources: crossfadeCapability.supportsHttpSources,
+      supportsFileDescriptors: crossfadeCapability.supportsFileDescriptors,
+      unavailableReason: '交叉淡化需独立播放资源，重叠尾部退休后才能准备下一项',
     );
   }
 
@@ -333,6 +348,7 @@ final class CrossfadePlaybackEngine
     _wantsPlaying = false;
     _playIntent++;
     final stale = _takeCandidate();
+    var handedToDeck = false;
     final pausing = _pauseOwners();
     unawaited(pausing.catchError((Object _) {}));
     return _enqueue(() async {
@@ -349,6 +365,7 @@ final class CrossfadePlaybackEngine
         slot.source = source;
         slot.occurrence = occurrence;
         slot.readers[occurrence.token] = occurrence;
+        handedToDeck = true;
         await slot.deck.loadOccurrence(source, occurrence, position: position);
         if (generation != _generation) return;
         final state = slot.deck.lastPlaybackState;
@@ -386,24 +403,57 @@ final class CrossfadePlaybackEngine
           );
         }
         Error.throwWithStackTrace(error, stack);
+      } finally {
+        // Configuration, cancellation or supersession may finish before the
+        // descriptor ever reaches a deck. Its published logical identity is
+        // not a native reader; release that new loan without touching old ones.
+        if (!handedToDeck && source.uri.isScheme('fd')) {
+          _publishRetirement(occurrence);
+        }
       }
     });
   }
 
+  Future<PreparedSuccessor> _rejectPreparation(
+    SuccessorPlan plan,
+    Object error,
+  ) {
+    _retireUnhandedDescriptor(plan);
+    return Future.error(error);
+  }
+
+  void _retireUnhandedDescriptor(SuccessorPlan plan) {
+    if (!plan.source.uri.isScheme('fd')) return;
+    final token = plan.toOccurrence.token;
+    // Invalid plans cannot retire an active, prepared or previously borrowed
+    // occurrence merely by reusing its identity.
+    if (identical(token, _occurrence?.token) ||
+        identical(token, _candidate?.plan.toOccurrence.token) ||
+        _slots.any((slot) => slot.readers.containsKey(token)) ||
+        _nativePlans.values.any(
+          (value) => identical(value.toOccurrence.token, token),
+        )) {
+      return;
+    }
+    _publishRetirement(plan.toOccurrence);
+  }
+
   @override
   Future<PreparedSuccessor> prepareNext(SuccessorPlan plan) {
-    if (_disposed) return Future.error(StateError('播放引擎已关闭'));
+    if (_disposed) return _rejectPreparation(plan, StateError('播放引擎已关闭'));
     if (_settingsChanges != 0) {
-      return Future.error(StateError('交叉淡化设置正在更新'));
+      return _rejectPreparation(plan, StateError('交叉淡化设置正在更新'));
     }
-    if (!_sourceConfirmed) return Future.error(StateError('当前音源尚未确认装载'));
+    if (!_sourceConfirmed) {
+      return _rejectPreparation(plan, StateError('当前音源尚未确认装载'));
+    }
     if (plan.strategy != SuccessorTransitionStrategy.crossfade) {
       if (_candidate != null ||
           _tail != null ||
           _secondary != null ||
           !_rateConfirmed ||
           !_outputConfirmed) {
-        return Future.error(StateError('上一段重叠资源尚未退休'));
+        return _rejectPreparation(plan, StateError('上一段重叠资源尚未退休'));
       }
       final slot = _current;
       _nativePlans.clear();
@@ -426,18 +476,21 @@ final class CrossfadePlaybackEngine
     if (!_settings.enabled ||
         !crossfadeCapability.available ||
         !successorCapability.supportsSource(plan.source) ||
-        !_isLocal(plan.source) ||
+        !crossfadeCapability.supportsSource(plan.source) ||
         !_wantsPlaying ||
         !identical(plan.fromOccurrence.token, _occurrence?.token) ||
         identical(plan.fromOccurrence.token, plan.toOccurrence.token) ||
         plan.toOccurrence.trackId != plan.source.trackId) {
-      return Future.error(StateError('当前来源、输出或播放身份不允许交叉淡化'));
+      return _rejectPreparation(plan, StateError('当前来源、输出或播放身份不允许交叉淡化'));
     }
     final duration = plan.crossfadeDuration == Duration.zero
         ? _settings.duration
         : plan.crossfadeDuration;
     if (duration <= Duration.zero || duration > const Duration(seconds: 12)) {
-      return Future.error(ArgumentError.value(duration, 'crossfadeDuration'));
+      return _rejectPreparation(
+        plan,
+        ArgumentError.value(duration, 'crossfadeDuration'),
+      );
     }
     final candidate = _CrossfadeCandidate(plan, _generation, duration);
     _candidate = candidate;
@@ -449,9 +502,13 @@ final class CrossfadePlaybackEngine
         candidate.slot = slot;
         await _ensureConfigured(slot);
         if (!_candidateCurrent(candidate)) throw StateError('下一首计划已失效');
+        if (!_supportsOverlapSource(plan.source, slot.deck)) {
+          throw StateError('备用播放器未确认该来源的独立播放资源');
+        }
         slot.source = plan.source;
         slot.occurrence = plan.toOccurrence;
         slot.readers[plan.toOccurrence.token] = plan.toOccurrence;
+        candidate.handedToDeck = true;
         await slot.deck.loadOccurrence(plan.source, plan.toOccurrence);
         if (!_candidateCurrent(candidate)) throw StateError('下一首计划已失效');
         final state = slot.deck.lastPlaybackState;
@@ -509,7 +566,12 @@ final class CrossfadePlaybackEngine
 
   Future<void> _discardCandidate(_CrossfadeCandidate? candidate) async {
     final slot = candidate?.slot;
-    if (slot == null || identical(slot, _current) || slot.closed) return;
+    if (slot == null || identical(slot, _current) || slot.closed) {
+      if (candidate != null && !candidate.handedToDeck) {
+        _retireUnhandedDescriptor(candidate.plan);
+      }
+      return;
+    }
     // Successful player destruction is the final proof for readers that never
     // generated END_FILE. Stop/remove acknowledgements are not used as proof.
     try {
@@ -518,6 +580,10 @@ final class CrossfadePlaybackEngine
       _wantsPlaying = false;
       await _pauseOwnersBestEffort();
       rethrow;
+    } finally {
+      if (candidate != null && !candidate.handedToDeck) {
+        _retireUnhandedDescriptor(candidate.plan);
+      }
     }
     if (identical(_secondary, slot)) _secondary = null;
   }
@@ -1131,6 +1197,7 @@ final class _CrossfadeCandidate {
   bool armed = false;
   bool starting = false;
   bool failed = false;
+  bool handedToDeck = false;
 }
 
 final class _OutgoingTail {

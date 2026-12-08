@@ -59,8 +59,28 @@ class SafPlaybackEngine
       _crossfade?.crossfadeSettings ?? const CrossfadeSettings();
 
   @override
-  CrossfadeCapability get crossfadeCapability =>
-      _crossfade?.crossfadeCapability ?? CrossfadeCapability.unsupported;
+  CrossfadeCapability get crossfadeCapability {
+    final native =
+        _crossfade?.crossfadeCapability ?? CrossfadeCapability.unsupported;
+    final currentLease = _leaseOwners[currentOccurrence?.token];
+    final safe =
+        !_disposed &&
+        !_sourceChanging &&
+        _failedReleases.isEmpty &&
+        _awaitingRetirement.isEmpty &&
+        (currentLease == null ||
+            (currentLease.seekable &&
+                _lifetime != null &&
+                native.supportsFileDescriptors));
+    return CrossfadeCapability(
+      available: native.available && safe,
+      outputVerified: native.outputVerified,
+      supportsHttpSources: native.supportsHttpSources,
+      supportsFileDescriptors:
+          native.supportsFileDescriptors && _lifetime != null,
+      unavailableReason: safe ? native.unavailableReason : '文档资源尚未确认可定位或安全退休',
+    );
+  }
 
   @override
   Duration get successorPreparationLeadTime =>

@@ -76,18 +76,33 @@ final class CrossfadeSettings {
 
 /// Output availability is supplied by the host, never inferred from opening
 /// two Player objects. Unverified experimental output is labelled explicitly.
-/// This first implementation overlaps credential-free local files only.
+/// Source support is explicit: HTTP requires an occurrence-local transport,
+/// and descriptors require independently confirmed reader retirement.
 final class CrossfadeCapability {
   const CrossfadeCapability({
     required this.available,
     this.outputVerified = false,
+    this.supportsHttpSources = false,
+    this.supportsFileDescriptors = false,
     this.unavailableReason,
   });
 
   static const unsupported = CrossfadeCapability(available: false);
   final bool available;
   final bool outputVerified;
+  final bool supportsHttpSources;
+  final bool supportsFileDescriptors;
   final String? unavailableReason;
+
+  bool supportsSource(PlaybackSource source) {
+    if (!available) return false;
+    if (source.uri.isScheme('http') || source.uri.isScheme('https')) {
+      return supportsHttpSources;
+    }
+    if (source.headers.isNotEmpty || source.expiresAt != null) return false;
+    return source.uri.isScheme('file') ||
+        (supportsFileDescriptors && source.uri.isScheme('fd'));
+  }
 }
 
 /// A playback-history boundary, not a native-reader retirement notification.

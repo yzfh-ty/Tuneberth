@@ -154,7 +154,7 @@ void main() {
           .onChanged,
       isNull,
     );
-    expect(find.textContaining('其他平台仍使用普通衔接'), findsOneWidget);
+    expect(find.textContaining('当前播放输出未提供交叉淡化'), findsOneWidget);
     expect(find.byKey(const ValueKey('crossfade-retry')), findsNothing);
   });
 

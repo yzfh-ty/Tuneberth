@@ -7,7 +7,6 @@ import '../core/lifecycle/runtime_graph_lifecycle.dart';
 import '../core/storage/music_database_restore.dart';
 
 import 'package:flutter/foundation.dart';
-import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
 
 import '../core/auth/auth_session.dart';
@@ -42,12 +41,9 @@ import '../features/offline/domain/offline_downloads.dart';
 import '../features/offline/presentation/offline_directory_controller.dart';
 import '../features/playback/data/audio_focus_playback_engine.dart';
 import '../features/playback/data/audio_session_focus.dart';
-import '../features/playback/data/composite_audio_settings.dart';
 import '../features/playback/data/crossfade_playback_engine.dart';
 import '../features/playback/data/media_kit_playback_engine.dart';
-import '../features/playback/data/mpv_equalizer_backend.dart';
-import '../features/playback/data/mpv_replay_gain_backend.dart';
-import '../features/playback/data/playback_http_source_bridge.dart';
+import '../features/playback/data/native_playback_audio.dart';
 import '../features/playback/data/saf_playback_engine.dart';
 import '../features/playback/domain/crossfade_control.dart';
 import '../features/playback/domain/playback_engine.dart';
@@ -778,15 +774,16 @@ class AppDependencies {
       }
       final createAudio = environment.createAudio;
       final AppGraphAudio? suppliedAudio;
-      final _NativePlaybackAudio? nativeAudio;
+      final NativePlaybackAudio? nativeAudio;
       final MediaKitPlaybackEngine? nativeEngine;
       PlaybackEngine engine;
       if (createAudio == null) {
         MediaKitPlaybackEngine.ensureInitialized();
         suppliedAudio = null;
-        nativeAudio = _NativePlaybackAudio(
+        nativeAudio = NativePlaybackAudio(
           gateway: gateway,
-          enableCompositeSettings: Platform.isWindows,
+          enableCompositeSettings:
+              Platform.isWindows || Platform.isLinux || Platform.isAndroid,
         );
         cleanup.nativeAudio = nativeAudio.closeAfterInitializationFailure;
         nativeEngine = nativeAudio.createDeck();
@@ -840,7 +837,9 @@ class AppDependencies {
           outputCapability: const CrossfadeCapability(
             available: true,
             outputVerified: false,
-            unavailableReason: 'Windows 本机文件交叉淡化为实验功能，尚未验证所有音频设备',
+            supportsHttpSources: true,
+            supportsFileDescriptors: true,
+            unavailableReason: '双播放器交叉淡化为实验功能，尚未验证所有平台和音频设备',
           ),
         );
       }
@@ -1470,96 +1469,4 @@ final class _BuiltAppGraph {
   final AppGraphConstruction? construction;
   final Future<void> Function()? activate;
   final Future<void> Function()? closeCandidate;
-}
-
-/// Owns native per-deck resources. A second player never shares a transport
-/// lease registry or HTTP bridge with the primary player.
-final class _NativePlaybackAudio {
-  _NativePlaybackAudio({
-    required this.gateway,
-    required bool enableCompositeSettings,
-  }) : settings = enableCompositeSettings ? CompositeAudioSettings() : null;
-
-  final Cloud115Gateway gateway;
-  final CompositeAudioSettings? settings;
-  final _players = Map<MediaKitPlaybackEngine, Player>.identity();
-  final _registered = Set<MediaKitPlaybackEngine>.identity();
-
-  MediaKitPlaybackEngine createDeck() {
-    final player = Player(
-      configuration: const PlayerConfiguration(title: 'Tuneberth', osc: false),
-    );
-    final engine = MediaKitPlaybackEngine(
-      player: player,
-      httpSourceBridge: PlaybackHttpSourceBridge(),
-      httpSessionEpoch: () => gateway.sessionEpoch,
-      resolveHttpSource: (source, forceRefresh) =>
-          gateway.resolvePlayback(source.trackId, forceRefresh: forceRefresh),
-    );
-    _players[engine] = player;
-    return engine;
-  }
-
-  Future<void> configureDeck(CrossfadeDeck deck) async {
-    if (deck is! MediaKitPlaybackEngine || !_players.containsKey(deck)) {
-      throw StateError('Unknown native audio deck');
-    }
-    if (_registered.contains(deck)) return;
-    final owner = settings;
-    final native = _players[deck]!.platform;
-    if (owner == null || native is! NativePlayer) {
-      throw StateError('Native crossfade audio settings are unavailable');
-    }
-    await deck.initializeNativeCapabilities();
-    await owner.register(
-      CompositeAudioSettingsParticipant(
-        id: deck,
-        equalizer: deck.equalizerBackend as MpvEqualizerBackend,
-        replayGain: deck.replayGainBackend as MpvReplayGainBackend,
-        confirmSilent: () async {
-          await deck.pause();
-          await deck.setTransitionGain(0);
-          if (await native.getProperty('pause') != 'yes' ||
-              !deck.transitionGainConfirmed ||
-              double.tryParse(await native.getProperty('volume')) != 0) {
-            throw StateError('Silent native audio deck was not confirmed');
-          }
-        },
-        pause: deck.pause,
-      ),
-    );
-    _registered.add(deck);
-  }
-
-  Future<void> onDeckDisposed(CrossfadeDeck deck) async {
-    await settings?.unregister(deck);
-    _registered.remove(deck);
-    _players.remove(deck);
-  }
-
-  Future<void> invalidateHttpSources() async {
-    // Invoke every invalidation before awaiting so another deck cannot retain
-    // an old account's lease while the first native reader finishes closing.
-    final invalidations = [
-      for (final deck in _players.keys.toList()) deck.invalidateHttpSources(),
-    ];
-    await Future.wait(invalidations);
-  }
-
-  Future<void> closeAfterInitializationFailure() async {
-    Object? failure;
-    StackTrace? failureStack;
-    for (final deck in _players.keys.toList()) {
-      try {
-        await deck.dispose();
-        await onDeckDisposed(deck);
-      } catch (error, stack) {
-        // Do not claim retirement or unregister a native owner that failed.
-        failure ??= error;
-        failureStack ??= stack;
-      }
-    }
-    if (_players.isEmpty) await settings?.close();
-    if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
-  }
 }
