@@ -29,6 +29,8 @@ class TrackListTile extends StatelessWidget {
     this.onDownload,
     this.downloadLabel,
     this.onRemoveDownload,
+    this.onEditMetadata,
+    this.editMetadataEnabled = true,
     this.selected,
     this.onSelect,
   });
@@ -47,6 +49,8 @@ class TrackListTile extends StatelessWidget {
   final VoidCallback? onDownload;
   final String? downloadLabel;
   final VoidCallback? onRemoveDownload;
+  final VoidCallback? onEditMetadata;
+  final bool editMetadataEnabled;
 
   /// Non-null shows a checkbox and uses row taps to change selection.
   final bool? selected;
@@ -199,9 +203,17 @@ class TrackListTile extends StatelessWidget {
                         onRemoveDownload?.call();
                       case 'removeLibrary':
                         onRemoveFromLibrary?.call();
+                      case 'editMetadata':
+                        if (editMetadataEnabled) onEditMetadata?.call();
                     }
                   },
                   itemBuilder: (_) => [
+                    if (onEditMetadata != null)
+                      PopupMenuItem(
+                        value: 'editMetadata',
+                        enabled: editMetadataEnabled,
+                        child: const Text('编辑歌曲信息'),
+                      ),
                     if (onPlayNext != null)
                       const PopupMenuItem(value: 'next', child: Text('下一首播放')),
                     const PopupMenuItem(value: 'queue', child: Text('添加到播放队列')),

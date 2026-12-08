@@ -760,7 +760,16 @@ void main() {
       await database.close();
       connections.remove(database);
       // Reconstruct real v7: this table and its own triggers did not exist.
+      await raw.execute('DROP TABLE track_metadata_override');
       await raw.execute('DROP TABLE restored_track_reference');
+      expect(
+        await raw.query(
+          'sqlite_master',
+          where: 'name = ? OR tbl_name = ?',
+          whereArgs: ['track_metadata_override', 'track_metadata_override'],
+        ),
+        isEmpty,
+      );
       await raw.execute('PRAGMA user_version = 7');
       database = await open();
       final after = await database.getBackupSnapshot();
@@ -771,12 +780,13 @@ void main() {
       expect(after.trackReferences, {_known.mappedId: _known});
       expect(
         (await raw.rawQuery('PRAGMA user_version')).single.values.single,
-        8,
+        9,
       );
       final gates = await raw.rawQuery(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_restored_track_reference_%'",
       );
       expect(gates, hasLength(3));
+      expect(after.metadataOverrides, isEmpty);
     });
   });
 }

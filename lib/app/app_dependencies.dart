@@ -152,7 +152,11 @@ class AppDependencies {
     }
     _downloadCommands = offlineDownloads == null
         ? null
-        : AppDownloadCommands(downloads: offlineDownloads);
+        : AppDownloadCommands(
+            downloads: offlineDownloads,
+            sourceTrack: (selected) =>
+                libraryController.sourceTrackForId(selected.id),
+          );
     if (saveAccountAppId != null) {
       preferences?.delegateOpen115AppIdWrites(_accountCommands.saveAppId);
     }
@@ -452,7 +456,7 @@ class AppDependencies {
     if (!_lifecycle.isActive) return;
     if (_playbackLibraryRevision == libraryController.tracksRevision) return;
     _playbackLibraryRevision = libraryController.tracksRevision;
-    playbackCoordinator.updateLibraryTracks(libraryController.rawTracks);
+    playbackCoordinator.updateLibraryTracks(libraryController.effectiveTracks);
   }
 
   Future<LocalFolderRelocationOutcome?> relocateLocalFolder(
@@ -950,7 +954,7 @@ class AppDependencies {
       if (prepared) {
         await playbackCoordinator.hydratePreparedSession(
           snapshot: preparedSession,
-          tracks: preparation!.catalog.tracks,
+          tracks: libraryController.effectiveTracks,
           trackReferences: preparation!.trackReferences,
         );
         // Async native setup cannot turn a released/replaced capability or a
@@ -1097,7 +1101,7 @@ class AppDependencies {
             if (track.isCloud) gateway.registerKnownTrack(track);
           }
           playbackCoordinator.refreshPreparedCatalogForActivation(
-            libraryController.rawTracks,
+            libraryController.effectiveTracks,
           );
           // The strict activation snapshot already uses this catalog. A later
           // loading/account notification with the same revision must not

@@ -88,9 +88,18 @@ BackupTrackRecord _restoredLocal() => BackupTrackRecord(
   updatedAtMillis: 1,
 );
 
+Uint8List _v3Bytes(BackupArchive archive) {
+  // This suite exercises the historical v3 contract, not today's writer.
+  // Never drop a user override (including an explicit reset) to forge v3.
+  expect(archive.database.metadataOverrides, isEmpty);
+  final bytes = _codec.legacyVersionBytes(archive).first;
+  expect((jsonDecode(utf8.decode(bytes)) as Map)['version'], 3);
+  return bytes;
+}
+
 Map<String, dynamic> _payload([BackupArchive? archive]) {
   final envelope = jsonDecode(
-    utf8.decode(_codec.encode(archive ?? _archive())),
+    utf8.decode(_v3Bytes(archive ?? _archive())),
   ) as Map<String, dynamic>;
   return jsonDecode(envelope['payload'] as String) as Map<String, dynamic>;
 }
@@ -217,15 +226,18 @@ void main() {
 
   group('archive v3 reference contract', () {
     test('empty references are explicit in v3 and roundtrip', () {
-      final bytes = _codec.encode(_archive());
+      final bytes = _v3Bytes(_archive());
       final envelope = jsonDecode(utf8.decode(bytes)) as Map;
       final payload = jsonDecode(envelope['payload'] as String) as Map;
 
-      expect(BackupArchiveCodec.version, 3);
+      expect(
+        (payload['database'] as Map).containsKey('metadataOverrides'),
+        isFalse,
+      );
       expect(envelope['version'], 3);
       expect(payload['database']['trackReferences'], isEmpty);
       expect(_codec.decode(bytes).database.trackReferences, isEmpty);
-      expect(_codec.encode(_codec.decode(bytes)), bytes);
+      expect(_v3Bytes(_codec.decode(bytes)), bytes);
     });
 
     test('unknown and known references preserve raw keys and flat origins', () {
@@ -235,7 +247,7 @@ void main() {
           'raw:known': _knownReference,
         },
       );
-      final bytes = _codec.encode(original);
+      final bytes = _v3Bytes(original);
       final result = _codec.decode(bytes);
 
       expect(
@@ -254,7 +266,7 @@ void main() {
         result.database.trackReferences['raw:known']!.knownOrigin,
         _knownOrigin,
       );
-      expect(_codec.encode(result), bytes);
+      expect(_v3Bytes(result), bytes);
       final rows = _payload(original)['database']['trackReferences'] as List;
       expect(rows.first, {
         'id': 'raw:missing',
@@ -270,7 +282,7 @@ void main() {
         };
         final original = _archive(references: values);
         values.clear();
-        final result = _codec.decode(_codec.encode(original));
+        final result = _codec.decode(_v3Bytes(original));
 
         expect(original.database.trackReferences, {'raw': _unknownReference});
         expect(result.database.trackReferences, {'raw': _unknownReference});
@@ -287,7 +299,7 @@ void main() {
 
     test('references never synthesize playable tracks or clear quarantine', () {
       final referencesOnly = _codec.decode(
-        _codec.encode(_archive(references: const {'raw': _knownReference})),
+        _v3Bytes(_archive(references: const {'raw': _knownReference})),
       );
       expect(referencesOnly.database.tracks, isEmpty);
       expect(
@@ -297,7 +309,7 @@ void main() {
 
       final unresolved = _codec
           .decode(
-            _codec.encode(
+            _v3Bytes(
               _archive(
                 references: {_knownReference.mappedId: _knownReference},
                 tracks: [_restoredLocal()],
@@ -326,7 +338,7 @@ void main() {
         ),
       );
       final result = _codec.decode(
-        _codec.encode(
+        _v3Bytes(
           _archive(
             references: {
               'first:alias': unpinned,
@@ -355,7 +367,7 @@ void main() {
         ),
       );
       final result = _codec.decode(
-        _codec.encode(
+        _v3Bytes(
           _archive(
             references: const {'local:raw': reference},
             tracks: [_rawLocal(pinned: true)],
@@ -379,7 +391,7 @@ void main() {
       );
 
       expect(
-        () => _codec.encode(
+        () => _v3Bytes(
           _archive(
             references: const {'local:raw': reference},
             tracks: [_rawLocal()],
@@ -515,13 +527,11 @@ void main() {
         );
         expect(reference.validate, throwsFormatException);
         expect(
-          () => _codec.encode(_archive(references: {'alias': reference})),
+          () => _v3Bytes(_archive(references: {'alias': reference})),
           throwsA(_failure(BackupArchiveFailure.invalid)),
         );
         expect(
-          () => _codec.encode(
-            _archive(references: {invalidId: _unknownReference}),
-          ),
+          () => _v3Bytes(_archive(references: {invalidId: _unknownReference})),
           throwsA(_failure(BackupArchiveFailure.invalid)),
         );
       }
@@ -539,7 +549,7 @@ void main() {
       );
 
       expect(
-        () => _codec.encode(original),
+        () => _v3Bytes(original),
         throwsA(_failure(BackupArchiveFailure.tooLarge)),
       );
     });
@@ -574,6 +584,26 @@ void main() {
   });
 
   group('strict older archive contracts', () {
+    for (final version in [1, 2, 3]) {
+      test('v$version rejects the v4 metadata collection even when empty', () {
+        final payload = _payload(_archive(tracks: [_rawLocal()]));
+        final database = payload['database'] as Map;
+        if (version < 3) database.remove('trackReferences');
+        if (version < 2) {
+          database.remove('restoredIdentityReservations');
+          database.remove('restoredPlaylistTombstones');
+          for (final track in database['tracks'] as List) {
+            (track as Map).remove('restoredFrom');
+          }
+        }
+        database['metadataOverrides'] = <Object?>[];
+        expect(
+          () => _codec.decode(_wrap(payload, version: version)),
+          throwsA(_failure(BackupArchiveFailure.invalid)),
+        );
+      });
+    }
+
     test(
       'v2 preserves old alias acceptance and bytes while v3 rejects conflicts',
       () {
@@ -597,7 +627,7 @@ void main() {
           orderedEquals(legacyBytes),
         );
         expect(
-          () => _codec.encode(decoded),
+          () => _v3Bytes(decoded),
           throwsA(_failure(BackupArchiveFailure.invalid)),
         );
 
@@ -633,7 +663,7 @@ void main() {
 
       expect(result.database.trackReferences, isEmpty);
       expect(result.database.tracks.single.track.id, 'local:raw');
-      expect(jsonDecode(utf8.decode(_codec.encode(result)))['version'], 3);
+      expect(jsonDecode(utf8.decode(_v3Bytes(result)))['version'], 3);
     });
 
     test('v1 without v2 or v3 fields remains readable', () {

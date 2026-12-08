@@ -1,5 +1,6 @@
 import 'music_track.dart';
 import 'track_search.dart';
+import 'track_metadata_override.dart';
 
 enum LibrarySourceFilter { all, cloud115, local, unresolved }
 
@@ -56,6 +57,7 @@ abstract final class LibraryMerge {
     String keyword = '',
     LibrarySourceFilter sourceFilter = LibrarySourceFilter.all,
     LibrarySortOrder sortOrder = LibrarySortOrder.title,
+    Map<String, TrackMetadataOverride> metadataOverrides = const {},
   }) {
     final filteredSources = switch (sourceFilter) {
       LibrarySourceFilter.all => sourceTracks,
@@ -134,9 +136,15 @@ abstract final class LibraryMerge {
       filteredSources.length,
     );
 
+    // Source tags retain their identity role in conservative fuzzy matching.
+    // User labels affect display/search/grouping only after selecting winners.
+    final effective = [
+      for (final track in deduped)
+        metadataOverrides[track.id]?.apply(track) ?? track,
+    ];
     final visible = keyword.trim().isEmpty
-        ? deduped
-        : TrackSearch.filter(deduped, keyword);
+        ? effective
+        : TrackSearch.filter(effective, keyword);
 
     visible.sort((a, b) => _compareSort(a, b, sortOrder));
 

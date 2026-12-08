@@ -11,6 +11,7 @@ import '../domain/library_catalog_snapshot.dart';
 import '../domain/library_repository.dart';
 import '../domain/local_folder_relocation.dart';
 import '../domain/music_playlist.dart';
+import '../domain/track_metadata_override.dart';
 import '../domain/music_track.dart';
 import 'local_audio_file_import.dart';
 import 'local_library_scanner.dart';
@@ -408,20 +409,34 @@ class TuneberthLibraryRepository implements LibraryRepository {
 
   @override
   Future<List<MusicTrack>> loadTracks() async {
-    final all = await _database.getAllTracks();
+    final snapshot = await _database.getCatalogSnapshot();
+    final all = snapshot.tracks;
     for (final track in all) {
       if (track.isCloud) {
         _cloudGateway.registerKnownTrack(track);
       }
     }
-    return LibraryMerge.merge(all).tracks;
+    return LibraryMerge.merge(
+      all,
+      metadataOverrides: snapshot.metadataOverrides,
+    ).tracks;
   }
 
   @override
   Future<List<MusicTrack>> search(String query) async {
-    final all = await _database.getAllTracks();
-    return LibraryMerge.merge(all, keyword: query).tracks;
+    final snapshot = await _database.getCatalogSnapshot();
+    return LibraryMerge.merge(
+      snapshot.tracks,
+      keyword: query,
+      metadataOverrides: snapshot.metadataOverrides,
+    ).tracks;
   }
+
+  Future<void> saveMetadataOverride(
+    MusicTrack expectedSource,
+    TrackMetadataOverride? expectedOverride,
+    TrackMetadataOverride? value,
+  ) => _database.saveMetadataOverride(expectedSource, expectedOverride, value);
 
   Future<List<MusicTrack>> loadAllRawTracks() async {
     final all = await _database.getAllTracks();

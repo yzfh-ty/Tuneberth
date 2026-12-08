@@ -233,7 +233,7 @@ void main() {
     final bytes = _codec.encode(original);
     final envelope = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
     expect(envelope['format'], 'tuneberth.backup');
-    expect(envelope['version'], 3);
+    expect(envelope['version'], BackupArchiveCodec.version);
     expect(envelope.keys.toSet(), {'format', 'version', 'payload', 'sha256'});
     expect(
       envelope['sha256'],
@@ -312,6 +312,7 @@ void main() {
     database.remove('restoredIdentityReservations');
     database.remove('restoredPlaylistTombstones');
     database.remove('trackReferences');
+    database.remove('metadataOverrides');
     for (final track in database['tracks'] as List) {
       (track as Map).remove('restoredFrom');
     }
@@ -350,7 +351,10 @@ void main() {
       restored.preferences.playbackSession!.position.inMicroseconds,
       12000123,
     );
-    expect(jsonDecode(utf8.decode(_codec.encode(restored)))['version'], 3);
+    expect(
+      jsonDecode(utf8.decode(_codec.encode(restored)))['version'],
+      BackupArchiveCodec.version,
+    );
   });
 
   test(
@@ -541,7 +545,7 @@ void main() {
     );
   });
 
-  for (final version in [-1, 0, 4, 2147483647]) {
+  for (final version in [-1, 0, BackupArchiveCodec.version + 1, 2147483647]) {
     test('unknown version $version is explicit and never guessed', () {
       final envelope = _envelope()..['version'] = version;
       expect(
@@ -695,8 +699,8 @@ void main() {
   test('duplicate and escaped-equivalent JSON keys cannot shadow fields', () {
     final envelope = utf8.decode(_codec.encode(_archive()));
     final duplicateEnvelope = envelope.replaceFirst(
-      '"version":3',
-      '"version":1,"version":3',
+      '"version":${BackupArchiveCodec.version}',
+      '"version":1,"version":${BackupArchiveCodec.version}',
     );
     expect(
       () => _codec.decode(utf8.encode(duplicateEnvelope)),

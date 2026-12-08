@@ -8,6 +8,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../features/library/domain/music_playlist.dart';
 import '../../features/library/domain/music_track.dart';
+import '../../features/library/domain/track_metadata_override.dart';
 import '../../features/library/domain/library_catalog_snapshot.dart';
 import '../../features/library/domain/local_folder_relocation.dart';
 import '../../features/library/data/local_path_identity.dart';
@@ -16,6 +17,7 @@ import 'music_database_restore.dart';
 import 'music_database_snapshot.dart';
 
 part 'music_database_restore_store.dart';
+part 'music_database_metadata.dart';
 
 /// SQLite storage for library tracks, favorites, playlists, and play history.
 ///
@@ -66,7 +68,7 @@ class MusicDatabase {
         final db = await factory.openDatabase(
           path,
           options: OpenDatabaseOptions(
-            version: 8,
+            version: 9,
             // Native sqflite shares database IDs across engines by default,
             // but does not reference-count their closes. Each owner closes
             // only its own connection after draining its operations.
@@ -226,6 +228,7 @@ class MusicDatabase {
     await _createBackupRestoreState(db);
     await _createBackupRestoreMaintenanceState(db);
     await _createRestoredTrackReferenceCatalogTriggers(db);
+    await _createMetadataOverrideState(db);
   }
 
   static Future<void> _createBackupOrigin(Database db) async {
@@ -361,6 +364,7 @@ class MusicDatabase {
       await _createRestoredTrackReferenceCatalogTriggers(db);
       await _installRestoredTrackReferenceFences(db);
     }
+    if (oldVersion < 9) await _createMetadataOverrideState(db);
   }
 
   static const _upsertTrackSql = '''
@@ -769,6 +773,7 @@ class MusicDatabase {
     Transaction txn,
     Map<String, String> migrations,
   ) async {
+    await _migrateMetadataOverrides(txn, migrations);
     final favorites = await txn.query('favorite');
     final playlistItems = await txn.query('playlist_item');
     final history = await txn.query('play_history');
@@ -860,11 +865,13 @@ class MusicDatabase {
     final data = await _transaction((txn) async {
       final revision = await _readCatalogRevision(txn);
       final rows = await txn.query('music_track');
+      final metadataOverrides = await txn.query('track_metadata_override');
       final favorites = await txn.query('favorite', columns: ['track_id']);
       final playlists = await _readPlaylistRows(txn);
       return (
         revision: revision,
         rows: rows,
+        metadataOverrides: metadataOverrides,
         favorites: favorites,
         playlists: playlists,
       );
@@ -874,6 +881,9 @@ class MusicDatabase {
     return LibraryCatalogSnapshot(
       revision: data.revision,
       tracks: [for (final row in data.rows) _trackFromRow(row)],
+      metadataOverrides: _activeMetadataOverrides(data.metadataOverrides, [
+        for (final row in data.rows) _trackFromRow(row),
+      ]),
       favoriteIds: [
         for (final row in data.favorites) row['track_id'] as String,
       ],
@@ -900,6 +910,10 @@ class MusicDatabase {
       }
       final localState = localStates.single;
       final tracks = await txn.query('music_track', orderBy: 'id ASC');
+      final metadataOverrides = await txn.query(
+        'track_metadata_override',
+        orderBy: 'track_id ASC',
+      );
       final trackReferences = await _readTrackReferences(
         txn,
         tracks: tracks.map(_backupTrackFromRow),
@@ -932,6 +946,7 @@ class MusicDatabase {
         catalogRevision: catalogRevision,
         localState: localState,
         tracks: tracks,
+        metadataOverrides: metadataOverrides,
         trackReferences: trackReferences,
         favorites: favorites,
         playlists: playlists,
@@ -943,6 +958,9 @@ class MusicDatabase {
       );
     }, exclusive: false);
     // Build/copy immutable values after releasing the SQLite transaction.
+    final activeOverrides = _activeMetadataOverrides(data.metadataOverrides, [
+      for (final row in data.tracks) _backupTrackFromRow(row),
+    ], includeResets: true);
     return MusicDatabaseBackupSnapshot(
       catalogRevision: data.catalogRevision,
       localRevision: _backupNonnegativeInteger(data.localState, 'revision'),
@@ -952,6 +970,15 @@ class MusicDatabase {
             track: _backupTrackFromRow(row),
             updatedAtMillis: _backupInteger(row, 'updated_at'),
           ),
+      ],
+      metadataOverrides: [
+        for (final row in data.metadataOverrides)
+          if (activeOverrides.containsKey(row['track_id']))
+            BackupMetadataOverrideRecord(
+              trackId: row['track_id'] as String,
+              value: _metadataOverrideFromRow(row),
+              updatedAtMillis: row['updated_at'] as int,
+            ),
       ],
       favorites: [
         for (final row in data.favorites)

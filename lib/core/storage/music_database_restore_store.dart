@@ -773,6 +773,29 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
       );
     }
     _validateTrackOrigins(mapped.values);
+    final metadataByTarget = <String, BackupMetadataOverrideRecord>{};
+    final metadataIds = <String>{};
+    final incomingSources = {
+      for (final record in incoming.tracks) record.track.id: record.track,
+    };
+    for (final record in incoming.metadataOverrides) {
+      record.value.validate();
+      final source = incomingSources[record.trackId];
+      if (!metadataIds.add(record.trackId) ||
+          source == null ||
+          !record.value.matches(source) ||
+          record.updatedAtMillis < 0) {
+        throw const BackupRestoreException('恢复歌曲信息覆盖无效');
+      }
+      final id = mapped[record.trackId]!.id;
+      final old = metadataByTarget[id];
+      if (old == null ||
+          record.updatedAtMillis > old.updatedAtMillis ||
+          (record.updatedAtMillis == old.updatedAtMillis &&
+              record.trackId.compareTo(old.trackId) < 0)) {
+        metadataByTarget[id] = record;
+      }
+    }
     final playlistIds = incoming.playlists.map((row) => row.id).toSet();
     if (playlistIds.length != incoming.playlists.length ||
         incoming.favorites.any((row) => !mapped.containsKey(row.trackId)) ||
@@ -835,6 +858,35 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
           MusicDatabase._upsertTrackSql,
           MusicDatabase._trackToArgs(track, record.updatedAtMillis),
         );
+      }
+      // User labels only follow identical content. Destination choices,
+      // including explicit resets, win over incoming archived labels.
+      for (final entry in metadataByTarget.entries) {
+        final targets = await txn.query(
+          'music_track',
+          where: 'id = ?',
+          whereArgs: [entry.key],
+          limit: 1,
+        );
+        if (targets.isEmpty) throw const BackupRestoreException('恢复歌曲信息覆盖无效');
+        final target = MusicDatabase._backupTrackFromRow(targets.single);
+        final rows = await txn.query(
+          'track_metadata_override',
+          where: 'track_id = ?',
+          whereArgs: [entry.key],
+          limit: 1,
+        );
+        if (rows.isNotEmpty &&
+            _metadataOverrideFromRow(rows.single).matches(target)) {
+          continue;
+        }
+        final record = entry.value;
+        if (!record.value.matches(target)) continue;
+        await txn.insert('track_metadata_override', {
+          'track_id': entry.key,
+          'value_json': record.value.encode(),
+          'updated_at': record.updatedAtMillis,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       for (final row in incoming.favorites) {
         await txn.rawInsert(

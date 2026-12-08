@@ -70,12 +70,13 @@ Future<void> _removeRestoreSchema(DatabaseExecutor db) async {
   final fences = await db.rawQuery(
     "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'restore_fence_%'",
   );
-  expect(fences, hasLength(30));
+  expect(fences, hasLength(33));
   for (final fence in fences) {
     final name = (fence['name'] as String).replaceAll('"', '""');
     await db.execute('DROP TRIGGER "$name"');
   }
   for (final table in [
+    'track_metadata_override',
     'backup_restore_pending',
     'backup_restore_receipt',
     'backup_playlist_origin',
@@ -254,7 +255,7 @@ void main() {
         first = opened[0];
         second = opened[1];
         final raw = await rawConnection();
-        expect(await raw.getVersion(), 8);
+        expect(await raw.getVersion(), 9);
         final origin = await first.getBackupLibraryId();
         expect(origin, matches(RegExp(r'^[0-9a-f]{32}$')));
         expect(await second.getBackupLibraryId(), origin);
@@ -607,7 +608,7 @@ void main() {
       final triggers = await raw.rawQuery(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%library_catalog_state%'",
       );
-      expect(triggers, hasLength(18));
+      expect(triggers, hasLength(21));
       await raw.transaction((txn) async {
         await _removeRestoreSchema(txn);
         for (final trigger in triggers) {
@@ -625,7 +626,7 @@ void main() {
       first = await openConnection();
       second = await openConnection();
       final inspect = await rawConnection();
-      expect(await inspect.getVersion(), 8);
+      expect(await inspect.getVersion(), 9);
       expect(
         (await inspect.rawQuery('PRAGMA journal_mode')).single.values.single,
         'wal',

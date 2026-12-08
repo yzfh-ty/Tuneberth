@@ -18,6 +18,7 @@ import '../domain/music_playlist.dart';
 import '../domain/track_search.dart';
 import 'imported_audio_removal_dialog.dart';
 import 'library_controller.dart';
+import 'track_metadata_editor.dart';
 import 'playlist_dialogs.dart';
 import 'track_batch_bar.dart';
 
@@ -511,6 +512,13 @@ class _PlaylistsPageState extends State<PlaylistsPage> {
                         widget.playbackCoordinator.currentTrack?.id == track.id;
                     return TrackListTile(
                       track: track,
+                      onEditMetadata: () => showTrackMetadataEditor(
+                        context,
+                        library: widget.libraryController,
+                        track: track,
+                      ),
+                      editMetadataEnabled: widget.libraryController
+                          .canEditMetadata(track),
                       selected: _selection.active
                           ? _selection.ids.contains(track.id)
                           : null,

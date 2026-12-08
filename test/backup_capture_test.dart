@@ -99,6 +99,7 @@ void main() {
         await old.execute('DROP TRIGGER ${row['name']}');
       }
       for (final table in [
+        'track_metadata_override',
         'backup_restore_maintenance',
         'backup_restore_maintenance_nonce',
         'backup_restore_maintenance_state',
@@ -116,12 +117,21 @@ void main() {
       await old.execute('ALTER TABLE music_track DROP COLUMN duration_micros');
       await old.execute('DROP TABLE backup_origin');
       await old.execute('PRAGMA user_version = 4');
+      expect(
+        await old.query(
+          'sqlite_master',
+          where: 'name = ? OR tbl_name = ?',
+          whereArgs: ['track_metadata_override', 'track_metadata_override'],
+        ),
+        isEmpty,
+      );
       await old.close();
       rawConnections.remove(old);
       final upgraded = await open();
       final after = await upgraded.getBackupSnapshot();
       expect(after.catalogRevision, before.catalogRevision);
       expect(after.localRevision, before.localRevision);
+      expect(after.metadataOverrides, isEmpty);
       expect(after.tracks.single.track.title, '保留曲目');
       expect(after.favorites.single.trackId, 'local:kept');
       expect(after.playlists.single.id, playlistId);
@@ -130,7 +140,7 @@ void main() {
       expect(await (await open()).getBackupLibraryId(), id);
       expect(
         (await (await raw()).rawQuery('PRAGMA user_version')).single.values,
-        [8],
+        [9],
       );
     },
   );

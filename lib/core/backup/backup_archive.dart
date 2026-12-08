@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 
 import '../../features/library/domain/music_track.dart';
+import '../../features/library/domain/track_metadata_override.dart';
 import '../../features/playback/domain/crossfade_control.dart';
 import '../../features/playback/domain/equalizer_settings.dart';
 import '../../features/playback/domain/playback_engine.dart';
@@ -71,7 +72,7 @@ final class BackupArchiveCodec {
   const BackupArchiveCodec();
 
   static const format = 'tuneberth.backup';
-  static const version = 3;
+  static const version = 4;
   static const maxArchiveBytes = 64 * 1024 * 1024;
   static const maxPayloadBytes = 32 * 1024 * 1024;
   static const maxStringCodeUnits = 1024 * 1024;
@@ -116,9 +117,18 @@ final class BackupArchiveCodec {
   /// Exact v2 canonical bytes for looking up receipts written before v3.
   /// Never discard references to manufacture a legacy receipt match.
   Uint8List? previousVersionBytes(BackupArchive archive) =>
-      archive.database.trackReferences.isEmpty
+      archive.database.trackReferences.isEmpty &&
+          archive.database.metadataOverrides.isEmpty
       ? _encodeArchive(archive, 2)
       : null;
+
+  /// Exact historical canonical bytes only when no user labels are discarded.
+  Iterable<Uint8List> legacyVersionBytes(BackupArchive archive) sync* {
+    if (archive.database.metadataOverrides.isNotEmpty) return;
+    yield _encodeArchive(archive, 3);
+    final v2 = previousVersionBytes(archive);
+    if (v2 != null) yield v2;
+  }
 
   Uint8List _encodeArchive(BackupArchive archive, int archiveVersion) {
     try {
@@ -147,6 +157,7 @@ final class BackupArchiveCodec {
 
   static void _checkDatabaseCounts(MusicDatabaseBackupSnapshot database) {
     if (database.tracks.length > maxTracks ||
+        database.metadataOverrides.length > maxTracks ||
         (database.localRoots?.length ?? 0) > maxRoots ||
         database.tracks.length +
                 database.favorites.length +
@@ -156,7 +167,8 @@ final class BackupArchiveCodec {
                 database.reservedIdentityIds.length +
                 database.restoredIdentityReservations.length +
                 database.restoredPlaylistTombstones.length +
-                database.trackReferences.length >
+                database.trackReferences.length +
+                database.metadataOverrides.length >
             maxCollectionRows) {
       _tooLarge();
     }
@@ -183,7 +195,7 @@ final class BackupArchiveCodec {
         _invalid();
       }
       final archiveVersion = envelope['version'] as int;
-      if (!const {1, 2, version}.contains(archiveVersion)) {
+      if (!const {1, 2, 3, version}.contains(archiveVersion)) {
         throw const BackupArchiveException(
           BackupArchiveFailure.unsupportedVersion,
         );
@@ -250,6 +262,15 @@ final class BackupArchiveCodec {
     'catalogRevision': snapshot.catalogRevision,
     'localRevision': snapshot.localRevision,
     'tracks': [for (final record in snapshot.tracks) _writeTrack(record)],
+    if (archiveVersion >= 4)
+      'metadataOverrides': [
+        for (final record in snapshot.metadataOverrides)
+          {
+            'trackId': record.trackId,
+            'value': record.value.toJson(),
+            'updatedAtMillis': record.updatedAtMillis,
+          },
+      ],
     'favorites': [
       for (final record in snapshot.favorites)
         {'trackId': record.trackId, 'createdAtMillis': record.createdAtMillis},
@@ -317,6 +338,7 @@ final class BackupArchiveCodec {
       if (archiveVersion >= 2) 'restoredIdentityReservations',
       if (archiveVersion >= 2) 'restoredPlaylistTombstones',
       if (archiveVersion >= 3) 'trackReferences',
+      if (archiveVersion >= 4) 'metadataOverrides',
     });
     final rawTracks = _list(object['tracks'], maximum: maxTracks);
     final rawFavorites = _list(object['favorites']);
@@ -508,10 +530,44 @@ final class BackupArchiveCodec {
       restoredReservations.add(origin);
     }
     final roots = object['localRoots'];
+    final metadataOverrides = <BackupMetadataOverrideRecord>[];
+    final overrideIds = <String>{};
+    final sourceById = {
+      for (final record in tracks) record.track.id: record.track,
+    };
+    if (archiveVersion >= 4) {
+      for (final raw in _list(
+        object['metadataOverrides'],
+        maximum: maxTracks,
+      )) {
+        final record = _object(raw, const {
+          'trackId',
+          'value',
+          'updatedAtMillis',
+        });
+        final id = _identity(record['trackId']);
+        final value = TrackMetadataOverride.fromJson(record['value']);
+        final updated = _integer(record['updatedAtMillis']);
+        if (!overrideIds.add(id) ||
+            sourceById[id] == null ||
+            !value.matches(sourceById[id]!) ||
+            updated < 0) {
+          _invalid();
+        }
+        metadataOverrides.add(
+          BackupMetadataOverrideRecord(
+            trackId: id,
+            value: value,
+            updatedAtMillis: updated,
+          ),
+        );
+      }
+    }
     return MusicDatabaseBackupSnapshot(
       catalogRevision: _integer(object['catalogRevision'], minimum: 0),
       localRevision: _integer(object['localRevision'], minimum: 0),
       tracks: tracks,
+      metadataOverrides: metadataOverrides,
       favorites: favorites,
       playlists: playlists,
       playlistItems: items,

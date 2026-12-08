@@ -16,6 +16,7 @@ import '../domain/library_catalog_snapshot.dart';
 import '../domain/local_folder_relocation.dart';
 import '../domain/music_playlist.dart';
 import '../domain/music_track.dart';
+import '../domain/track_metadata_override.dart';
 
 typedef LocalSourceRelocationPlayback = Future<void> Function(
   Set<String> affectedTrackIds,
@@ -91,6 +92,9 @@ class LibraryController extends ChangeNotifier {
   Future<void>? _retirementDrain;
 
   List<MusicTrack> _rawTracks = const [];
+  Map<String, TrackMetadataOverride> _metadataOverrides = const {};
+  Map<String, MusicTrack> _sourceById = const {};
+  int _sourceIndexRevision = -1;
   int _tracksRevision = 0;
   List<MusicTrack> _visibleTracks = const [];
   LibraryMergeStats _mergeStats = const LibraryMergeStats(
@@ -158,6 +162,81 @@ class LibraryController extends ChangeNotifier {
   String? _errorMessage;
 
   List<MusicTrack> get rawTracks => List<MusicTrack>.unmodifiable(_rawTracks);
+  Map<String, TrackMetadataOverride> get metadataOverrides =>
+      Map.unmodifiable(_metadataOverrides);
+  MusicTrack? sourceTrackForId(String id) {
+    if (_sourceIndexRevision != _tracksRevision) {
+      _sourceById = {for (final track in _rawTracks) track.id: track};
+      _sourceIndexRevision = _tracksRevision;
+    }
+    return _sourceById[id];
+  }
+
+  MusicTrack effectiveTrack(MusicTrack source) =>
+      _metadataOverrides[source.id]?.apply(source) ?? source;
+  List<MusicTrack> get effectiveTracks =>
+      List.unmodifiable(_rawTracks.map(effectiveTrack));
+  bool canEditMetadata(MusicTrack track) =>
+      !_disposed &&
+      _admissionOpen &&
+      !track.isTemporary &&
+      track.id.isNotEmpty &&
+      track.id.length <= 512 &&
+      track.fileSize > 0 &&
+      track.fileSize <= TrackMetadataOverride.maximumByteSize &&
+      RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(track.sha1) &&
+      sourceTrackForId(track.id) != null;
+
+  Future<void> saveMetadataOverride(
+    MusicTrack expectedSource,
+    TrackMetadataOverride? expectedOverride,
+    TrackMetadataOverride? value,
+  ) => _editCollection(() async {
+    if (_disposed ||
+        expectedSource.isTemporary ||
+        expectedSource.id.isEmpty ||
+        expectedSource.id.length > 512 ||
+        expectedSource.fileSize <= 0 ||
+        expectedSource.fileSize > TrackMetadataOverride.maximumByteSize ||
+        !RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(expectedSource.sha1) ||
+        sourceTrackForId(expectedSource.id) == null) {
+      throw const MetadataOverrideConflict();
+    }
+    expectedOverride?.validate();
+    value?.validate();
+    if (value != null && !value.matches(expectedSource)) {
+      throw const MetadataOverrideConflict();
+    }
+    final repo = _repository;
+    if (repo != null) {
+      await repo.saveMetadataOverride(expectedSource, expectedOverride, value);
+      final snapshot = await repo.loadCatalogSnapshot();
+      if (!_disposed && snapshot.revision >= _catalogRevision) {
+        _rawTracks = snapshot.tracks;
+        _metadataOverrides = snapshot.metadataOverrides;
+        _catalogRevision = snapshot.revision;
+        _favoriteIds = snapshot.favoriteIds;
+        _favoritesRevision++;
+        _playlists = snapshot.playlists;
+      }
+    } else {
+      final current = sourceTrackForId(expectedSource.id);
+      if (current == null ||
+          !sameMetadataEditSource(current, expectedSource) ||
+          _metadataOverrides[current.id] != expectedOverride) {
+        throw const MetadataOverrideConflict();
+      }
+      _metadataOverrides = {..._metadataOverrides}..remove(expectedSource.id);
+      if (value != null && !value.isEmpty) {
+        _metadataOverrides[expectedSource.id] = value;
+      }
+    }
+    if (!_disposed) {
+      _tracksRevision++;
+      _recomputeVisibleTracks();
+      notifyListeners();
+    }
+  });
   int get tracksRevision => _tracksRevision;
 
   /// Last complete database snapshot accepted by this projection. Later local
@@ -223,7 +302,10 @@ class LibraryController extends ChangeNotifier {
         if (_favoriteIds.contains(track.id)) track,
     ];
     _cachedFavoriteTracks = List.unmodifiable(
-      LibraryMerge.merge(favorites).tracks,
+      LibraryMerge.merge(
+        favorites,
+        metadataOverrides: _metadataOverrides,
+      ).tracks,
     );
     _cachedFavoriteTracksRevision = _tracksRevision;
     _cachedFavoritesRevision = _favoritesRevision;
@@ -391,6 +473,7 @@ class LibraryController extends ChangeNotifier {
     }
     _preparedSnapshotHydrated = true;
     _rawTracks = catalog.tracks;
+    _metadataOverrides = catalog.metadataOverrides;
     _catalogRevision = catalog.revision;
     _tracksRevision++;
     _favoriteIds = catalog.favoriteIds;
@@ -488,6 +571,7 @@ class LibraryController extends ChangeNotifier {
       // newer installed projection confirms an older minimum without rollback.
       if (snapshot.revision >= _catalogRevision) {
         _rawTracks = snapshot.tracks;
+        _metadataOverrides = snapshot.metadataOverrides;
         _catalogRevision = snapshot.revision;
         _tracksRevision++;
         _favoriteIds = snapshot.favoriteIds;
@@ -565,7 +649,9 @@ class LibraryController extends ChangeNotifier {
 
   List<MusicTrack> tracksForPlaylist(MusicPlaylist playlist) {
     if (_playlistProjectionRevision != _tracksRevision) {
-      _tracksById = {for (final track in _rawTracks) track.id: track};
+      _tracksById = {
+        for (final track in _rawTracks) track.id: effectiveTrack(track),
+      };
       _playlistProjectionRevision = _tracksRevision;
       _playlistProjections.clear();
     }
@@ -1824,6 +1910,7 @@ class LibraryController extends ChangeNotifier {
         return false;
       }
       _rawTracks = snapshot.tracks;
+      _metadataOverrides = snapshot.metadataOverrides;
       _catalogRevision = snapshot.revision;
       _tracksRevision++;
       _favoriteIds = snapshot.favoriteIds;
@@ -1841,6 +1928,7 @@ class LibraryController extends ChangeNotifier {
       keyword: _searchQuery,
       sourceFilter: _sourceFilter,
       sortOrder: _sortOrder,
+      metadataOverrides: _metadataOverrides,
     );
     _visibleTracks = List.unmodifiable(result.tracks);
     _mergeStats = result.stats;

@@ -99,14 +99,15 @@ final class BackupRestoreService {
     final bytes = _codec.encode(archive);
     final frozen = _codec.decode(bytes);
     var digest = sha256.convert(bytes).toString();
-    final legacyBytes = _codec.previousVersionBytes(frozen);
+    final legacyBytes = _codec.legacyVersionBytes(frozen);
     final references = _archiveReferences(frozen);
     try {
       return await _preferences.withExportSnapshot((destination) async {
         final database = await _database.getBackupSnapshot();
         var receipt = await _database.getBackupRestoreReceipt(digest);
-        if (receipt == null && legacyBytes != null) {
-          final legacyDigest = sha256.convert(legacyBytes).toString();
+        for (final bytes in legacyBytes) {
+          if (receipt != null) break;
+          final legacyDigest = sha256.convert(bytes).toString();
           receipt = await _database.getBackupRestoreReceipt(legacyDigest);
           if (receipt != null) digest = legacyDigest;
         }

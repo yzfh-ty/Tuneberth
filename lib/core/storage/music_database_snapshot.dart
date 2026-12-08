@@ -1,4 +1,5 @@
 import '../../features/library/domain/music_track.dart';
+import '../../features/library/domain/track_metadata_override.dart';
 import '../backup/backup_restore_identity.dart';
 
 /// One transaction-consistent, immutable copy of user data stored in SQLite.
@@ -25,7 +26,9 @@ final class MusicDatabaseBackupSnapshot {
     Iterable<BackupPlaylistOriginTombstone> restoredPlaylistTombstones =
         const [],
     Map<String, RestoredTrackReference> trackReferences = const {},
+    Iterable<BackupMetadataOverrideRecord> metadataOverrides = const [],
   }) : tracks = List.unmodifiable(tracks),
+       metadataOverrides = List.unmodifiable(metadataOverrides),
        favorites = List.unmodifiable(favorites),
        playlists = List.unmodifiable(playlists),
        playlistItems = List.unmodifiable(playlistItems),
@@ -43,6 +46,7 @@ final class MusicDatabaseBackupSnapshot {
   final int catalogRevision;
   final int localRevision;
   final List<BackupTrackRecord> tracks;
+  final List<BackupMetadataOverrideRecord> metadataOverrides;
   final List<BackupFavoriteRecord> favorites;
   final List<BackupPlaylistRecord> playlists;
 
@@ -69,6 +73,18 @@ final class MusicDatabaseBackupSnapshot {
   /// Keys are identities used inside this snapshot's settings. Database
   /// captures use canonical mapped IDs; imported archives may use raw IDs.
   final Map<String, RestoredTrackReference> trackReferences;
+}
+
+final class BackupMetadataOverrideRecord {
+  const BackupMetadataOverrideRecord({
+    required this.trackId,
+    required this.value,
+    required this.updatedAtMillis,
+  });
+
+  final String trackId;
+  final TrackMetadataOverride value;
+  final int updatedAtMillis;
 }
 
 final class BackupPlaylistOriginTombstone {

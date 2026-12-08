@@ -448,6 +448,7 @@ void main() {
     await database.releaseBackupRestoreMaintenance(lease);
     final before = await database.getBackupSnapshot();
     await raw.transaction((txn) async {
+      await txn.execute('DROP TABLE track_metadata_override');
       await txn.execute('DROP TABLE restored_track_reference');
       for (final table in [
         'music_track',
@@ -478,12 +479,21 @@ void main() {
         await txn.execute('DROP TABLE $table');
       }
       await txn.execute('PRAGMA user_version = 6');
+      expect(
+        await txn.query(
+          'sqlite_master',
+          where: 'name = ? OR tbl_name = ?',
+          whereArgs: ['track_metadata_override', 'track_metadata_override'],
+        ),
+        isEmpty,
+      );
     });
     final migrated = await MusicDatabase.open(customPath: path);
     try {
       final after = await migrated.getBackupSnapshot();
       expect(after.catalogRevision, before.catalogRevision);
       expect(after.localRevision, before.localRevision);
+      expect(after.metadataOverrides, isEmpty);
       final state = await migrated.getBackupRestoreMaintenance();
       expect(state.activeLease, isNull);
       expect(state.pendingDigest, _digest);

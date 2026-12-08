@@ -65,6 +65,7 @@ final class BackupExportService {
           catalogRevision: database.catalogRevision,
           localRevision: database.localRevision,
           tracks: database.tracks,
+          metadataOverrides: database.metadataOverrides,
           favorites: database.favorites,
           playlists: database.playlists,
           playlistItems: database.playlistItems,

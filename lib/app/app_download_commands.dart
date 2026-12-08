@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../features/library/domain/music_track.dart';
+import '../features/library/domain/track_metadata_override.dart';
 import '../features/offline/domain/offline_download.dart';
 import '../features/offline/domain/offline_downloads.dart';
 import '../features/playback/domain/playback_source.dart';
@@ -13,9 +14,39 @@ import '../features/playback/domain/playback_source.dart';
 /// only acknowledges admission; composition must separately drain execution and
 /// catalog publication before releasing their actual owners.
 final class AppDownloadCommands implements OfflineDownloads {
-  AppDownloadCommands({required this._downloads});
+  AppDownloadCommands({required this._downloads, this._sourceTrack});
 
   final OfflineDownloads _downloads;
+  final MusicTrack? Function(MusicTrack)? _sourceTrack;
+
+  MusicTrack _sourceMetadata(MusicTrack selected) {
+    final original = TrackMetadataOverride.originalSourceOf(selected);
+    final current = _sourceTrack?.call(selected);
+    final raw = current == null
+        ? null
+        : TrackMetadataOverride.originalSourceOf(current);
+    if (raw == null ||
+        raw.id != original.id ||
+        raw.sourceType != original.sourceType ||
+        raw.sourceId != original.sourceId ||
+        raw.filePath != original.filePath ||
+        raw.sha1.toLowerCase() != original.sha1.toLowerCase() ||
+        raw.fileSize != original.fileSize ||
+        raw.modifiedAt != original.modifiedAt ||
+        raw.fileModifiedMicros != original.fileModifiedMicros ||
+        raw.pickCode != original.pickCode ||
+        raw.parentId != original.parentId ||
+        raw.fileName != original.fileName ||
+        raw.extension != original.extension ||
+        raw.restoredFrom != original.restoredFrom ||
+        raw.isTemporary != original.isTemporary) {
+      // Preserve the selected old source, including its content/version, when
+      // it was removed or replaced. Only the display labels are stripped.
+      return original;
+    }
+    return raw;
+  }
+
   final _accepted = <Future<void>>{};
   Future<void>? _draining;
   bool _accepting = true;
@@ -69,11 +100,15 @@ final class AppDownloadCommands implements OfflineDownloads {
 
   @override
   Future<void> enqueue(MusicTrack track) =>
-      _run(() => _downloads.enqueue(track));
+      _run(() => _downloads.enqueue(_sourceMetadata(track)));
 
   @override
   Future<OfflineEnqueueBatchResult> enqueueBatch(Iterable<MusicTrack> tracks) =>
-      _run(() => _downloads.enqueueBatch(List.unmodifiable(tracks)));
+      _run(
+        () => _downloads.enqueueBatch(
+          List.unmodifiable(tracks.map(_sourceMetadata)),
+        ),
+      );
 
   @override
   Future<void> pause(String id) => _run(() => _downloads.pause(id));

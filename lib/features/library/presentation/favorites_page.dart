@@ -9,6 +9,7 @@ import '../data/local_audio_file_import.dart';
 import '../domain/track_search.dart';
 import 'imported_audio_removal_dialog.dart';
 import 'library_controller.dart';
+import 'track_metadata_editor.dart';
 import 'playlist_dialogs.dart';
 import 'track_batch_bar.dart';
 
@@ -164,6 +165,13 @@ class _FavoritesPageState extends State<FavoritesPage> {
                             track.id;
                         return TrackListTile(
                           track: track,
+                          onEditMetadata: () => showTrackMetadataEditor(
+                            context,
+                            library: widget.libraryController,
+                            track: track,
+                          ),
+                          editMetadataEnabled: widget.libraryController
+                              .canEditMetadata(track),
                           isCurrent: isCurrent,
                           isPlaying:
                               isCurrent && widget.playbackCoordinator.isPlaying,

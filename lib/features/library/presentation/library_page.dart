@@ -16,6 +16,7 @@ import 'library_collections_view.dart';
 import 'playlist_dialogs.dart';
 import 'restored_media_relink_panel.dart';
 import 'track_batch_bar.dart';
+import 'track_metadata_editor.dart';
 
 class LibraryPage extends StatefulWidget {
   const LibraryPage({
@@ -60,6 +61,7 @@ class _LibraryPageState extends State<LibraryPage> {
         LibraryMerge.merge(
           library.rawTracks,
           sourceFilter: library.sourceFilter,
+          metadataOverrides: library.metadataOverrides,
         ).tracks,
       );
       _collectionsLibrary = library;
@@ -423,6 +425,9 @@ class _LibraryPageState extends State<LibraryPage> {
     return TrackListTile(
       key: ValueKey('library-track-${track.id}'),
       track: track,
+      onEditMetadata: () =>
+          showTrackMetadataEditor(context, library: library, track: track),
+      editMetadataEnabled: library.canEditMetadata(track),
       isCurrent: isCurrent,
       isPlaying: isCurrent && playback.isPlaying,
       isFavorite: library.isFavorite(track.id),

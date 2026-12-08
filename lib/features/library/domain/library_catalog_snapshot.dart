@@ -1,5 +1,6 @@
 import 'music_playlist.dart';
 import 'music_track.dart';
+import 'track_metadata_override.dart';
 
 /// One committed database view, shared by the UI and the download owner.
 /// Revision is durable across connections and process restarts; it is separate
@@ -10,7 +11,9 @@ final class LibraryCatalogSnapshot {
     required Iterable<MusicTrack> tracks,
     required Iterable<String> favoriteIds,
     required Iterable<MusicPlaylist> playlists,
+    Map<String, TrackMetadataOverride> metadataOverrides = const {},
   }) : tracks = List.unmodifiable(tracks),
+       metadataOverrides = Map.unmodifiable(metadataOverrides),
        favoriteIds = Set.unmodifiable(favoriteIds),
        playlists = List.unmodifiable([
          for (final playlist in playlists)
@@ -25,6 +28,7 @@ final class LibraryCatalogSnapshot {
 
   final int revision;
   final List<MusicTrack> tracks;
+  final Map<String, TrackMetadataOverride> metadataOverrides;
   final Set<String> favoriteIds;
   final List<MusicPlaylist> playlists;
 }

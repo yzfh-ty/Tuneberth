@@ -238,7 +238,9 @@ class AudioFileOpenController extends ChangeNotifier {
       _report(result.message);
       return;
     }
-    await playback.playQueue(result.tracks);
+    await playback.playQueue(
+      result.tracks.map(_library.effectiveTrack).toList(),
+    );
     if (_closed) return;
     _report(
       result.failedCount + result.unsupportedCount + result.skippedCount > 0
@@ -309,7 +311,7 @@ class AudioFileOpenController extends ChangeNotifier {
             : '恢复的音频无法读取或权限已失效，请从“打开音频文件”重新选择。',
       );
     } else if (queue.isNotEmpty) {
-      await playback.playQueue(queue);
+      await playback.playQueue(queue.map(_library.effectiveTrack).toList());
       if (_closed) return;
       final parts = <String>[
         '已打开 ${queue.length} 首音频。',
