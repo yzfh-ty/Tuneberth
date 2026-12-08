@@ -124,4 +124,24 @@ void main() {
       throwsA(isA<PlatformException>()),
     );
   });
+
+  test(
+    'failed native close can retry the same handler and then stay closed',
+    () async {
+      var attempts = 0;
+      window.setCloseHandler(() async {
+        attempts++;
+        if (attempts == 1) throw StateError('simulated disposal failure');
+      });
+
+      await expectLater(
+        fromNative('requestClose'),
+        throwsA(isA<PlatformException>()),
+      );
+      await fromNative('requestClose');
+      await fromNative('requestClose');
+
+      expect(attempts, 2);
+    },
+  );
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -25,8 +26,30 @@ final class DesktopWindow {
     _close = handler;
     _channel.setMethodCallHandler((call) async {
       if (call.method != 'requestClose') throw MissingPluginException();
-      await (_closing ??= _close!());
+      await _requestClose();
     });
+  }
+
+  Future<void> _requestClose() {
+    final existing = _closing;
+    if (existing != null) return existing;
+
+    final completion = Completer<void>();
+    final operation = completion.future;
+    _closing = operation;
+    // Keep a successful close terminal, but let a failed drain be retried by
+    // a later native close request. Install the shared Future before invoking
+    // the handler so synchronous reentry cannot start a second drain.
+    unawaited(() async {
+      try {
+        await _close!();
+        completion.complete();
+      } catch (error, stack) {
+        if (identical(_closing, operation)) _closing = null;
+        completion.completeError(error, stack);
+      }
+    }());
+    return operation;
   }
 
   Future<void> activate() => _channel.invokeMethod<void>('activate');

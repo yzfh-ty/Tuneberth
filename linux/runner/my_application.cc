@@ -67,7 +67,13 @@ static void desktop_close_finished(GObject* object, GAsyncResult* result,
   g_autoptr(GError) error = nullptr;
   g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
       FL_METHOD_CHANNEL(object), result, &error);
-  (void)response;
+  if (error || !response || !FL_IS_METHOD_SUCCESS_RESPONSE(response)) {
+    // Keep the window and process resources alive when Dart cannot confirm
+    // that its runtime graph has drained. The user can request exit again.
+    self->closing = FALSE;
+    g_object_unref(self);
+    return;
+  }
   // Return from the Flutter method-reply callback before destroying its view.
   // The weak pointer also permits an external window destroy while awaiting
   // Dart's asynchronous close without dereferencing a released GtkWindow.

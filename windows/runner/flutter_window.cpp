@@ -14,6 +14,7 @@
 namespace {
 
 constexpr UINT kDesktopCloseAfterDrain = WM_APP + 41;
+constexpr UINT kDesktopCloseResolved = WM_APP + 42;
 
 std::wstring WideFromUtf8(const std::string& value) {
   if (value.empty()) return {};
@@ -177,25 +178,44 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kDesktopCloseResolved) {
+    if (wparam != 0) {
+      // A success ACK can arrive from inside Flutter's method-reply stack.
+      // Queue actual destruction for after that callback returns.
+      if (!PostMessage(hwnd, kDesktopCloseAfterDrain, 0, 0)) {
+        closing_ = false;
+      }
+    } else {
+      // Keep the window and engine alive so the user can retry explicit close.
+      closing_ = false;
+    }
+    return 0;
+  }
   if (message == kDesktopCloseAfterDrain) {
-    DestroyWindow(hwnd);
+    if (closing_ && IsWindow(hwnd)) DestroyWindow(hwnd);
     return 0;
   }
   if (message == WM_CLOSE && desktop_channel_) {
     if (!closing_) {
       closing_ = true;
-      const auto finish = [hwnd]() {
-        // Do not destroy the Flutter engine inside its method-reply callback.
-        // Return from that stack before dispatching the actual native close.
-        if (IsWindow(hwnd)) PostMessage(hwnd, kDesktopCloseAfterDrain, 0, 0);
+      const auto resolve = [hwnd](bool succeeded) {
+        if (!IsWindow(hwnd)) return;
+        const WPARAM acknowledged = succeeded ? 1 : 0;
+        if (!PostMessage(hwnd, kDesktopCloseResolved, acknowledged, 0)) {
+          // Preserve retryability if the message queue refuses a post. The
+          // resolved handler only queues destruction; it never destroys the
+          // engine from inside the Flutter method-reply callback.
+          SendMessage(hwnd, kDesktopCloseResolved, acknowledged, 0);
+        }
       };
       desktop_channel_->InvokeMethod(
           "requestClose", nullptr,
-          std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
-              [finish](const flutter::EncodableValue*) { finish(); },
-              [finish](const std::string&, const std::string&,
-                       const flutter::EncodableValue*) { finish(); },
-              finish));
+          std::make_unique<
+              flutter::MethodResultFunctions<flutter::EncodableValue>>(
+              [resolve](const flutter::EncodableValue*) { resolve(true); },
+              [resolve](const std::string&, const std::string&,
+                        const flutter::EncodableValue*) { resolve(false); },
+              [resolve]() { resolve(false); }));
     }
     return 0;
   }
