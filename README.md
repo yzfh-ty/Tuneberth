@@ -243,7 +243,7 @@ Flutter 工程名为 `tuneberth`，Android 包名为 `de.tyverse.tuneberth`。�
 - [ ] 完成 Android 调度、通知、多引擎、无 Activity 启动、凭据迁移和真实系统停止/重启/进程回收的设备验收；普通 Job 的系统配额不视为长传输保证。
 - [x] 完成 Linux ARM64 Debug 构建及 Xvfb 下的有限 GTK/WAV 运行检查。
 - [ ] 完成各平台实机验收，持续记录最新检查点。
-- [ ] 核对 Linux 正常关闭后的完整资源排空和实例端点清理；本轮有限 GTK 关闭检查观察到端点文件残留，进程退出不能作为排空完成的证据。
+- [x] 修复 Linux 关闭事件被 Flutter 默认处理提前消费的问题：初始化 view 前注册应用关闭桥，确认 Dart 资源排空后按 Flutter 的原生路径退出，避免直接销毁 implicit view。真实 `WM_DELETE_WINDOW` 两轮退出均为 0，端点删除、SQLite 完整、会话保存及同目录实例锁重新取得通过。
 - [ ] 完成 Android SAF 提供方/授权恢复、后台与中断实机验收，以及 Linux 编译和运行验收。
 - [ ] 验证系统媒体键、锁屏/后台播放、来电/耳机切换与真实 115 音频链路。
 - [ ] 完成 Linux 发布构建、各平台正式分发、Android 正式签名与安装/升级验收。
@@ -283,6 +283,8 @@ flutter test
 测试源码覆盖多视口导航/主题、会话恢复与队列/随机/睡眠、历史与歌词/快捷键、SQLite 迁移及关联安全、本地 SHA-1/增量扫描、保守去重与收藏、M3U/歌单排序，以及模拟 115 授权/刷新、有界 Range 标签读取和后台补全。Android SAF 使用模拟 MethodChannel/提供方响应测试扫描、共享标签解析、取消/失权及文件描述符租约；系统媒体、音频焦点和 Linux MPRIS 使用替身或协议测试验证逻辑。
 
 2026-12-08 桌面拖放检查点：全量回归 `flutter test --no-pub --concurrency=2` 为 **3051 passed / 2 skipped / 0 failed**；全项目 `--fatal-infos` 分析通过，Linux ARM64 Debug 与 Android Debug 构建 exit 0。交叉淡化、原生下一首和操作排空测试改用所在平台的绝对路径，原生播放器替身补齐播放确认；未降低生产能力检测或移除原有断言。GTK 运行检查使用独立数据目录、测试密钥环和 null 音频输出，不能代替硬件有声试听、真实 115 或 Android 实机验收。
+
+同日 Linux 关闭检查修复了原生退出绕过 Dart 排空及直接销毁 view 的崩溃。使用 [Linux 原生关闭烟测工具](tool/linux_close_smoke.py) 验证 Debug bundle，默认在独立 Xvfb/DBus、私有数据目录和测试密钥环中执行两轮真实关闭与重新启动；检查同一测试 PID 正常退出、端点删除、SQLite 完整、所选 WAV 和会话保留，以及相同实例锁文件重新取得。工具文档包含所需环境，输出目录保留验证日志；强制终止、真实桌面、硬件音频和其他平台仍需分别验收。
 
 已完成的 Android 系统调度检查点为 2026-12-05 16:32：全量 2009 passed / 2 skipped / 0 failed，271 个 Dart 文件格式零改动，分析无问题、Owner Kotlin JVM 32 项通过，Windows Debug 和 Android Debug 均 exit 0。后续 17:09 的备份快照检查点为 2053 passed / 2 skipped / 0 failed、277 个 Dart 文件格式零改动、分析无问题、JVM 32 项及两个 Debug 构建通过；345 个源码指纹、Android 构建配置还原及三项产物复核一致。这些是各自阶段的记录，新增归档文件与共同捕获能力另行验证。
 

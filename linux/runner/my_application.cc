@@ -74,16 +74,23 @@ static void desktop_close_finished(GObject* object, GAsyncResult* result,
     g_object_unref(self);
     return;
   }
-  // Return from the Flutter method-reply callback before destroying its view.
-  // The weak pointer also permits an external window destroy while awaiting
-  // Dart's asynchronous close without dereferencing a released GtkWindow.
+  // Return from the Flutter method-reply callback before quitting. Match the
+  // engine's application exit path: directly destroying the implicit FlView
+  // can race its renderer shutdown. Dart has already released the player and
+  // process owners, so the native application can now complete its own exit.
   g_idle_add_full(
       G_PRIORITY_DEFAULT_IDLE,
       [](gpointer data) -> gboolean {
         MyApplication* application = MY_APPLICATION(data);
-        if (application->window) {
-          gtk_widget_destroy(GTK_WIDGET(application->window));
+        g_autoptr(GList) windows = g_list_copy(
+            gtk_application_get_windows(GTK_APPLICATION(application)));
+        for (GList* link = windows; link != nullptr; link = link->next) {
+          // GtkApplication windows hold a reference back to the application.
+          // Break that cycle, as FlPlatformHandler does, without tearing down
+          // the implicit view inside Flutter's method-reply callback.
+          gtk_window_set_application(GTK_WINDOW(link->data), nullptr);
         }
+        g_application_quit(G_APPLICATION(application));
         return G_SOURCE_REMOVE;
       },
       self, g_object_unref);
@@ -162,16 +169,21 @@ static void my_application_activate(GApplication* application) {
   // Requires the view to be realized so we can start rendering.
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
                            self);
-  gtk_widget_realize(GTK_WIDGET(view));
-
-  fl_register_plugins(FL_PLUGIN_REGISTRY(view));
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   self->desktop_channel = fl_method_channel_new(
       fl_engine_get_binary_messenger(fl_view_get_engine(view)),
       "tuneberth/desktop_window", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(self->desktop_channel,
                                              desktop_method_call, self, nullptr);
+  // FlView installs its own delete-event handler during realization. That
+  // handler stops propagation and requests the engine's default application
+  // exit, which would bypass the Dart runtime drain and instance lock owner.
+  // Register this handler first, with its channel already ready, so only a
+  // successful runtime-close acknowledgement can destroy the player window.
   g_signal_connect(window, "delete-event", G_CALLBACK(desktop_delete_event), self);
+  gtk_widget_realize(GTK_WIDGET(view));
+
+  fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
