@@ -30,6 +30,7 @@ import '../features/library/data/local_media_content_verifier.dart';
 import '../features/library/data/android_saf_media_content_verifier.dart';
 import '../features/library/data/cloud_media_content_verifier.dart';
 import '../features/library/data/media_relink_content_verifier.dart';
+import '../features/library/data/media_relink_service.dart';
 import '../features/library/data/tuneberth_library_repository.dart';
 import '../features/library/domain/local_folder_relocation.dart';
 import '../features/library/domain/music_track.dart';
@@ -140,6 +141,15 @@ class AppDependencies {
           cloud: CloudMediaContentVerifier(gateway: _gatewayCommands),
           requireAdmission: _requireInteractiveActive,
         );
+    mediaRelinkService = database == null
+        ? null
+        : MediaRelinkService(
+            database: database!,
+            verifier: this.mediaContentVerifier,
+          );
+    if (mediaRelinkService case final service?) {
+      libraryController.installMediaRelinkService(service);
+    }
     _downloadCommands = offlineDownloads == null
         ? null
         : AppDownloadCommands(downloads: offlineDownloads);
@@ -178,6 +188,7 @@ class AppDependencies {
   final PlaybackCoordinator playbackCoordinator;
   late final AudioFileOpenController audioFiles;
   late final MediaRelinkContentVerifier mediaContentVerifier;
+  late final MediaRelinkService? mediaRelinkService;
   final AndroidSafLibrary? safLibrary;
   OfflineDownloads? get offlineDownloads => _downloadCommands;
   OfflineDownloads? _rawDownloads;
@@ -376,6 +387,7 @@ class AppDependencies {
     unawaited(() async {
       try {
         await Future.wait([
+          mediaRelinkService?.close() ?? Future<void>.value(),
           mediaContentVerifier.close(),
           audioFiles.drainForRetirement(),
           libraryController.drainForRetirement(),
@@ -930,7 +942,10 @@ class AppDependencies {
         lifecycle: lifecycle,
       );
       cleanup.audioInbox = deps.audioFiles.close;
-      cleanup.mediaVerification = deps.mediaContentVerifier.close;
+      cleanup.mediaVerification = () async {
+        await deps.mediaRelinkService?.close();
+        await deps.mediaContentVerifier.close();
+      };
 
       if (prepared) {
         await playbackCoordinator.hydratePreparedSession(
@@ -1311,6 +1326,9 @@ class AppDependencies {
   }
 
   Future<void> _dispose({required bool strict}) async {
+    await _releaseResource('media-relink', () async {
+      await mediaRelinkService?.close();
+    });
     await _releaseResource('media-verification', mediaContentVerifier.close);
     if (_interactiveRetirementStarted) await drainInteractiveForRetirement();
     if (!strict) {

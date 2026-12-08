@@ -14,6 +14,7 @@ import 'imported_audio_removal_dialog.dart';
 import 'library_controller.dart';
 import 'library_collections_view.dart';
 import 'playlist_dialogs.dart';
+import 'restored_media_relink_panel.dart';
 import 'track_batch_bar.dart';
 
 class LibraryPage extends StatefulWidget {
@@ -147,6 +148,14 @@ class _LibraryPageState extends State<LibraryPage> {
                 isError: false,
                 horizontalPadding: horizontal,
                 onCancel: library.cancelScan,
+              ),
+            if (library.restoredTracks.isNotEmpty)
+              Padding(
+                padding: EdgeInsets.fromLTRB(horizontal, 0, horizontal, 12),
+                child: RestoredMediaRelinkPanel(
+                  library: library,
+                  playback: playback,
+                ),
               ),
             if (library.errorMessage != null)
               _StatusBanner(

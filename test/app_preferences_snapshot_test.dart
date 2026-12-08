@@ -165,6 +165,39 @@ void main() {
     },
   );
 
+  test(
+    'remaps saved session occurrences, shuffle, next-up and lyric offsets',
+    () async {
+      final prefs = await AppPreferences.load();
+      await prefs.setLyricOffset('local:a', const Duration(milliseconds: 1250));
+      await prefs.setLyricOffset('local:b', const Duration(milliseconds: -500));
+      await prefs.setLyricOffset(
+        '115:current',
+        const Duration(milliseconds: 250),
+      );
+      await prefs.setPlaybackSession(_session());
+
+      await prefs.remapTrackIdentities({'local:a': '115:current'});
+
+      expect(prefs.playbackSession!.queueIds, [
+        '115:current',
+        'local:b',
+        '115:current',
+      ]);
+      expect(prefs.playbackSession!.currentIndex, 2);
+      expect(prefs.playbackSession!.position, const Duration(seconds: 12));
+      expect(prefs.playbackSession!.nextUpIds, ['local:b']);
+      expect(prefs.playbackSession!.shuffle!.historyIds, [
+        'local:b',
+        '115:current',
+      ]);
+      expect((await prefs.exportSnapshot()).lyricOffsetsMs, {
+        '115:current': 250,
+        'local:b': -500,
+      });
+    },
+  );
+
   for (final throwWrite in [false, true]) {
     test(
       'failed lyric candidate cannot contaminate a subsequent edit ($throwWrite)',

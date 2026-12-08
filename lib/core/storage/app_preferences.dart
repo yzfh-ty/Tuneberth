@@ -510,6 +510,60 @@ class AppPreferences {
 
   Future<void> setPlaybackSession(PlaybackSessionSnapshot? snapshot) =>
       _set(_keyPlaybackSession, snapshot?.encode());
+
+  /// Moves durable playback metadata when a restored song is attached to a
+  /// current library identity. One serialized read/modify/write preserves
+  /// unrelated queue entries and offsets.
+  Future<void> remapTrackIdentities(Map<String, String> identities) =>
+      _serializedWrite(() async {
+        if (identities.isEmpty) return;
+        for (final entry in identities.entries) {
+          if (entry.key.isEmpty ||
+              entry.key.length > 512 ||
+              entry.value.isEmpty ||
+              entry.value.length > 512) {
+            throw ArgumentError('Invalid track identity migration');
+          }
+        }
+        String remap(String id) => identities[id] ?? id;
+        final oldSession = playbackSession;
+        final oldOffsetsRaw = _read(_keyLyricOffsets);
+        final offsets = _readLyricOffsets();
+        final migratedOffsets = <String, int>{};
+        // Keep offsets already stored under a surviving destination identity
+        // before considering values moved from restored identities.
+        for (final entry in offsets.entries) {
+          if (!identities.containsKey(entry.key)) {
+            migratedOffsets[entry.key] = entry.value;
+          }
+        }
+        for (final entry in offsets.entries) {
+          if (identities.containsKey(entry.key)) {
+            migratedOffsets.putIfAbsent(remap(entry.key), () => entry.value);
+          }
+        }
+        if (migratedOffsets.length > 2000) {
+          throw StateError('歌词偏移超过支持的数量，未更改播放信息');
+        }
+        final migratedSession = oldSession?.remapIdentities({
+          for (final id in oldSession.queueIds) id: remap(id),
+        });
+        final oldSessionRaw = _read(_keyPlaybackSession);
+        await _writeConfirmed(_keyLyricOffsets, jsonEncode(migratedOffsets));
+        try {
+          await _writeConfirmed(_keyPlaybackSession, migratedSession?.encode());
+        } catch (_) {
+          // Best-effort compensation: preserve the original saved queue when
+          // the second confirmed preference write fails.
+          try {
+            await _writeConfirmed(_keyLyricOffsets, oldOffsetsRaw);
+          } catch (_) {}
+          try {
+            await _writeConfirmed(_keyPlaybackSession, oldSessionRaw);
+          } catch (_) {}
+          rethrow;
+        }
+      });
 }
 
 /// A short-lived capability valid only inside `withRestoreAccess`. One target

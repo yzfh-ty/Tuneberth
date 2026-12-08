@@ -1408,6 +1408,73 @@ class PlaybackCoordinator extends ChangeNotifier {
     );
   }
 
+  /// Publishes committed media identity migrations into the live queue and its
+  /// durable snapshot without starting playback or changing queue occurrences.
+  Future<void> applyRestoredTrackRelinks(Map<String, MusicTrack> replacements) {
+    final frozen = Map<String, MusicTrack>.unmodifiable(replacements);
+    return _runSelectionCommand(() async {
+      final migrations = <String, MusicTrack>{};
+      for (final entry in frozen.entries) {
+        if (entry.key == entry.value.id || entry.value.needsRelink) {
+          throw ArgumentError('媒体重新关联目标无效');
+        }
+        if (_queue.any((track) => track.id == entry.key)) {
+          migrations[entry.key] = entry.value;
+        }
+      }
+      if (migrations.isEmpty) return;
+      if (currentTrack != null &&
+          migrations.containsKey(currentTrack!.id) &&
+          _state.status == PlaybackStatus.playing) {
+        throw StateError('当前曲目仍在播放，请先暂停后重试');
+      }
+
+      await _pendingHistory;
+      await _invalidateSuccessor(queueChanged: true);
+      _queue = [for (final track in _queue) migrations[track.id] ?? track];
+      String remap(String id) => migrations[id]?.id ?? id;
+      final current = currentTrack;
+      final previousNextUp = List<String>.of(_nextUp);
+      _nextUp
+        ..clear()
+        ..addAll(<String>{for (final id in previousNextUp) remap(id)});
+      final previousHistory = List<String>.of(_shuffleHistory);
+      final previousRemaining = List<String>.of(_shuffleRemaining);
+      _shuffleHistory
+        ..clear()
+        ..addAll(previousHistory.map(remap));
+      _shuffleRemaining
+        ..clear()
+        ..addAll(previousRemaining.map(remap).toSet());
+      _restoredTrackReferences = {
+        for (final entry in _restoredTrackReferences.entries)
+          if (!migrations.containsKey(entry.key)) entry.key: entry.value,
+      };
+      for (final oldId in migrations.keys) {
+        _historyGenerations.remove(oldId);
+        _historyWriteVersions.remove(oldId);
+        _removedHistoryIds.remove(oldId);
+      }
+      if (current != null) {
+        _wantPlaying = false;
+        _selectionNeedsLoad = true;
+        _state = _state.copyWith(
+          status: PlaybackStatus.paused,
+          trackId: current.id,
+          duration: current.duration,
+          clearDuration: current.duration == null,
+          clearErrorMessage: true,
+          clearOccurrenceToken: true,
+        );
+        _loadLyricsForTrack(current);
+        _updateActiveLyric(position);
+      }
+      await _publishMediaQueue(track: current);
+      await _persistSession(requireConfirmation: true);
+      if (!_disposed) notifyListeners();
+    });
+  }
+
   void _updateLibraryTracksCommand(List<MusicTrack> tracks) {
     if (_disposed || _queue.isEmpty) return;
     final byId = _sessionTrackCatalog([

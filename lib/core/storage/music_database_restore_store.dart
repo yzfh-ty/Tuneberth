@@ -1006,3 +1006,114 @@ extension BackupRestoreDatabaseOperations on MusicDatabase {
     });
   }
 }
+
+extension RestoredMediaRelinkDatabaseOperations on MusicDatabase {
+  /// Attaches a freshly verified current source to the stable restored
+  /// identity. Collection/history rows and the durable queue ID stay intact.
+  /// The catalog revision is a compare-and-swap boundary for the user preview.
+  Future<void> commitRestoredMediaRelink({
+    required int expectedCatalogRevision,
+    required MusicTrack missingTrack,
+    required MusicTrack selectedTarget,
+  }) => _transaction((txn) async {
+    if (expectedCatalogRevision < 0 ||
+        missingTrack.id.isEmpty ||
+        selectedTarget.id.isEmpty ||
+        missingTrack.id == selectedTarget.id ||
+        !missingTrack.needsRelink ||
+        missingTrack.restoredFrom == null ||
+        missingTrack.isTemporary ||
+        selectedTarget.needsRelink ||
+        selectedTarget.isTemporary ||
+        (selectedTarget.sourceType != MusicSourceType.local &&
+            selectedTarget.sourceType != MusicSourceType.cloud115) ||
+        missingTrack.fileSize <= 0 ||
+        selectedTarget.fileSize != missingTrack.fileSize ||
+        !RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(missingTrack.sha1) ||
+        selectedTarget.sha1.toLowerCase() != missingTrack.sha1.toLowerCase()) {
+      throw const BackupRestoreException('重新关联信息无效，请重新选择曲目');
+    }
+
+    if (await MusicDatabase._readCatalogRevision(txn) !=
+        expectedCatalogRevision) {
+      throw const BackupRestoreException('曲库已发生变化，请重新选择并核对曲目', stale: true);
+    }
+    final missingRows = await txn.query(
+      'music_track',
+      where: 'id = ?',
+      whereArgs: [missingTrack.id],
+      limit: 1,
+    );
+    final targetRows = await txn.query(
+      'music_track',
+      where: 'id = ?',
+      whereArgs: [selectedTarget.id],
+      limit: 1,
+    );
+    if (missingRows.length != 1 || targetRows.length != 1) {
+      throw const BackupRestoreException('曲库已发生变化，请刷新后重新关联', stale: true);
+    }
+    final currentMissing = MusicDatabase._backupTrackFromRow(
+      missingRows.single,
+    );
+    final currentTarget = MusicDatabase._backupTrackFromRow(targetRows.single);
+    if (currentMissing.sourceType != MusicSourceType.unresolved ||
+        currentMissing.restoredFrom != missingTrack.restoredFrom ||
+        currentMissing.sha1.toLowerCase() != missingTrack.sha1.toLowerCase() ||
+        currentMissing.fileSize != missingTrack.fileSize ||
+        currentTarget.id != selectedTarget.id ||
+        currentTarget.sourceType != selectedTarget.sourceType ||
+        currentTarget.sourceId != selectedTarget.sourceId ||
+        currentTarget.filePath != selectedTarget.filePath ||
+        currentTarget.sha1.toLowerCase() != selectedTarget.sha1.toLowerCase() ||
+        currentTarget.fileSize != selectedTarget.fileSize ||
+        currentTarget.modifiedAt != selectedTarget.modifiedAt ||
+        currentTarget.fileModifiedMicros != selectedTarget.fileModifiedMicros ||
+        currentTarget.pickCode != selectedTarget.pickCode ||
+        currentTarget.parentId != selectedTarget.parentId) {
+      throw const BackupRestoreException('歌曲来源已发生变化，请重新选择并核对曲目', stale: true);
+    }
+
+    final oldReference = await txn.query(
+      'restored_track_reference',
+      where: 'mapped_id = ?',
+      whereArgs: [missingTrack.id],
+      limit: 1,
+    );
+    if (oldReference.isNotEmpty) {
+      final reference = RestoredTrackReference(
+        libraryId: MusicDatabase._backupText(
+          oldReference.single,
+          'origin_library_id',
+        ),
+        trackId: MusicDatabase._backupText(
+          oldReference.single,
+          'origin_track_id',
+        ),
+        knownOrigin: RestoredTrackOrigin.tryDecode(
+          oldReference.single['known_origin_json'] as String?,
+        ),
+      );
+      if (reference != _referenceForOrigin(missingTrack.restoredFrom!)) {
+        throw const BackupRestoreException('恢复歌曲身份已发生变化，请修复曲库后重试');
+      }
+    }
+
+    // Repoint link tables before deleting the placeholder row. Duplicate
+    // playlist/favorite links collapse under their existing primary keys;
+    // play history combines counts and keeps the latest saved position.
+    await MusicDatabase._migrateTrackLinks(txn, {
+      missingTrack.id: selectedTarget.id,
+    });
+    await txn.delete(
+      'restored_track_reference',
+      where: 'mapped_id = ?',
+      whereArgs: [missingTrack.id],
+    );
+    await txn.delete(
+      'music_track',
+      where: 'id = ? AND source_type = ?',
+      whereArgs: [missingTrack.id, MusicSourceType.unresolved.name],
+    );
+  });
+}

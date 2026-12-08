@@ -9,6 +9,7 @@ import '../../../core/storage/app_preferences.dart';
 import '../data/local_audio_file_import.dart';
 import '../data/local_library_scanner.dart';
 import '../data/local_path_identity.dart';
+import '../data/media_relink_service.dart';
 import '../data/tuneberth_library_repository.dart';
 import '../domain/library_merge.dart';
 import '../domain/library_catalog_snapshot.dart';
@@ -149,6 +150,7 @@ class LibraryController extends ChangeNotifier {
   bool _localRelocationCommitStarted = false;
   String? _localRelocationStatus;
   Future<void> _pendingCollectionEdits = Future<void>.value();
+  MediaRelinkService? _mediaRelinkService;
   String? _scanStatus;
   String? _localImportStatus;
   String? _localRemovalStatus;
@@ -229,6 +231,85 @@ class LibraryController extends ChangeNotifier {
   }
 
   bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
+
+  List<MusicTrack> get restoredTracks =>
+      List.unmodifiable(_rawTracks.where((track) => track.needsRelink));
+
+  List<MusicTrack> matchingMediaRelinkCandidates(MusicTrack missingTrack) {
+    if (!missingTrack.needsRelink ||
+        missingTrack.fileSize <= 0 ||
+        !RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(missingTrack.sha1)) {
+      return const [];
+    }
+    return List.unmodifiable(
+      _rawTracks.where(
+        (track) =>
+            track.id != missingTrack.id &&
+            !track.needsRelink &&
+            !track.isTemporary &&
+            (track.sourceType == MusicSourceType.local ||
+                track.sourceType == MusicSourceType.cloud115) &&
+            track.fileSize == missingTrack.fileSize &&
+            track.sha1.toLowerCase() == missingTrack.sha1.toLowerCase(),
+      ),
+    );
+  }
+
+  /// Installed once by the owning runtime after it creates its verifier.
+  void installMediaRelinkService(MediaRelinkService service) {
+    if (_mediaRelinkService != null &&
+        !identical(_mediaRelinkService, service)) {
+      throw StateError('曲库已安装其他媒体重新关联服务');
+    }
+    _mediaRelinkService = service;
+  }
+
+  Future<MediaRelinkPreview> prepareMediaRelink(
+    MusicTrack missingTrack,
+    MusicTrack selectedTarget,
+  ) {
+    _requireAdmission();
+    final service = _mediaRelinkService;
+    if (_disposed || service == null) {
+      return Future.error(const MediaRelinkException('媒体重新关联暂不可用，请重启应用后重试'));
+    }
+    return _trackAcceptedOperation(
+      () => service.prepare(
+        missingTrack,
+        selectedTarget,
+        isCancelled: () => _disposed || !_admissionOpen,
+      ),
+    );
+  }
+
+  Future<void> commitMediaRelink(MediaRelinkPreview preview) {
+    _requireAdmission();
+    final service = _mediaRelinkService;
+    if (_disposed || service == null) {
+      return Future.error(const MediaRelinkException('媒体重新关联暂不可用，请重启应用后重试'));
+    }
+    return _trackAcceptedOperation(() async {
+      await service.commit(
+        preview,
+        isCancelled: () => _disposed || !_admissionOpen,
+      );
+      try {
+        await _preferences?.remapTrackIdentities({
+          preview.missingTrack.id: preview.selectedTarget.id,
+        });
+      } catch (_) {
+        if (!_disposed) {
+          _errorMessage = '歌曲来源已恢复；播放队列保存未能确认，请刷新后重试';
+          notifyListeners();
+        }
+      }
+      await _reloadFromDatabase();
+    });
+  }
+
+  Future<void> cancelMediaRelink(MediaRelinkPreview preview) async {
+    await _mediaRelinkService?.cancel(preview);
+  }
 
   bool get _admissionOpen => !_retiring && _lifecycle.isActive;
 
@@ -832,12 +913,15 @@ class LibraryController extends ChangeNotifier {
     final completion = Completer<void>();
     _closing = completion.future;
     dispose();
-    unawaited(
-      _drainAcceptedOperations().then(
-        completion.complete,
-        onError: completion.completeError,
-      ),
-    );
+    unawaited(() async {
+      try {
+        await _mediaRelinkService?.close();
+        await _drainAcceptedOperations();
+        completion.complete();
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      }
+    }());
     return completion.future;
   }
 
