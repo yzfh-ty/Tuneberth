@@ -2,6 +2,68 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tuneberth/features/library/data/audio_file_arguments.dart';
 
 void main() {
+  test(
+    'drops reject relative text and non-file URLs before cwd resolution',
+    () {
+      expect(
+        AudioFileArguments.parseDrop([
+          'song.mp3',
+          'file:relative.mp3',
+          '--',
+          '-song.flac',
+          'https://example.test/song.mp3',
+          'content://provider/song',
+          'file://remote/music/song.mp3',
+          'file:///music/song.mp3?secret=1',
+          '/music/歌 #?.mp3',
+          'file:///music/percent%2520name.flac',
+          '/music/歌 #?.mp3',
+          'bad\u0000.mp3',
+        ], windows: false),
+        ['/music/歌 #?.mp3', '/music/percent%20name.flac'],
+      );
+    },
+  );
+
+  test(
+    'Windows drops preserve UNC and deduplicate normalized file identities',
+    () {
+      expect(
+        AudioFileArguments.parseDrop([
+          r'C:\音乐\a b.flac',
+          'file:///C:/%E9%9F%B3%E4%B9%90/a%20b.flac',
+          r'\\server\music\song.mp3',
+          r'C:relative.mp3',
+          r'\relative.mp3',
+          'file:///relative.mp3',
+        ], windows: true),
+        [r'C:\音乐\a b.flac', r'\\server\music\song.mp3'],
+      );
+    },
+  );
+
+  test('drop budgets apply even to duplicates or invalid paths', () {
+    expect(
+      () => AudioFileArguments.parseDrop(List.filled(257, '/music/a.mp3')),
+      throwsFormatException,
+    );
+    expect(
+      () => AudioFileArguments.parseDrop(['a' * 16385]),
+      throwsFormatException,
+    );
+    expect(
+      () => AudioFileArguments.parseDrop(List.filled(20, '/${'歌' * 5000}.mp3')),
+      throwsFormatException,
+    );
+    expect(
+      AudioFileArguments.parseDrop(
+        List.filled(256, '/music/a.mp3'),
+        windows: false,
+      ),
+      ['/music/a.mp3'],
+    );
+  });
+
   test('Windows arguments preserve spaces, Unicode and explicit order', () {
     expect(
       AudioFileArguments.parse(

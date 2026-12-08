@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -360,6 +361,7 @@ void main() {
       await tester.pumpWidget(TuneberthApp(runtime: host));
       await tester.pumpAndSettle();
       final firstShell = tester.state(find.byType(AppShell));
+      expect(tester.widget<DropTarget>(find.byType(DropTarget)).enable, isTrue);
       await tester.tap(find.byKey(const ValueKey('navigation-favorites')));
       await tester.pumpAndSettle();
       expect(find.text('还没有收藏的歌曲'), findsOneWidget);
@@ -380,6 +382,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AppShell), findsNothing);
       expect(find.byType(BackupRestorePage), findsOneWidget);
+      expect(
+        tester.widget<DropTarget>(find.byType(DropTarget)).enable,
+        isFalse,
+      );
       expect(find.text('旧运行图弹窗'), findsNothing);
       expect(find.text('旧运行图消息'), findsNothing);
       expect(dialogDisposals, 1);
@@ -389,6 +395,7 @@ void main() {
       await tester.runAsync(host.cancelRestore);
       await tester.pumpAndSettle();
       expect(host.generation, 2);
+      expect(tester.widget<DropTarget>(find.byType(DropTarget)).enable, isTrue);
       expect(find.byType(BackupRestorePage), findsNothing);
       expect(find.byType(AppShell), findsOneWidget);
       expect(

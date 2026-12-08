@@ -37,6 +37,7 @@ dependencies:
     path: packages/tuneberth_android_owner
   tuneberth_android_saf:
     path: packages/tuneberth_android_saf
+  desktop_drop: ^0.8.4
 
 dev_dependencies:
   flutter_test:

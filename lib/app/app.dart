@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/backup/backup_archive_import.dart';
+import '../features/library/presentation/desktop_audio_drop_target.dart';
 import '../features/settings/presentation/backup_restore_page.dart';
 import 'app_dependencies.dart';
 import 'app_runtime_host.dart';
@@ -150,6 +151,22 @@ class _TuneberthAppState extends State<TuneberthApp>
     unawaited(dependencies.preferences?.setThemeMode(mode));
   }
 
+  Future<void> _openDroppedAudio(List<String> paths) {
+    final runtime = widget.runtime;
+    if (runtime != null) {
+      if (!runtime.isReady) return Future.error(StateError('播放器暂时无法打开音频'));
+      return runtime.openExternalFiles(paths);
+    }
+    return _standaloneDependencies!.audioFiles.dispatchExternalPaths(paths);
+  }
+
+  void _showDropNotice(String message) {
+    if (!mounted || _availableDependencies == null) return;
+    _messengerKey.currentState
+      ?..removeCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final runtime = widget.runtime;
@@ -174,6 +191,12 @@ class _TuneberthAppState extends State<TuneberthApp>
       themeAnimationDuration: reduceMotion
           ? Duration.zero
           : AppTheme.transitionDuration,
+      builder: (context, child) => DesktopAudioDropTarget(
+        enabled: _availableDependencies != null,
+        onOpen: _openDroppedAudio,
+        onNotice: _showDropNotice,
+        child: child!,
+      ),
       home: switch (_availableDependencies) {
         final dependencies? => AppShell(
           key: widget.runtime == null

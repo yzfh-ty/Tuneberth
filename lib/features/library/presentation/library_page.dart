@@ -140,259 +140,277 @@ class _LibraryPageState extends State<LibraryPage> {
             ? null
             : _collectionsFor(library);
 
-        return Column(
-          children: [
-            if (library.scanStatus != null)
-              _StatusBanner(
-                message: library.scanStatus!,
-                isError: false,
-                horizontalPadding: horizontal,
-                onCancel: library.cancelScan,
-              ),
-            if (library.restoredTracks.isNotEmpty)
-              Padding(
-                padding: EdgeInsets.fromLTRB(horizontal, 0, horizontal, 12),
-                child: RestoredMediaRelinkPanel(
-                  library: library,
-                  playback: playback,
-                ),
-              ),
-            if (library.errorMessage != null)
-              _StatusBanner(
-                message: library.errorMessage!,
-                isError: true,
-                horizontalPadding: horizontal,
-              ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(horizontal, 0, horizontal, 12),
+        return NestedScrollView(
+          headerSliverBuilder: (context, innerBoxIsScrolled) => [
+            SliverToBoxAdapter(
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          key: const ValueKey('library-search-field'),
-                          controller: _searchController,
-                          enabled: !_selectionBusy,
-                          onChanged: library.setSearchQuery,
-                          decoration: InputDecoration(
-                            hintText: '搜索歌曲、艺术家或专辑',
-                            prefixIcon: const Icon(Icons.search, size: 20),
-                            isDense: true,
-                            suffixIcon: library.searchQuery.isEmpty
-                                ? null
-                                : IconButton(
-                                    onPressed: _selectionBusy
-                                        ? null
-                                        : () {
-                                            _searchController.clear();
-                                            library.setSearchQuery('');
-                                          },
-                                    icon: const Icon(Icons.close, size: 18),
+                  if (library.scanStatus != null)
+                    _StatusBanner(
+                      message: library.scanStatus!,
+                      isError: false,
+                      horizontalPadding: horizontal,
+                      onCancel: library.cancelScan,
+                    ),
+                  if (library.restoredTracks.isNotEmpty)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        horizontal,
+                        0,
+                        horizontal,
+                        12,
+                      ),
+                      child: RestoredMediaRelinkPanel(
+                        library: library,
+                        playback: playback,
+                      ),
+                    ),
+                  if (library.errorMessage != null)
+                    _StatusBanner(
+                      message: library.errorMessage!,
+                      isError: true,
+                      horizontalPadding: horizontal,
+                    ),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(horizontal, 0, horizontal, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                key: const ValueKey('library-search-field'),
+                                controller: _searchController,
+                                enabled: !_selectionBusy,
+                                onChanged: library.setSearchQuery,
+                                decoration: InputDecoration(
+                                  hintText: '搜索歌曲、艺术家或专辑',
+                                  prefixIcon: const Icon(
+                                    Icons.search,
+                                    size: 20,
                                   ),
+                                  isDense: true,
+                                  suffixIcon: library.searchQuery.isEmpty
+                                      ? null
+                                      : IconButton(
+                                          onPressed: _selectionBusy
+                                              ? null
+                                              : () {
+                                                  _searchController.clear();
+                                                  library.setSearchQuery('');
+                                                },
+                                          icon: const Icon(
+                                            Icons.close,
+                                            size: 18,
+                                          ),
+                                        ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            IconButton(
+                              tooltip: '最近播放',
+                              onPressed: _selectionBusy
+                                  ? null
+                                  : () =>
+                                        showPlaybackHistory(context, playback),
+                              icon: const Icon(Icons.history),
+                            ),
+                            IconButton(
+                              onPressed: library.isScanning || _selectionBusy
+                                  ? null
+                                  : library.syncAll,
+                              tooltip: '刷新曲库',
+                              icon: library.isScanning
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.refresh),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: widget.compact ? double.infinity : 360,
+                          child: SegmentedButton<LibraryBrowseMode>(
+                            key: const ValueKey('library-browse-modes'),
+                            showSelectedIcon: false,
+                            segments: const [
+                              ButtonSegment(
+                                value: LibraryBrowseMode.songs,
+                                icon: Icon(Icons.music_note_outlined, size: 18),
+                                label: Text('歌曲'),
+                              ),
+                              ButtonSegment(
+                                value: LibraryBrowseMode.albums,
+                                icon: Icon(Icons.album_outlined, size: 18),
+                                label: Text('专辑'),
+                              ),
+                              ButtonSegment(
+                                value: LibraryBrowseMode.artists,
+                                icon: Icon(Icons.person_outline, size: 18),
+                                label: Text('艺术家'),
+                              ),
+                            ],
+                            selected: {_browseMode},
+                            onSelectionChanged: _selectionBusy
+                                ? null
+                                : (selection) => setState(() {
+                                    _selection.clear();
+                                    _selectionBusy = false;
+                                    _browseMode = selection.single;
+                                  }),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        tooltip: '最近播放',
-                        onPressed: _selectionBusy
-                            ? null
-                            : () => showPlaybackHistory(context, playback),
-                        icon: const Icon(Icons.history),
-                      ),
-                      IconButton(
-                        onPressed: library.isScanning || _selectionBusy
-                            ? null
-                            : library.syncAll,
-                        tooltip: '刷新曲库',
-                        icon: library.isScanning
-                            ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            for (final filter in LibrarySourceFilter.values)
+                              ChoiceChip(
+                                label: Text(_filterLabel(filter)),
+                                selected: library.sourceFilter == filter,
+                                onSelected: _selectionBusy
+                                    ? null
+                                    : (_) => library.setSourceFilter(filter),
+                              ),
+                            if (_browseMode == LibraryBrowseMode.songs)
+                              PopupMenuButton<LibrarySortOrder>(
+                                enabled: !_selectionBusy,
+                                tooltip: '排序方式',
+                                onSelected: library.setSortOrder,
+                                itemBuilder: (_) => [
+                                  for (final order in LibrarySortOrder.values)
+                                    PopupMenuItem(
+                                      value: order,
+                                      child: Text(_sortLabel(order)),
+                                    ),
+                                ],
+                                child: Chip(
+                                  avatar: const Icon(Icons.sort, size: 16),
+                                  label: Text(_sortLabel(library.sortOrder)),
                                 ),
-                              )
-                            : const Icon(Icons.refresh),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: widget.compact ? double.infinity : 360,
-                    child: SegmentedButton<LibraryBrowseMode>(
-                      key: const ValueKey('library-browse-modes'),
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment(
-                          value: LibraryBrowseMode.songs,
-                          icon: Icon(Icons.music_note_outlined, size: 18),
-                          label: Text('歌曲'),
-                        ),
-                        ButtonSegment(
-                          value: LibraryBrowseMode.albums,
-                          icon: Icon(Icons.album_outlined, size: 18),
-                          label: Text('专辑'),
-                        ),
-                        ButtonSegment(
-                          value: LibraryBrowseMode.artists,
-                          icon: Icon(Icons.person_outline, size: 18),
-                          label: Text('艺术家'),
-                        ),
-                      ],
-                      selected: {_browseMode},
-                      onSelectionChanged: _selectionBusy
-                          ? null
-                          : (selection) => setState(() {
-                              _selection.clear();
-                              _selectionBusy = false;
-                              _browseMode = selection.single;
-                            }),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      for (final filter in LibrarySourceFilter.values)
-                        ChoiceChip(
-                          label: Text(_filterLabel(filter)),
-                          selected: library.sourceFilter == filter,
-                          onSelected: _selectionBusy
-                              ? null
-                              : (_) => library.setSourceFilter(filter),
-                        ),
-                      if (_browseMode == LibraryBrowseMode.songs)
-                        PopupMenuButton<LibrarySortOrder>(
-                          enabled: !_selectionBusy,
-                          tooltip: '排序方式',
-                          onSelected: library.setSortOrder,
-                          itemBuilder: (_) => [
-                            for (final order in LibrarySortOrder.values)
-                              PopupMenuItem(
-                                value: order,
-                                child: Text(_sortLabel(order)),
+                              ),
+                            if (_browseMode == LibraryBrowseMode.songs &&
+                                tracks.isNotEmpty &&
+                                !_selection.active)
+                              ActionChip(
+                                avatar: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 18,
+                                ),
+                                label: Text('播放全部 (${tracks.length})'),
+                                onPressed: () => playback.playQueue(tracks),
+                              ),
+                            if (_browseMode == LibraryBrowseMode.songs &&
+                                !_selection.active)
+                              ActionChip(
+                                key: const ValueKey('library-select-tracks'),
+                                avatar: const Icon(Icons.checklist, size: 18),
+                                label: const Text('选择'),
+                                onPressed: () =>
+                                    setState(() => _selection.active = true),
+                              ),
+                            if (stats.duplicateCount > 0)
+                              Text(
+                                '已合并 ${stats.duplicateCount} 首重复曲目',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                    ),
                               ),
                           ],
-                          child: Chip(
-                            avatar: const Icon(Icons.sort, size: 16),
-                            label: Text(_sortLabel(library.sortOrder)),
+                        ),
+                        if (_browseMode == LibraryBrowseMode.songs &&
+                            _selection.active) ...[
+                          const SizedBox(height: 8),
+                          TrackBatchBar(
+                            tracks: _selection.selected(tracks),
+                            visibleCount: tracks.length,
+                            library: library,
+                            playback: playback,
+                            downloads: widget.downloads,
+                            onSelectAll: () =>
+                                setState(() => _selection.selectAll(tracks)),
+                            onClose: () => setState(_selection.clear),
+                            onCompleted: () => setState(_selection.clear),
+                            onBusyChanged: (busy) {
+                              if (mounted) {
+                                setState(() => _selectionBusy = busy);
+                              }
+                            },
                           ),
-                        ),
-                      if (_browseMode == LibraryBrowseMode.songs &&
-                          tracks.isNotEmpty &&
-                          !_selection.active)
-                        ActionChip(
-                          avatar: const Icon(
-                            Icons.play_arrow_rounded,
-                            size: 18,
-                          ),
-                          label: Text('播放全部 (${tracks.length})'),
-                          onPressed: () => playback.playQueue(tracks),
-                        ),
-                      if (_browseMode == LibraryBrowseMode.songs &&
-                          !_selection.active)
-                        ActionChip(
-                          key: const ValueKey('library-select-tracks'),
-                          avatar: const Icon(Icons.checklist, size: 18),
-                          label: const Text('选择'),
-                          onPressed: () =>
-                              setState(() => _selection.active = true),
-                        ),
-                      if (stats.duplicateCount > 0)
-                        Text(
-                          '已合并 ${stats.duplicateCount} 首重复曲目',
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                              ),
-                        ),
-                    ],
-                  ),
-                  if (_browseMode == LibraryBrowseMode.songs &&
-                      _selection.active) ...[
-                    const SizedBox(height: 8),
-                    TrackBatchBar(
-                      tracks: _selection.selected(tracks),
-                      visibleCount: tracks.length,
-                      library: library,
-                      playback: playback,
-                      downloads: widget.downloads,
-                      onSelectAll: () =>
-                          setState(() => _selection.selectAll(tracks)),
-                      onClose: () => setState(_selection.clear),
-                      onCompleted: () => setState(_selection.clear),
-                      onBusyChanged: (busy) {
-                        if (mounted) setState(() => _selectionBusy = busy);
-                      },
+                        ],
+                      ],
                     ),
-                  ],
+                  ),
                 ],
               ),
             ),
-            Expanded(
-              child: collections != null
-                  ? LibraryCollectionsView(
-                      key: ValueKey(
-                        'library-collections-${library.sourceFilter.name}',
-                      ),
-                      collections: collections,
-                      mode: _browseMode,
-                      query: library.searchQuery,
-                      horizontalPadding: horizontal,
-                      trackBuilder: _trackTile,
-                      onPlay: playback.playQueue,
-                      onQueueAll: (items) {
-                        final before = playback.queue.length;
-                        playback.addTracksToQueue(items);
-                        final added = playback.queue.length - before;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              added == 0 ? '这些歌曲已在播放队列中' : '已加入 $added 首到播放队列',
-                            ),
-                            duration: const Duration(seconds: 2),
-                          ),
-                        );
-                      },
-                      onClearFilters: () {
-                        _searchController.clear();
-                        library.setSearchQuery('');
-                        library.setSourceFilter(LibrarySourceFilter.all);
-                      },
-                    )
-                  : tracks.isEmpty
-                  ? EmptyState(
-                      icon: Icons.search_off_outlined,
-                      title: '没有匹配的歌曲',
-                      message: '尝试更换关键词或切换来源筛选。',
-                      actionLabel: '清空筛选',
-                      onAction: () {
-                        _searchController.clear();
-                        library.setSearchQuery('');
-                        library.setSourceFilter(LibrarySourceFilter.all);
-                      },
-                    )
-                  : ListView.builder(
-                      padding: EdgeInsets.fromLTRB(
-                        horizontal - 8,
-                        0,
-                        horizontal - 8,
-                        24,
-                      ),
-                      itemCount: tracks.length,
-                      itemBuilder: (context, index) {
-                        return _trackTile(tracks[index], tracks, index);
-                      },
-                    ),
-            ),
           ],
+          body: collections != null
+              ? LibraryCollectionsView(
+                  key: ValueKey(
+                    'library-collections-${library.sourceFilter.name}',
+                  ),
+                  collections: collections,
+                  mode: _browseMode,
+                  query: library.searchQuery,
+                  horizontalPadding: horizontal,
+                  trackBuilder: _trackTile,
+                  onPlay: playback.playQueue,
+                  onQueueAll: (items) {
+                    final before = playback.queue.length;
+                    playback.addTracksToQueue(items);
+                    final added = playback.queue.length - before;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          added == 0 ? '这些歌曲已在播放队列中' : '已加入 $added 首到播放队列',
+                        ),
+                        duration: const Duration(seconds: 2),
+                      ),
+                    );
+                  },
+                  onClearFilters: () {
+                    _searchController.clear();
+                    library.setSearchQuery('');
+                    library.setSourceFilter(LibrarySourceFilter.all);
+                  },
+                )
+              : tracks.isEmpty
+              ? EmptyState(
+                  icon: Icons.search_off_outlined,
+                  title: '没有匹配的歌曲',
+                  message: '尝试更换关键词或切换来源筛选。',
+                  actionLabel: '清空筛选',
+                  onAction: () {
+                    _searchController.clear();
+                    library.setSearchQuery('');
+                    library.setSourceFilter(LibrarySourceFilter.all);
+                  },
+                )
+              : ListView.builder(
+                  padding: EdgeInsets.fromLTRB(
+                    horizontal - 8,
+                    0,
+                    horizontal - 8,
+                    24,
+                  ),
+                  itemCount: tracks.length,
+                  itemBuilder: (context, index) {
+                    return _trackTile(tracks[index], tracks, index);
+                  },
+                ),
         );
       },
     );

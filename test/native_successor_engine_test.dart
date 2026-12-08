@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
@@ -211,6 +212,9 @@ final class _Host implements NativePlayer {
   Future<void> pause({bool synchronized = true}) async =>
       client.setPaused(true);
   @override
+  Future<void> play({bool synchronized = true}) async =>
+      client.setPaused(false);
+  @override
   Future<void> stop({
     bool synchronized = true,
     bool open = false,
@@ -234,8 +238,12 @@ final class _Host implements NativePlayer {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-PlaybackSource _source(String id, {String? path}) =>
-    PlaybackSource(trackId: id, uri: Uri.file(path ?? 'C:/music/$id.wav'));
+PlaybackSource _source(String id, {String? path}) => PlaybackSource(
+  trackId: id,
+  uri: Uri.file(
+    path ?? (Platform.isWindows ? 'C:/music/$id.wav' : '/music/$id.wav'),
+  ),
+);
 
 void main() {
   late _Client client;

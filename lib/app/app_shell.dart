@@ -84,7 +84,7 @@ class _AppShellState extends State<AppShell> {
     final context = _scaffoldKey.currentContext;
     if (context != null) {
       ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
+        ..removeCurrentSnackBar()
         ..showSnackBar(SnackBar(content: Text(notice.message)));
     }
   }

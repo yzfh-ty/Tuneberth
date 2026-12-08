@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuneberth/features/playback/data/crossfade_playback_engine.dart';
@@ -7,8 +8,10 @@ import 'package:tuneberth/features/playback/domain/playback_engine.dart';
 import 'package:tuneberth/features/playback/domain/playback_source.dart';
 import 'package:tuneberth/features/playback/domain/playback_transition.dart';
 
-PlaybackSource _file(String id) =>
-    PlaybackSource(trackId: id, uri: Uri.file('C:/music/$id.wav'));
+PlaybackSource _file(String id) => PlaybackSource(
+  trackId: id,
+  uri: Uri.file(Platform.isWindows ? 'C:/music/$id.wav' : '/music/$id.wav'),
+);
 
 final class _Deck implements CrossfadeDeck {
   final updates = StreamController<PlaybackState>.broadcast(sync: true);

@@ -205,6 +205,10 @@ void main() {
   }
 
   Future<void> mode(WidgetTester tester, String label) async {
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('library-browse-modes'), skipOffstage: false),
+    );
+    await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
         of: find.byKey(const ValueKey('library-browse-modes')),

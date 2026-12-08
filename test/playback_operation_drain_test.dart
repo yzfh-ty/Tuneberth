@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -84,7 +85,7 @@ final class _Gateway extends Fake implements Cloud115Gateway {
       trackId: trackId,
       // Library IDs contain ':', which is forbidden inside a Windows filename.
       uri: Uri.file(
-        'C:/authorized-fixture/${trackId.replaceAll(':', '_')}.flac',
+        '${Platform.isWindows ? 'C:' : ''}/authorized-fixture/${trackId.replaceAll(':', '_')}.flac',
       ),
     );
   }

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:path/path.dart' as p;
 
@@ -6,6 +7,55 @@ import 'package:path/path.dart' as p;
 /// to fetch or importing their parent directories. The importer verifies file
 /// type, permissions, supported extensions and managed-storage exclusions.
 abstract final class AudioFileArguments {
+  /// Drops must identify existing locations explicitly. Unlike command-line
+  /// arguments, relative text must never be resolved against the process cwd.
+  /// Bounds apply before normalization and deduplication, not just to survivors.
+  static List<String> parseDrop(Iterable<String> values, {bool? windows}) {
+    final useWindows = windows ?? Platform.isWindows;
+    final paths = p.Context(
+      style: useWindows ? p.Style.windows : p.Style.posix,
+    );
+    final selected = <String>[];
+    var count = 0;
+    var bytes = 0;
+    for (final value in values) {
+      if (++count > 256 || value.length > 16384) {
+        throw const FormatException('Too many or oversized dropped paths');
+      }
+      bytes += utf8.encode(value).length;
+      if (bytes > 256 * 1024) {
+        throw const FormatException('Oversized dropped selection');
+      }
+      if (value.isEmpty || value.contains('\u0000')) continue;
+      final fullyQualified =
+          !useWindows ||
+          RegExp(r'^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)')
+              .hasMatch(value);
+      if (paths.isAbsolute(value) && fullyQualified) {
+        selected.add(value);
+        continue;
+      }
+      final uri = Uri.tryParse(value);
+      if (uri == null ||
+          uri.scheme != 'file' ||
+          !uri.hasAbsolutePath ||
+          !RegExp(r'^file:/', caseSensitive: false).hasMatch(value)) {
+        continue;
+      }
+      // parse() validates the rest of the URI and decodes it exactly once.
+      selected.add(value);
+    }
+    return List.unmodifiable(
+      parse(selected, windows: useWindows).where(
+        (value) =>
+            paths.isAbsolute(value) &&
+            (!useWindows ||
+                RegExp(r'^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)')
+                    .hasMatch(value)),
+      ),
+    );
+  }
+
   static List<String> parse(
     Iterable<String> arguments, {
     String? workingDirectory,
