@@ -20,7 +20,10 @@ final class AndroidSafException implements Exception {
   final String message;
   final Object? details;
 
-  bool get isCancelled => code == 'SCAN_CANCELLED' || code == 'READ_CANCELLED';
+  bool get isCancelled =>
+      code == 'SCAN_CANCELLED' ||
+      code == 'READ_CANCELLED' ||
+      code == 'VERIFY_CANCELLED';
   bool get needsAuthorization =>
       code == 'GRANT_DENIED' || code == 'SOURCE_UNAVAILABLE';
 
@@ -92,6 +95,19 @@ final class AndroidSafOpenedDocument {
   bool get needsReopen => uri.scheme == 'content' && !persistedRead;
 }
 
+/// A native fresh read, not a grant or a cached scanner fingerprint.
+final class AndroidSafDocumentContent {
+  AndroidSafDocumentContent({
+    required this.sha1,
+    required this.byteSize,
+    required Map<String, String> sourceScope,
+  }) : sourceScope = Map.unmodifiable(sourceScope);
+
+  final String sha1;
+  final int byteSize;
+  final Map<String, String> sourceScope;
+}
+
 /// Android-only platform adapter. Inject one shared instance on Android; no
 /// filesystem path normalization or File(contentUri) is involved.
 class AndroidSafLibrary {
@@ -116,9 +132,11 @@ class AndroidSafLibrary {
   final Duration cancellationPollInterval;
   final _scans = <String, _ActiveScan>{};
   final _leases = <String, AndroidPlaybackLease>{};
+  final _verifications = <String, _ActiveVerification>{};
   int _sequence = 0;
   bool _disposed = false;
   Future<void>? _disposing;
+  bool _metadataReaderDisposed = false;
 
   /// null means the user dismissed the picker. Success means both persisted
   /// read permission and an actual provider/root query were verified natively.
@@ -386,6 +404,188 @@ class AndroidSafLibrary {
     return lease;
   }
 
+  /// Completely reopens and hashes one persistently granted document. This
+  /// never reads scan `previous` data, cached SHA-1 or a metadata byte range.
+  Future<AndroidSafDocumentContent> verifyDocumentContent(
+    Uri documentUri, {
+    required String expectedSha1,
+    required int expectedByteSize,
+    String? verificationId,
+    bool Function()? isCancelled,
+  }) async {
+    _ensureOpen();
+    _contentUri(documentUri.toString());
+    if (documentUri.toString().length > 16384 ||
+        documentUri.userInfo.isNotEmpty ||
+        documentUri.hasQuery ||
+        documentUri.hasFragment ||
+        documentUri.path.isEmpty ||
+        !_digest.hasMatch(expectedSha1) ||
+        expectedByteSize <= 0 ||
+        expectedByteSize > 9007199254740991) {
+      throw const AndroidSafException(
+        'INVALID_TARGET',
+        'A complete persistent document target is required',
+      );
+    }
+    if (isCancelled?.call() ?? false) throw _verificationCancelled();
+    // A cancellation callback can synchronously dispose this shared adapter.
+    // No native request has been admitted yet at this boundary.
+    if (_disposed) throw _verificationCancelled();
+    final id =
+        verificationId ??
+        'verify-${DateTime.now().microsecondsSinceEpoch}-${_sequence++}';
+    if (id.isEmpty ||
+        id.length > 256 ||
+        _verifications.containsKey(id) ||
+        _verifications.length >= 8) {
+      throw const AndroidSafException(
+        'VERIFY_BUSY',
+        'The verification ID is invalid or active',
+      );
+    }
+    final operation = _ActiveVerification(id, isCancelled);
+    _verifications[id] = operation;
+    final timer = Timer.periodic(
+      cancellationPollInterval,
+      (_) => _pollVerification(operation),
+    );
+    try {
+      final Object? response;
+      try {
+        response = await _invoke<Object?>('verifyDocumentContent', {
+          'documentUri': documentUri.toString(),
+          'verificationId': id,
+          'expectedSha1': expectedSha1.toLowerCase(),
+          'expectedByteSize': expectedByteSize,
+        });
+        operation.nativeDrainConfirmed = true;
+      } on AndroidSafException catch (error) {
+        // These are the native reader's completed/pre-admission failures.
+        // Transport/detach/close-uncertain errors are deliberately excluded.
+        if (_drainedVerificationFailures.contains(error.code)) {
+          operation.nativeDrainConfirmed = true;
+        }
+        rethrow;
+      }
+      final record = _map(response);
+      _pollVerification(operation);
+      if (operation.callbackError != null) {
+        Error.throwWithStackTrace(
+          operation.callbackError!,
+          operation.callbackStack!,
+        );
+      }
+      if (operation.cancelled || _disposed) throw _verificationCancelled();
+      const fields = {
+        'documentUri',
+        'authority',
+        'documentId',
+        'grantUri',
+        'grantPersistedTime',
+        'byteSize',
+        'modifiedMillis',
+        'flags',
+        'mime',
+        'displayName',
+      };
+      final rawScope = record['sourceScope'];
+      if (record.length != 3 ||
+          record['sha1'] is! String ||
+          !_digest.hasMatch(record['sha1'] as String) ||
+          record['byteSize'] is! int ||
+          rawScope is! Map ||
+          rawScope.length != fields.length ||
+          !rawScope.keys.every(fields.contains) ||
+          rawScope.values.any(
+            (value) =>
+                value is! String ||
+                value.isEmpty ||
+                value.length > 65536 ||
+                utf8.decode(utf8.encode(value)) != value,
+          )) {
+        throw const AndroidSafException(
+          'INVALID_RESPONSE',
+          'Invalid fresh document verification',
+        );
+      }
+      final scope = Map<String, String>.from(rawScope);
+      final grant = Uri.tryParse(scope['grantUri']!);
+      final size = record['byteSize'] as int;
+      if (scope['documentUri'] != documentUri.toString() ||
+          scope['authority'] != documentUri.authority ||
+          scope['documentId']!.length > 512 ||
+          grant?.scheme != 'content' ||
+          grant?.authority != documentUri.authority ||
+          int.tryParse(scope['grantPersistedTime']!) == null ||
+          int.parse(scope['grantPersistedTime']!) < 0 ||
+          int.tryParse(scope['modifiedMillis']!) == null ||
+          int.parse(scope['modifiedMillis']!) < 0 ||
+          int.tryParse(scope['flags']!) == null ||
+          int.parse(scope['flags']!) < 0 ||
+          size <= 0 ||
+          size > 9007199254740991 ||
+          scope['byteSize'] != '$size') {
+        throw const AndroidSafException(
+          'INVALID_RESPONSE',
+          'Invalid persistent document scope',
+        );
+      }
+      return AndroidSafDocumentContent(
+        sha1: (record['sha1'] as String).toLowerCase(),
+        byteSize: size,
+        sourceScope: scope,
+      );
+    } on AndroidSafException {
+      if (operation.cancelled || _disposed) throw _verificationCancelled();
+      rethrow;
+    } finally {
+      timer.cancel();
+      try {
+        final cancellation = operation.cancellation;
+        if (cancellation != null) await cancellation;
+      } finally {
+        operation.invocationFinished = true;
+        _completeVerificationIfConfirmed(operation);
+      }
+    }
+  }
+
+  /// A true ACK means the native worker exited and closed its real resources.
+  /// A cancellation request or an engine-detach error is not such an ACK.
+  Future<bool> cancelDocumentVerification(String verificationId) async {
+    final operation = _verifications[verificationId];
+    if (operation != null) {
+      operation.cancelled = true;
+      final acknowledged = await _requestVerificationCancellation(
+        operation,
+        retry: true,
+      );
+      _completeVerificationIfConfirmed(operation);
+      await operation.settled.future;
+      return acknowledged;
+    }
+    return _cancelVerificationNative(verificationId);
+  }
+
+  /// The result future may fail because its transport disappeared while a
+  /// native reader still owns resources. This separate future completes only
+  /// after that exact admitted operation has confirmed a native drain.
+  Future<void> waitForDocumentVerification(String verificationId) =>
+      _verifications[verificationId]?.settled.future ?? Future<void>.value();
+
+  void _completeVerificationIfConfirmed(_ActiveVerification operation) {
+    if (!operation.invocationFinished ||
+        !operation.nativeDrainConfirmed ||
+        operation.settled.isCompleted) {
+      return;
+    }
+    if (identical(_verifications[operation.id], operation)) {
+      _verifications.remove(operation.id);
+    }
+    operation.settled.complete();
+  }
+
   Future<void> releasePlayback(String leaseId) async {
     final lease = _leases[leaseId];
     if (lease != null) {
@@ -397,11 +597,33 @@ class AndroidSafLibrary {
 
   /// Call only after the playback engine has unloaded its source. Pending scans
   /// are cancelled and all leases owned by this adapter are released.
-  Future<void> dispose() => _disposing ??= _dispose();
+  Future<void> dispose() {
+    final existing = _disposing;
+    if (existing != null) return existing;
+    final completion = Completer<void>();
+    _disposing = completion.future;
+    unawaited(
+      _dispose().then(
+        completion.complete,
+        onError: (Object error, StackTrace stack) {
+          if (identical(_disposing, completion.future)) _disposing = null;
+          completion.completeError(error, stack);
+        },
+      ),
+    );
+    return completion.future;
+  }
 
   Future<void> _dispose() async {
     _disposed = true;
     final cancellation = <Future<Object?>>[];
+    for (final verification in _verifications.values.toList()) {
+      cancellation.add(cancelDocumentVerification(verification.id));
+    }
+    // Failed/uncertain verification drain must retain shared playback leases,
+    // metadata ownership and the platform handler for an exact close retry.
+    await Future.wait(cancellation);
+    cancellation.clear();
     for (final scan in _scans.values) {
       scan.cancelled = true;
       cancellation.add(
@@ -416,7 +638,10 @@ class AndroidSafLibrary {
           _leases.values.toList().map((lease) => lease.release()),
         );
       } finally {
-        _snapshotReader?.dispose();
+        if (!_metadataReaderDisposed) {
+          _snapshotReader?.dispose();
+          _metadataReaderDisposed = true;
+        }
         _channel.setMethodCallHandler(null);
       }
     }
@@ -477,6 +702,73 @@ class AndroidSafLibrary {
     }
   }
 
+  Future<bool> _cancelVerificationNative(String id) async {
+    try {
+      final response = await _channel.invokeMethod<Object?>(
+        'cancelDocumentVerification',
+        {'verificationId': id},
+      );
+      if (response is! bool) {
+        throw const AndroidSafException(
+          'INVALID_RESPONSE',
+          'Missing native verification cancellation acknowledgement',
+        );
+      }
+      return response;
+    } on PlatformException catch (error) {
+      throw AndroidSafException(
+        error.code,
+        error.message ?? error.code,
+        error.details,
+      );
+    }
+  }
+
+  Future<bool> _requestVerificationCancellation(
+    _ActiveVerification operation, {
+    bool retry = false,
+  }) {
+    if (retry && operation.cancellationFailed) {
+      operation.cancellation = null;
+      operation.cancellationFailed = false;
+    }
+    final cancellation = operation.cancellation ??=
+        _cancelVerificationNative(operation.id).then(
+          (value) {
+            if (value) {
+              operation.nativeDrainConfirmed = true;
+            } else if (!operation.nativeDrainConfirmed) {
+              operation.cancellationFailed = true;
+              throw const AndroidSafException(
+                'VERIFY_DRAIN_UNCONFIRMED',
+                'The exact native document reader drain is unconfirmed',
+              );
+            }
+            return value;
+          },
+          onError: (Object error, StackTrace stack) {
+            operation.cancellationFailed = true;
+            Error.throwWithStackTrace(error, stack);
+          },
+        );
+    cancellation.ignore();
+    return cancellation;
+  }
+
+  void _pollVerification(_ActiveVerification operation) {
+    if (!operation.cancelled) {
+      try {
+        operation.cancelled =
+            _disposed || (operation.isCancelled?.call() ?? false);
+      } catch (error, stack) {
+        operation.callbackError = error;
+        operation.callbackStack = stack;
+        operation.cancelled = true;
+      }
+    }
+    if (operation.cancelled) _requestVerificationCancellation(operation);
+  }
+
   Future<void> _onNativeCall(MethodCall call) async {
     if (call.method != 'scanProgress' || _disposed) return;
     final args = _map(call.arguments);
@@ -499,6 +791,23 @@ class AndroidSafLibrary {
   }
 
   static final _digest = RegExp(r'^[0-9a-fA-F]{40}$');
+  static const _drainedVerificationFailures = {
+    'INVALID_ARGUMENT',
+    'INVALID_TARGET',
+    'INVALID_DOCUMENT',
+    'VERIFY_BUSY',
+    'PERSISTED_GRANT_REQUIRED',
+    'UNSUPPORTED_DOCUMENT',
+    'ANCESTRY_UNPROVEN',
+    'CONTENT_MISMATCH',
+    'SOURCE_CHANGED',
+    'GRANT_DENIED',
+    'SOURCE_UNAVAILABLE',
+    'PROVIDER_LOADING',
+    'READ_FAILED',
+    'VERIFY_CANCELLED',
+    'SCAN_CANCELLED',
+  };
 
   static MusicTrack _track(Uri treeUri, Map<Object?, Object?> record) {
     final path = _requiredString(record, 'uri');
@@ -643,6 +952,25 @@ final class _ActiveScan {
   Object? callbackError;
   StackTrace? callbackStack;
 }
+
+final class _ActiveVerification {
+  _ActiveVerification(this.id, this.isCancelled);
+  final String id;
+  final bool Function()? isCancelled;
+  final settled = Completer<void>();
+  bool cancelled = false;
+  Future<bool>? cancellation;
+  bool cancellationFailed = false;
+  bool invocationFinished = false;
+  bool nativeDrainConfirmed = false;
+  Object? callbackError;
+  StackTrace? callbackStack;
+}
+
+AndroidSafException _verificationCancelled() => const AndroidSafException(
+  'VERIFY_CANCELLED',
+  'Document verification was cancelled',
+);
 
 AndroidSafException _cancelled() =>
     const AndroidSafException('SCAN_CANCELLED', '本地扫描已取消，原有音乐库已保留');

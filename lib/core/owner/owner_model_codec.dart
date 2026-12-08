@@ -2,6 +2,7 @@ import '../../features/library/domain/music_track.dart';
 import '../../features/playback/domain/playback_source.dart';
 import '../backup/backup_restore_identity.dart';
 import '../network/open115_models.dart';
+import '../network/cloud115_content_identity.dart';
 import 'owner_rpc.dart';
 
 /// Version-one wire models. All fields are explicit, including nullable ones;
@@ -61,6 +62,53 @@ abstract final class OwnerModelCodec {
       throw const OwnerProtocolException();
     }
     return List<Object?>.of(value);
+  }
+
+  static Map<String, Object?> contentIdentity(Cloud115ContentIdentity value) {
+    if (value.ownerBootId != null) throw const OwnerProtocolException();
+    final result = <String, Object?>{
+      'fileId': value.file.fileId,
+      'sha1': value.file.sha1,
+      'byteSize': value.file.byteSize,
+      'userId': value.userId,
+      'authorizationGeneration': value.authorizationGeneration,
+      'sessionEpoch': value.sessionEpoch,
+      'appId': value.appId,
+    };
+    readContentIdentity(result);
+    return result;
+  }
+
+  static Cloud115ContentIdentity readContentIdentity(Object? value) {
+    final map = object(value);
+    fields(map, const {
+      'fileId',
+      'sha1',
+      'byteSize',
+      'userId',
+      'authorizationGeneration',
+      'sessionEpoch',
+      'appId',
+    });
+    try {
+      return Cloud115ContentIdentity(
+        file: Cloud115FileContent(
+          fileId: text(map, 'fileId', maxLength: 512),
+          sha1: text(map, 'sha1', maxLength: 40),
+          byteSize: integer(map, 'byteSize', min: 1),
+        ),
+        userId: text(map, 'userId', maxLength: 256),
+        authorizationGeneration: integer(
+          map,
+          'authorizationGeneration',
+          min: 1,
+        ),
+        sessionEpoch: integer(map, 'sessionEpoch'),
+        appId: text(map, 'appId', maxLength: 256),
+      );
+    } on FormatException {
+      throw const OwnerProtocolException();
+    }
   }
 
   static const _trackKeys = {

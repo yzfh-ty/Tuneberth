@@ -1,19 +1,44 @@
+import 'dart:async';
 import 'dart:convert';
 
 import '../../features/library/domain/music_track.dart';
 import '../../features/playback/domain/playback_source.dart';
 import '../network/cloud115_gateway.dart';
+import '../network/cloud115_content_identity.dart';
+import '../auth/cloud115_account.dart';
 import '../network/open115_exception.dart';
 import '../network/open115_models.dart';
 import 'owner_model_codec.dart';
 import 'owner_rpc.dart';
 
 /// Player-facing cloud projection. It owns no tokens, clients or refresh loop.
-final class OwnerGatewayFacade implements Cloud115Gateway {
-  OwnerGatewayFacade({required this._rpc, required this._sessionEpoch});
+final class OwnerGatewayFacade
+    implements Cloud115Gateway, Cloud115FreshContentGateway {
+  OwnerGatewayFacade({
+    required this._rpc,
+    required this._sessionEpoch,
+    this._account,
+  }) {
+    _connectionSubscription = _rpc.events.listen(
+      (event) {
+        if (event.kind == 'connected' ||
+            event.kind == 'disconnected' ||
+            event.kind == 'unavailable' ||
+            event.kind == 'closed') {
+          _connectionRevision++;
+        }
+      },
+      onError: (Object _) => _connectionRevision++,
+      onDone: () => _connectionRevision++,
+    );
+  }
 
   final OwnerRpc _rpc;
   final int Function() _sessionEpoch;
+  final Cloud115Account? _account;
+  late final StreamSubscription<OwnerRpcEvent> _connectionSubscription;
+  int _connectionRevision = 0;
+  final _contentObservations = Expando<_ContentObservation>();
   final _registered = <String, MusicTrack>{};
   final _registrationSizes = <String, int>{};
   final _sentForBoot = <String>{};
@@ -97,22 +122,27 @@ final class OwnerGatewayFacade implements Cloud115Gateway {
     bool Function()? isCancelled,
     void Function(Map<String, Object?> progress)? onProgress,
     Iterable<String> registrationIds = const [],
+    bool ensureConnected = true,
   }) async {
     _checkOpen();
     final epoch = sessionEpoch;
     final rpc = _rpc;
-    if (rpc is OwnerRpcReady) await (rpc as OwnerRpcReady).ensureConnected();
+    if (ensureConnected && rpc is OwnerRpcReady) {
+      await (rpc as OwnerRpcReady).ensureConnected();
+    }
     _checkOpen();
     if (epoch != sessionEpoch || (isCancelled?.call() ?? false)) {
       throw _cancelled();
     }
     _restoreRegistrations(registrationIds);
     final boot = _rpc.bootId;
+    final connectionRevision = _connectionRevision;
     bool cancelled() =>
         _disposed ||
         _rpc.isClosed ||
         epoch != sessionEpoch ||
         boot != _rpc.bootId ||
+        connectionRevision != _connectionRevision ||
         (isCancelled?.call() ?? false);
     if (cancelled()) throw _cancelled();
     final result = await _rpc.call(
@@ -180,6 +210,90 @@ final class OwnerGatewayFacade implements Cloud115Gateway {
     );
     OwnerModelCodec.fields(result, const {'track'});
     return OwnerModelCodec.readTrack(result['track']);
+  }
+
+  @override
+  bool isContentIdentityCurrent(Cloud115ContentIdentity identity) {
+    final observation = _contentObservations[identity];
+    final account = _account;
+    return observation != null &&
+        account != null &&
+        !_disposed &&
+        !_rpc.isClosed &&
+        observation.uiEpoch == sessionEpoch &&
+        observation.bootId == _rpc.bootId &&
+        observation.connectionRevision == _connectionRevision &&
+        identity.ownerBootId == observation.bootId &&
+        account.isConnected &&
+        !account.disconnectPending &&
+        !account.isDisconnecting &&
+        account.user?.userId == identity.userId &&
+        account.authorizationGeneration == identity.authorizationGeneration &&
+        account.appId == identity.appId;
+  }
+
+  @override
+  Future<Cloud115ContentIdentity> fetchFreshContentIdentity(
+    String trackId, {
+    bool Function()? isCancelled,
+  }) async {
+    _checkOpen();
+    if (isCancelled?.call() ?? false) throw _cancelled();
+    Cloud115FileContent.fileIdForTrack(trackId);
+    // Attaching can establish the first boot or replace a lost connection.
+    // Only the resulting lease/account state may issue a fresh observation.
+    final rpc = _rpc;
+    if (rpc is OwnerRpcReady) await (rpc as OwnerRpcReady).ensureConnected();
+    _checkOpen();
+    if (isCancelled?.call() ?? false) throw _cancelled();
+    final account = _account;
+    if (account == null ||
+        !account.isConnected ||
+        account.authorizationGeneration == null ||
+        account.disconnectPending ||
+        account.isDisconnecting) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.apiError,
+        message: '115 当前账号尚不可验证',
+      );
+    }
+    final epoch = sessionEpoch;
+    final boot = _rpc.bootId;
+    final connectionRevision = _connectionRevision;
+    final scope = (
+      userId: account.user?.userId,
+      generation: account.authorizationGeneration,
+      appId: account.appId,
+    );
+    bool current() =>
+        epoch == sessionEpoch &&
+        boot == _rpc.bootId &&
+        connectionRevision == _connectionRevision &&
+        account.isConnected &&
+        !account.disconnectPending &&
+        !account.isDisconnecting &&
+        account.user?.userId == scope.userId &&
+        account.authorizationGeneration == scope.generation &&
+        account.appId == scope.appId;
+    // Fresh content must never restore stale database registrations first.
+    final result = await _call(
+      'gateway.freshContent',
+      {'trackId': _id(trackId)},
+      isCancelled: () => !current() || (isCancelled?.call() ?? false),
+      ensureConnected: false,
+    );
+    if (!current()) throw _cancelled();
+    OwnerModelCodec.fields(result, const {'identity'});
+    final decoded = OwnerModelCodec.readContentIdentity(result['identity']);
+    if (decoded.file.trackId != trackId) throw const OwnerProtocolException();
+    final identity = decoded.forOwnerBoot(boot);
+    _contentObservations[identity] = _ContentObservation(
+      epoch,
+      boot,
+      connectionRevision,
+    );
+    if (!isContentIdentityCurrent(identity)) throw _cancelled();
+    return identity;
   }
 
   @override
@@ -259,6 +373,7 @@ final class OwnerGatewayFacade implements Cloud115Gateway {
   /// Ends only this projection; the shared runtime owns network resources.
   void dispose() {
     _disposed = true;
+    unawaited(_connectionSubscription.cancel());
     _registered.clear();
     _registrationSizes.clear();
     _sentForBoot.clear();
@@ -282,6 +397,7 @@ final class OwnerGatewayHandler implements OwnerRpcHandler {
     'gateway.enrichTrack',
     'gateway.enrichTracks',
     'gateway.resolve',
+    'gateway.freshContent',
   };
 
   @override
@@ -327,6 +443,29 @@ final class OwnerGatewayHandler implements OwnerRpcHandler {
         OwnerModelCodec.fields(payload, const {'trackId'});
         final track = await _gateway.getTrack(_payloadId(payload, 'trackId'));
         result = {'track': OwnerModelCodec.track(track)};
+      case 'gateway.freshContent':
+        OwnerModelCodec.fields(payload, const {'trackId'});
+        final gateway = _gateway;
+        if (gateway is! Cloud115FreshContentGateway) {
+          throw const Open115Exception(
+            kind: Open115ErrorKind.apiError,
+            message: '115 当前来源不支持完整内容验证',
+          );
+        }
+        final freshGateway = gateway as Cloud115FreshContentGateway;
+        final id = _payloadId(payload, 'trackId');
+        final identity = await freshGateway.fetchFreshContentIdentity(
+          id,
+          isCancelled: cancelled,
+        );
+        check();
+        // Epoch alone is insufficient: appId or durable authorization scope
+        // may change without a matching epoch increment in some owner paths.
+        if (!freshGateway.isContentIdentityCurrent(identity)) {
+          throw _cancelled();
+        }
+        if (identity.file.trackId != id) throw const OwnerProtocolException();
+        result = {'identity': OwnerModelCodec.contentIdentity(identity)};
       case 'gateway.listFolders':
         OwnerModelCodec.fields(payload, const {'parentId'});
         final folders = await _gateway.listFolders(
@@ -395,6 +534,13 @@ final class OwnerGatewayHandler implements OwnerRpcHandler {
     check();
     return result;
   }
+}
+
+final class _ContentObservation {
+  const _ContentObservation(this.uiEpoch, this.bootId, this.connectionRevision);
+  final int uiEpoch;
+  final String bootId;
+  final int connectionRevision;
 }
 
 String _id(String value) {

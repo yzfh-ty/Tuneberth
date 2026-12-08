@@ -25,6 +25,7 @@ final class AndroidUiOwner {
     final gateway = OwnerGatewayFacade(
       rpc: client,
       sessionEpoch: () => account.sessionEpoch,
+      account: account,
     );
     final downloads = OfflineOwnerDownloads(
       NativeOfflineOwnerConnection(client),

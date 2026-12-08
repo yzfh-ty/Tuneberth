@@ -21,6 +21,7 @@ final class AppGraphCleanup {
   bool Function()? playbackDrainConfirmed;
   FutureOr<void> Function()? mediaSession;
   FutureOr<void> Function()? audioInbox;
+  FutureOr<void> Function()? mediaVerification;
   final _released = <FutureOr<void> Function()>{};
   Future<void>? _closing;
 
@@ -42,6 +43,9 @@ final class AppGraphCleanup {
   }
 
   Future<void> _close() async {
+    // Verification can still be reading SAF or awaiting an Owner response.
+    // Revoke and drain it before closing any borrowed source connection.
+    await _releaseGroup([mediaVerification]);
     // Accepted imports and catalog writers can still issue playback controls.
     // They must drain before any native player dependency is revoked.
     await _releaseGroup([audioInbox, downloads, library]);

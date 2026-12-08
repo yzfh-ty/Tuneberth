@@ -14,6 +14,7 @@ import '../core/auth/auth_session.dart';
 import '../core/backup/backup_export_service.dart';
 import '../core/auth/cloud115_account.dart';
 import '../core/auth/token_store.dart';
+import '../core/auth/desktop_token_store.dart';
 import '../core/network/open115_client.dart';
 import '../core/network/open115_config.dart';
 import '../core/network/open115_gateway.dart';
@@ -25,6 +26,10 @@ import '../features/library/data/local_library_scanner.dart';
 import '../features/library/data/android_saf_library.dart';
 import '../features/library/data/android_audio_open.dart';
 import '../features/library/data/local_metadata_reader.dart';
+import '../features/library/data/local_media_content_verifier.dart';
+import '../features/library/data/android_saf_media_content_verifier.dart';
+import '../features/library/data/cloud_media_content_verifier.dart';
+import '../features/library/data/media_relink_content_verifier.dart';
 import '../features/library/data/tuneberth_library_repository.dart';
 import '../features/library/domain/local_folder_relocation.dart';
 import '../features/library/domain/music_track.dart';
@@ -93,6 +98,7 @@ class AppDependencies {
     void Function()? disposeCloudGateway,
     AudioFilesPicker? audioFilesPicker,
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
+    MediaRelinkContentVerifier? mediaContentVerifier,
     RuntimeGraphLifecycle? lifecycle,
   }) : _preferencesWriter = preferences,
        _rawAuthSession = authSession,
@@ -124,6 +130,16 @@ class AppDependencies {
     this.authSession = _accountCommands;
     _gatewayCommands = AppGatewayCommands(gateway: open115Gateway);
     this.open115Gateway = _gatewayCommands;
+    this.mediaContentVerifier =
+        mediaContentVerifier ??
+        MediaRelinkContentVerifier(
+          local: LocalMediaContentVerifier(),
+          saf: safLibrary == null
+              ? null
+              : AndroidSafMediaContentVerifier(library: safLibrary!),
+          cloud: CloudMediaContentVerifier(gateway: _gatewayCommands),
+          requireAdmission: _requireInteractiveActive,
+        );
     _downloadCommands = offlineDownloads == null
         ? null
         : AppDownloadCommands(downloads: offlineDownloads);
@@ -161,6 +177,7 @@ class AppDependencies {
   final PlaybackEngine playbackEngine;
   final PlaybackCoordinator playbackCoordinator;
   late final AudioFileOpenController audioFiles;
+  late final MediaRelinkContentVerifier mediaContentVerifier;
   final AndroidSafLibrary? safLibrary;
   OfflineDownloads? get offlineDownloads => _downloadCommands;
   OfflineDownloads? _rawDownloads;
@@ -242,6 +259,7 @@ class AppDependencies {
   }
 
   void _beginExternalRetirement() {
+    mediaContentVerifier.beginRetirement();
     _accountCommands.beginRetirement();
     _gatewayCommands.beginRetirement();
     _downloadCommands?.beginRetirement();
@@ -338,6 +356,7 @@ class AppDependencies {
     _requireInteractiveActive();
     _interactiveRetirementStarted = true;
     _lifecycle.retire();
+    mediaContentVerifier.beginRetirement();
     // Close every plain admission flag before library/native callbacks can
     // synchronously reenter another exposed settings controller.
     crossfade?.beginRetirement();
@@ -357,6 +376,7 @@ class AppDependencies {
     unawaited(() async {
       try {
         await Future.wait([
+          mediaContentVerifier.close(),
           audioFiles.drainForRetirement(),
           libraryController.drainForRetirement(),
           playbackCoordinator.drainForRetirement(),
@@ -584,7 +604,7 @@ class AppDependencies {
         client = directClient;
         cleanup.client = directClient.dispose;
         final account = AuthSession(
-          tokenStore: SecureTokenStore(),
+          tokenStore: DesktopTokenStore(supportDirectory: supportDir),
           client: directClient,
           appId: preferences.open115AppId,
         );
@@ -910,6 +930,7 @@ class AppDependencies {
         lifecycle: lifecycle,
       );
       cleanup.audioInbox = deps.audioFiles.close;
+      cleanup.mediaVerification = deps.mediaContentVerifier.close;
 
       if (prepared) {
         await playbackCoordinator.hydratePreparedSession(
@@ -1063,6 +1084,10 @@ class AppDependencies {
           playbackCoordinator.refreshPreparedCatalogForActivation(
             libraryController.rawTracks,
           );
+          // The strict activation snapshot already uses this catalog. A later
+          // loading/account notification with the same revision must not
+          // enqueue a second, ordinary media publication after activation.
+          deps._playbackLibraryRevision = libraryController.tracksRevision;
           crossfade.installOperationHandlersForActivation(
             applySettings: applyCrossfade,
             acceptOperation: acceptCrossfade,
@@ -1143,6 +1168,7 @@ class AppDependencies {
     Future<void> Function()? closeOwnerConnection,
     AudioFilesPicker? audioFilesPicker,
     AndroidAudioOpenConnection? audioFilesAndroidOpen,
+    MediaRelinkContentVerifier? mediaContentVerifier,
   }) {
     final lifecycle = RuntimeGraphLifecycle.active();
     final client = open115Client ?? Open115Client();
@@ -1229,6 +1255,7 @@ class AppDependencies {
       closeOwnerConnection: closeOwnerConnection,
       audioFilesPicker: audioFilesPicker,
       audioFilesAndroidOpen: audioFilesAndroidOpen,
+      mediaContentVerifier: mediaContentVerifier,
       safLibrary: safLibrary,
       closeOfflineDownloads: closeOfflineDownloads,
       onOfflineSessionChanged: onOfflineSessionChanged,
@@ -1284,6 +1311,7 @@ class AppDependencies {
   }
 
   Future<void> _dispose({required bool strict}) async {
+    await _releaseResource('media-verification', mediaContentVerifier.close);
     if (_interactiveRetirementStarted) await drainInteractiveForRetirement();
     if (!strict) {
       // These views own the complete public command, including an Owner ACK's

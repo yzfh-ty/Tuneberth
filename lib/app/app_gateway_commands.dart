@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import '../core/network/cloud115_gateway.dart';
+import '../core/network/cloud115_content_identity.dart';
+import '../core/network/open115_exception.dart';
 import '../core/network/open115_models.dart';
 import '../features/library/domain/music_track.dart';
 import '../features/playback/domain/playback_source.dart';
@@ -8,7 +10,8 @@ import '../features/playback/domain/playback_source.dart';
 /// Public gateway access for one player graph. Internal scanners, sources and
 /// download owners retain the raw gateway until their own work has drained.
 /// This view owns admission and accepted calls, never the gateway's lifetime.
-final class AppGatewayCommands implements Cloud115Gateway {
+final class AppGatewayCommands
+    implements Cloud115Gateway, Cloud115FreshContentGateway {
   AppGatewayCommands({required this._gateway});
 
   final Cloud115Gateway _gateway;
@@ -23,12 +26,12 @@ final class AppGatewayCommands implements Cloud115Gateway {
     if (!_accepting) throw StateError('云端运行图正在关闭');
   }
 
-  void _runSync(void Function() action) {
+  T _runSync<T>(T Function() action) {
     _requireAdmission();
     final completion = Completer<void>();
     _accepted.add(completion.future);
     try {
-      action();
+      return action();
     } finally {
       _accepted.remove(completion.future);
       completion.complete();
@@ -97,6 +100,42 @@ final class AppGatewayCommands implements Cloud115Gateway {
   @override
   Future<MusicTrack> getTrack(String trackId) =>
       _run(() => _gateway.getTrack(trackId));
+
+  @override
+  bool isContentIdentityCurrent(Cloud115ContentIdentity identity) =>
+      _runSync(() {
+        final gateway = _gateway;
+        if (gateway is! Cloud115FreshContentGateway) return false;
+        return (gateway as Cloud115FreshContentGateway)
+            .isContentIdentityCurrent(identity);
+      });
+
+  @override
+  Future<Cloud115ContentIdentity> fetchFreshContentIdentity(
+    String trackId, {
+    bool Function()? isCancelled,
+  }) => _run(() async {
+    final gateway = _gateway;
+    if (gateway is! Cloud115FreshContentGateway) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.apiError,
+        message: '115 当前来源不支持完整内容验证',
+      );
+    }
+    final freshGateway = gateway as Cloud115FreshContentGateway;
+    bool cancelled() => !_accepting || (isCancelled?.call() ?? false);
+    final identity = await freshGateway.fetchFreshContentIdentity(
+      trackId,
+      isCancelled: cancelled,
+    );
+    if (cancelled() || !isContentIdentityCurrent(identity)) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.cancelled,
+        message: '115 内容验证已取消',
+      );
+    }
+    return identity;
+  });
 
   @override
   Future<MusicTrack> enrichTrack(

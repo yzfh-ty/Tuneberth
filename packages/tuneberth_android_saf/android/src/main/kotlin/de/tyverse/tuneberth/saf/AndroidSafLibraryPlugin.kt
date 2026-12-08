@@ -36,8 +36,11 @@ import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Owns SAF grants, bounded metadata reads, and borrowed mpv fd:// leases.
@@ -77,11 +80,15 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     private val workers = Executors.newFixedThreadPool(2)
     private val rangeWorkers = Executors.newFixedThreadPool(2)
     private val backupWorker = Executors.newSingleThreadExecutor()
+    private val verificationWorkers = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8))
+    private val verificationCancellers = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8))
+    private val verificationSignals = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8))
     // Long scans/providers must not hold up media acquisition or FD cleanup.
     private val playbackWorkers = Executors.newFixedThreadPool(2)
     private val scans = ConcurrentHashMap<String, Scan>()
     private val ranges = ConcurrentHashMap<String, RangeRead>()
     private val documentReads = ConcurrentHashMap.newKeySet<Scan>()
+    private val verifications = ConcurrentHashMap<String, DocumentVerification>()
     private val leases = ConcurrentHashMap<String, ParcelFileDescriptor>()
     private val attached = AtomicBoolean(false)
 
@@ -106,12 +113,27 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         ranges.clear()
         documentReads.forEach { it.cancel() }
         documentReads.clear()
+        verifications.values.forEach {
+            requestVerificationCancellation(it)
+        }
         synchronized(leases) {
             leases.keys.toList().forEach { id -> leases.remove(id)?.closeQuietly() }
         }
         workers.shutdownNow()
         rangeWorkers.shutdownNow()
         backupWorker.shutdownNow()
+        verificationWorkers.shutdownNow()
+        // Removed queued readers never owned a provider resource. A racing
+        // starter sees its cancelled flag before it may query/open anything.
+        verifications.values.filter { !it.started.get() }.forEach {
+            finishVerification(it, error = SafFailure("ENGINE_DETACHED", "Document verification detached"))
+        }
+        verificationCancellers.shutdown()
+        verificationSignals.shutdown()
+        // No timeout converts a blocked provider into a closed reader. Replies
+        // remain behind the real completion gate. If the engine discards its
+        // messenger/reply during detach, delivery to Dart cannot be guaranteed;
+        // callers must not infer a drain ACK from that transport disappearing.
         playbackWorkers.shutdownNow()
     }
 
@@ -155,6 +177,17 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
                     result.success(scan != null || related.isNotEmpty())
                 }
                 "readDocumentRange" -> startRangeRead(call, result)
+                "verifyDocumentContent" -> startDocumentVerification(call, result)
+                "cancelDocumentVerification" -> {
+                    val read = verifications[requiredString(call, "verificationId")]
+                    if (read == null) result.success(false)
+                    else {
+                        // ACK only after the worker has left its resource-owning
+                        // scopes; sending CancellationSignal is not completion.
+                        read.cancellationResults.add(result)
+                        requestVerificationCancellation(read)
+                    }
+                }
                 "cancelReadDocumentRange" -> {
                     val read = ranges[requiredString(call, "rangeId")]
                     read?.cancel()
@@ -796,6 +829,243 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         }
     }
 
+    private fun startDocumentVerification(call: MethodCall, result: MethodChannel.Result) {
+        val uri = documentUri(requiredString(call, "documentUri"))
+        if (uri.toString().length > 16 * 1024 || uri.authority.isNullOrBlank() ||
+            uri.userInfo != null || uri.query != null || uri.fragment != null) {
+            throw SafFailure("INVALID_TARGET", "A canonical SAF document is required")
+        }
+        val id = requiredString(call, "verificationId")
+        if (id.length > 256) throw SafFailure("INVALID_ARGUMENT", "Invalid verification ID")
+        val expectedSha1 = requiredString(call, "expectedSha1")
+        val expectedBytes = nonNegativeLong(call, "expectedByteSize")
+        if (expectedBytes !in 1..FreshDocumentContentReader.MAX_EXACT_BYTES ||
+            !Regex("^[0-9a-fA-F]{40}$").matches(expectedSha1)) {
+            throw SafFailure("INVALID_TARGET", "A complete expected fingerprint is required")
+        }
+        val read = DocumentVerification(id, uri, result)
+        if (verifications.size >= 8) throw SafFailure("VERIFY_BUSY", "Too many document verifications are pending")
+        if (verifications.putIfAbsent(id, read) != null) {
+            throw SafFailure("VERIFY_BUSY", "The verification ID is active")
+        }
+        try {
+            verificationWorkers.execute {
+                read.started.set(true)
+                try {
+                    read.check()
+                    val before = verificationSnapshot(uri, read)
+                    if (before.document.size != expectedBytes) {
+                        throw SafFailure("CONTENT_MISMATCH", "The document content differs")
+                    }
+                    val descriptor = context.contentResolver.openFileDescriptor(uri, "r", read.signal)
+                        ?: throw FileNotFoundException("The document is unavailable")
+                    val stream = read.resources.attach(ParcelFileDescriptor.AutoCloseInputStream(descriptor))
+                    val fingerprint = try {
+                        FreshDocumentContentReader.read(stream, expectedSha1, expectedBytes) {
+                            read.check(); read.resources.check()
+                        }
+                    } finally {
+                        // A throwing close is uncertainty, not a drain ACK.
+                        // Keep that exact resource available for cancel retry.
+                        stream.close()
+                        read.resources.detach(stream)
+                    }
+                    val after = verificationSnapshot(uri, read)
+                    if (before != after) throw SafFailure("SOURCE_CHANGED", "The document changed during verification")
+                    read.check()
+                    finishVerification(read, mapOf(
+                        "sha1" to fingerprint.sha1,
+                        "byteSize" to fingerprint.byteSize,
+                        "sourceScope" to after.scope(uri),
+                    ))
+                } catch (error: Exception) {
+                    finishVerification(read, error = if (read.cancelled.get()) read.cancelFailure() else error)
+                }
+            }
+        } catch (error: Exception) {
+            verifications.remove(id, read)
+            throw error
+        }
+    }
+
+    private fun finishVerification(
+        read: DocumentVerification,
+        value: Map<String, Any?>? = null,
+        error: Exception? = null,
+    ) {
+        main.post {
+            read.value = value
+            read.failure = error
+            read.completion.readerFinished()
+            completeVerificationIfReady(read)
+        }
+    }
+
+    private fun requestVerificationCancellation(read: DocumentVerification) {
+        // This flag closes source admission immediately, while potentially
+        // blocking Binder/provider close calls stay off the Flutter thread.
+        read.cancelled.set(true)
+        if (!read.completion.requestCancellation(2)) return
+        read.cancellationFailure = null
+        // A provider can block inside either cursor/FD close or its remote
+        // CancellationSignal callback. Separate bounded lanes let both run;
+        // neither can starve the other while trying to unblock the reader.
+        submitVerificationCancellation(read, verificationCancellers) { read.resources.cancel() }
+        submitVerificationCancellation(read, verificationSignals) { read.signal.cancel() }
+    }
+
+    private fun submitVerificationCancellation(read: DocumentVerification, executor: ExecutorService, action: () -> Unit) {
+        try {
+            executor.execute {
+                var cancellationFailure: Exception? = null
+                try { action() }
+                catch (error: Exception) { cancellationFailure = error }
+                finally {
+                    main.post { verificationCancellationFinished(read, cancellationFailure) }
+                }
+            }
+        } catch (error: Exception) {
+            verificationCancellationFinished(read, error)
+        }
+    }
+
+    private fun verificationCancellationFinished(read: DocumentVerification, error: Exception?) {
+        if (error != null && read.cancellationFailure == null) read.cancellationFailure = error
+        read.completion.cancellationFinished()
+        if (!read.completion.cancellationPending && read.cancellationFailure != null) {
+            read.cancellationResults.forEach { fail(it, read.cancellationFailure!!) }
+            read.cancellationResults.clear()
+        }
+        completeVerificationIfReady(read)
+    }
+
+    private fun completeVerificationIfReady(read: DocumentVerification) {
+        if (!read.completion.ready || read.resources.hasOpenResources) return
+        verifications.remove(read.id, read)
+        if (read.completed.compareAndSet(false, true)) {
+            val failure = when {
+                !attached.get() -> SafFailure("ENGINE_DETACHED", "Document verification detached")
+                read.cancelled.get() -> read.cancelFailure()
+                else -> read.failure
+            }
+            if (failure != null) fail(read.result, failure) else read.result.success(read.value)
+            read.cancellationResults.forEach {
+                if (failure is SafFailure && failure.code == "ENGINE_DETACHED") fail(it, failure)
+                else it.success(true)
+            }
+            read.cancellationResults.clear()
+        }
+    }
+
+    private fun verificationSnapshot(uri: Uri, read: DocumentVerification): VerificationSnapshot {
+        read.check()
+        val documentId = DocumentsContract.getDocumentId(uri)
+        if (documentId.isBlank() || documentId.length > 512) {
+            throw SafFailure("INVALID_TARGET", "A trustworthy document identity is required")
+        }
+        val permissions = context.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && it.uri.authority == uri.authority }
+            .sortedBy { it.uri.toString() }
+        val permission = permissions.firstOrNull { it.uri == uri } ?: permissions.firstOrNull { permission ->
+            read.check()
+            if (!DocumentsContract.isTreeUri(uri) || !DocumentsContract.isTreeUri(permission.uri)) false
+            else {
+                val root = DocumentsContract.getTreeDocumentId(permission.uri)
+                DocumentsContract.getTreeDocumentId(uri) == root &&
+                    DocumentsContract.buildDocumentUriUsingTree(permission.uri, documentId) == uri &&
+                    VerifiedDocumentAncestry.proves(root, documentId, MAX_DOCUMENTS, MAX_DEPTH, read::check) { parent ->
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(permission.uri, parent)
+                        withVerificationCursor(childrenUri, read) { cursor ->
+                            val children = ArrayList<VerifiedDocumentAncestry.Child>()
+                            while (cursor.moveToNext()) {
+                                read.check()
+                                if (children.size >= MAX_DOCUMENTS) {
+                                    throw SafFailure("ANCESTRY_UNPROVEN", "The document ancestry exceeds the verification budget")
+                                }
+                                val child = strictVerificationDocument(cursor, requireAudio = false)
+                                children.add(VerifiedDocumentAncestry.Child(child.id, child.isDirectory))
+                            }
+                            children
+                        }
+                    }
+            }
+        } ?: throw SafFailure("PERSISTED_GRANT_REQUIRED", "A proven persisted document read grant is required")
+        if (permission.persistedTime < 0) {
+            throw SafFailure("UNSUPPORTED_DOCUMENT", "The provider grant has no observable persistence time")
+        }
+        read.check()
+        val document = withVerificationCursor(uri, read) { cursor ->
+            if (!cursor.moveToFirst()) throw FileNotFoundException("The document is unavailable")
+            val value = strictVerificationDocument(cursor, requireAudio = true)
+            if (value.id != documentId || cursor.moveToNext()) {
+                throw SafFailure("SOURCE_CHANGED", "The provider document identity changed")
+            }
+            value
+        }
+        // A grant may be withdrawn while an ancestry/provider query is running.
+        if (context.contentResolver.persistedUriPermissions.none {
+                it.isReadPermission && it.uri == permission.uri && it.persistedTime == permission.persistedTime
+            }) throw SafFailure("SOURCE_CHANGED", "The persistent document grant changed")
+        return VerificationSnapshot(document, permission.uri.toString(), permission.persistedTime)
+    }
+
+    private fun <T> withVerificationCursor(uri: Uri, read: DocumentVerification, action: (Cursor) -> T): T {
+        read.check()
+        val cursor = context.contentResolver.query(uri, PROJECTION, null, null, null, read.signal)
+            ?: throw IOException("The document provider returned no cursor")
+        read.resources.attach(cursor)
+        try {
+            read.check(); checkComplete(cursor)
+            val value = action(cursor)
+            read.check(); checkComplete(cursor)
+            return value
+        } finally {
+            cursor.close()
+            read.resources.detach(cursor)
+        }
+    }
+
+    private fun strictVerificationDocument(cursor: Cursor, requireAudio: Boolean): Doc {
+        val requiredColumns = if (requireAudio) PROJECTION else arrayOf(
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+        )
+        for (column in requiredColumns) {
+            val index = cursor.getColumnIndex(column)
+            if (index < 0 || cursor.isNull(index)) {
+                throw SafFailure("UNSUPPORTED_DOCUMENT", "The provider cannot prove complete document metadata")
+            }
+        }
+        for (column in arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)) {
+            if (cursor.getType(cursor.getColumnIndexOrThrow(column)) != Cursor.FIELD_TYPE_STRING) {
+                throw SafFailure("UNSUPPORTED_DOCUMENT", "The provider returned an untrusted document identity")
+            }
+        }
+        val numericColumns = if (requireAudio) arrayOf(
+            Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS,
+        ) else emptyArray()
+        for (column in numericColumns) {
+            if (cursor.getType(cursor.getColumnIndexOrThrow(column)) != Cursor.FIELD_TYPE_INTEGER) {
+                throw SafFailure("UNSUPPORTED_DOCUMENT", "The provider returned untrusted document metadata")
+            }
+        }
+        if (requireAudio && cursor.getLong(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS)) !in 0..Int.MAX_VALUE.toLong()) {
+            throw SafFailure("UNSUPPORTED_DOCUMENT", "The provider returned invalid document flags")
+        }
+        val document = readDocument(cursor)
+        if (document.id.length > 512 || document.name.length > 8192 || document.mime.isBlank() ||
+            (requireAudio && (document.modifiedMillis < 0 ||
+                (document.flags and Document.FLAG_VIRTUAL_DOCUMENT) != 0 ||
+                (document.flags and Document.FLAG_PARTIAL) != 0))) {
+            throw SafFailure("UNSUPPORTED_DOCUMENT", "Virtual, partial or unidentifiable documents cannot be verified")
+        }
+        if (requireAudio && (document.isDirectory || document.size !in 1..FreshDocumentContentReader.MAX_EXACT_BYTES ||
+                (!document.mime.startsWith("audio/") && document.mime != "application/ogg" &&
+                    document.mime != "application/x-flac" && extension(document.name) !in AUDIO_EXTENSIONS))) {
+            throw SafFailure("UNSUPPORTED_DOCUMENT", "A complete, sized audio document is required")
+        }
+        return document
+    }
+
     private fun queryDocument(tree: Uri, id: String, scan: IoOperation?): Doc =
         queryDocumentUri(DocumentsContract.buildDocumentUriUsingTree(tree, id), scan)
 
@@ -883,6 +1153,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     private fun failureCode(error: Exception): String = when (error) {
         is SafFailure -> error.code
+        is FreshDocumentContentReader.Failure -> error.code
         is OperationCanceledException -> "SCAN_CANCELLED"
         is SecurityException -> "GRANT_DENIED"
         is FileNotFoundException -> "SOURCE_UNAVAILABLE"
@@ -955,6 +1226,25 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     private class Scan(val tree: Uri) : IoOperation()
     private class RangeRead(val uri: Uri, val scanId: String?) : IoOperation("READ_CANCELLED")
+    private class DocumentVerification(val id: String, val uri: Uri, val result: MethodChannel.Result) : IoOperation("VERIFY_CANCELLED") {
+        val resources = VerificationResourceScope()
+        val completion = VerificationCompletionGate()
+        val started = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
+        val cancellationResults = mutableListOf<MethodChannel.Result>()
+        var value: Map<String, Any?>? = null
+        var failure: Exception? = null
+        var cancellationFailure: Exception? = null
+    }
+    private data class VerificationSnapshot(val document: Doc, val grantUri: String, val grantPersistedTime: Long) {
+        fun scope(uri: Uri): Map<String, String> = mapOf(
+            "documentUri" to uri.toString(), "authority" to uri.authority.orEmpty(),
+            "documentId" to document.id, "grantUri" to grantUri,
+            "grantPersistedTime" to grantPersistedTime.toString(),
+            "byteSize" to document.size.toString(), "modifiedMillis" to document.modifiedMillis.toString(),
+            "flags" to document.flags.toString(), "mime" to document.mime, "displayName" to document.name,
+        )
+    }
     private class BackupImport(val result: MethodChannel.Result, val limit: Int) : IoOperation("BACKUP_CANCELLED") {
         // Main-thread activity results are consumed once; a duplicate result
         // must not enqueue a second reader or complete the same method twice.

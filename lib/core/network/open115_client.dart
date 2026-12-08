@@ -10,6 +10,7 @@ import '../auth/cloud115_user.dart';
 import 'open115_config.dart';
 import 'open115_exception.dart';
 import 'open115_models.dart';
+import 'cloud115_content_identity.dart';
 
 /// Low-level HTTP client implementing the 115 OpenAPI protocol.
 class Open115Client {
@@ -252,6 +253,34 @@ class Open115Client {
       kind: Open115ErrorKind.notFound,
       message: '找不到对应的 115 文件或目录',
     );
+  }
+
+  /// A new authenticated metadata request with strict content fields. Never
+  /// calls the tolerant list/tag parser or accepts a pick code from storage.
+  Future<Cloud115FileContent> getFreshFileContent({
+    required String accessToken,
+    required String fileId,
+  }) async {
+    final json = await _authApiRequest(
+      Uri.parse(Open115Config.folderInfoUrl)
+          .replace(queryParameters: {'file_id': fileId}),
+      method: 'GET',
+      accessToken: accessToken,
+      rateLimit: true,
+    );
+    final raw = json['data'];
+    final Object? record = raw is List && raw.length == 1 ? raw.single : raw;
+    try {
+      return Cloud115FileContent.fromFolderInfoJson(
+        record,
+        expectedFileId: fileId,
+      );
+    } on FormatException {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.apiError,
+        message: '115 未返回可验证的完整文件内容信息',
+      );
+    }
   }
 
   Future<Open115FilePage> searchFiles({

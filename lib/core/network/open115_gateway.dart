@@ -5,12 +5,13 @@ import '../../features/playback/domain/playback_source.dart';
 import '../auth/auth_session.dart';
 import 'open115_client.dart';
 import 'cloud115_gateway.dart';
+import 'cloud115_content_identity.dart';
 import 'open115_config.dart';
 import 'open115_exception.dart';
 import 'open115_models.dart';
 
 /// Concrete [Cloud115Gateway] backed by the official 115 OpenAPI.
-class Open115Gateway implements Cloud115Gateway {
+class Open115Gateway implements Cloud115Gateway, Cloud115FreshContentGateway {
   Open115Gateway({
     required this._authSession,
     required this._client,
@@ -28,6 +29,7 @@ class Open115Gateway implements Cloud115Gateway {
   final Map<String, Open115FileItem> _knownItems = {};
   final Map<String, _CachedPlaybackSource> _downloadCache = {};
   int _cacheEpoch = -1;
+  bool _disposed = false;
 
   /// Changes whenever the owning account/session changes, including sign-out.
   @override
@@ -247,7 +249,119 @@ class Open115Gateway implements Cloud115Gateway {
     return result;
   }
 
-  void dispose() => _metadataReader?.dispose();
+  void dispose() {
+    _disposed = true;
+    _metadataReader?.dispose();
+  }
+
+  @override
+  bool isContentIdentityCurrent(Cloud115ContentIdentity identity) =>
+      identity.ownerBootId == null &&
+      _contentAuthorityMatches(
+        identity.userId,
+        identity.authorizationGeneration,
+        identity.sessionEpoch,
+        identity.appId,
+      );
+
+  bool _contentAuthorityMatches(
+    String userId,
+    int generation,
+    int epoch,
+    String appId,
+  ) =>
+      !_disposed &&
+      _authSession.isConnected &&
+      !_authSession.disconnectPending &&
+      !_authSession.isDisconnecting &&
+      _authSession.user?.userId == userId &&
+      _authSession.authorizationGeneration == generation &&
+      _authSession.sessionEpoch == epoch &&
+      _authSession.appId == appId;
+
+  @override
+  Future<Cloud115ContentIdentity> fetchFreshContentIdentity(
+    String trackId, {
+    bool Function()? isCancelled,
+  }) async {
+    void checkCancellation() {
+      if (_disposed) {
+        throw const Open115Exception(
+          kind: Open115ErrorKind.cancelled,
+          message: '115 内容验证已取消',
+        );
+      }
+      final bool cancelled;
+      try {
+        cancelled = isCancelled?.call() ?? false;
+      } catch (_) {
+        throw Open115Exception(
+          kind: _disposed
+              ? Open115ErrorKind.cancelled
+              : Open115ErrorKind.apiError,
+          message: '115 内容验证未能确认',
+        );
+      }
+      if (_disposed || cancelled) {
+        throw const Open115Exception(
+          kind: Open115ErrorKind.cancelled,
+          message: '115 内容验证已取消',
+        );
+      }
+    }
+
+    checkCancellation();
+    final String fileId;
+    final scope = (
+      userId: _authSession.user?.userId ?? '',
+      generation: _authSession.authorizationGeneration ?? 0,
+      epoch: _authSession.sessionEpoch,
+      appId: _authSession.appId,
+    );
+    try {
+      fileId = Cloud115FileContent.fileIdForTrack(trackId);
+      if (scope.userId.isEmpty ||
+          scope.generation <= 0 ||
+          scope.appId.isEmpty) {
+        throw const FormatException();
+      }
+    } on FormatException {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.apiError,
+        message: '115 当前账号或歌曲身份尚不可验证',
+      );
+    }
+    bool current() => _contentAuthorityMatches(
+      scope.userId,
+      scope.generation,
+      scope.epoch,
+      scope.appId,
+    );
+    if (!current()) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.cancelled,
+        message: '115 账号状态已变更',
+      );
+    }
+    final content = await _authSession.runAuthenticated(
+      (token) =>
+          _client.getFreshFileContent(accessToken: token, fileId: fileId),
+    );
+    checkCancellation();
+    if (!current()) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.cancelled,
+        message: '115 账号状态已变更',
+      );
+    }
+    return Cloud115ContentIdentity(
+      file: content,
+      userId: scope.userId,
+      authorizationGeneration: scope.generation,
+      sessionEpoch: scope.epoch,
+      appId: scope.appId,
+    );
+  }
 
   @override
   Future<PlaybackSource> resolvePlayback(
