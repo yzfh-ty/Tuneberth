@@ -21,6 +21,10 @@ CMakeFiles/
 CMakeCache.txt
 compile_commands.json
 
+# Python validation tool caches
+__pycache__/
+*.pyc
+
 # Local archives, references, and design working files
 /tmp/
 .agents/

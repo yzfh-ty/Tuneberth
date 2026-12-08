@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+import '../../../app/desktop_shell_controller.dart';
 import '../../../core/auth/cloud115_account.dart';
 import '../../../core/network/open115_config.dart';
 import '../../../core/network/cloud115_gateway.dart';
@@ -30,6 +31,7 @@ import 'cloud115_folder_dialog.dart';
 import 'local_folder_relocation_button.dart';
 import 'backup_export_panel.dart';
 import 'backup_import_panel.dart';
+import 'desktop_shell_panel.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
@@ -52,6 +54,7 @@ class SettingsPage extends StatelessWidget {
     this.captureBackupArchive,
     this.pickBackupArchive,
     this.prepareRestore,
+    this.desktopShell,
   });
 
   final ThemeMode themeMode;
@@ -72,6 +75,7 @@ class SettingsPage extends StatelessWidget {
   final Future<Uint8List> Function()? captureBackupArchive;
   final Future<Uint8List?> Function()? pickBackupArchive;
   final Future<void> Function(Uint8List bytes)? prepareRestore;
+  final DesktopShellController? desktopShell;
 
   @override
   Widget build(BuildContext context) {
@@ -494,6 +498,12 @@ class SettingsPage extends StatelessWidget {
                     ),
                   ],
                   const SizedBox(height: 32),
+                  if (desktopShell != null) ...[
+                    const _SectionTitle('桌面窗口'),
+                    const SizedBox(height: 8),
+                    DesktopShellPanel(controller: desktopShell!),
+                    const SizedBox(height: 24),
+                  ],
                   const _SectionTitle('外观'),
                   const SizedBox(height: 16),
                   ConstrainedBox(

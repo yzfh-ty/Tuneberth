@@ -136,6 +136,7 @@ class AppPreferences {
     _keyPlaybackRate => '播放倍速未能保存',
     _keyEqualizer => 'Equalizer preferences could not be saved',
     _keyOpen115AppId => '115 AppID 未能保存',
+    _keyCloseToTray => '桌面后台播放设置未能保存，请重试',
     _ => '设置未能保存，请重试',
   };
 
@@ -305,6 +306,13 @@ class AppPreferences {
   static const _keyOfflineStorageQuota =
       'tuneberth.offline.storage_quota_bytes';
   static const _keyOfflineDirectory = 'tuneberth.offline.directory';
+  static const _keyCloseToTray = 'tuneberth.desktop.close_to_tray';
+
+  /// A machine-specific window policy, intentionally excluded from portable
+  /// backup snapshots. Its effect also requires a currently available tray.
+  bool get closeToTray => _read(_keyCloseToTray) == true;
+
+  Future<void> setCloseToTray(bool value) => _set(_keyCloseToTray, value);
 
   /// The location, pending migration and retained roots share one durable
   /// record. Invalid storage must not fall back to a new empty download store.

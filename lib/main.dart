@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -7,16 +8,20 @@ import 'package:path_provider/path_provider.dart';
 import 'app/app.dart';
 import 'app/app_process_services.dart';
 import 'app/app_runtime_host.dart';
+import 'app/desktop_shell_controller.dart';
+import 'app/tuneberth_widgets_binding.dart';
 import 'core/owner/android_owner_runtime.dart';
 import 'core/platform/desktop_instance.dart';
 import 'core/platform/desktop_window.dart';
+import 'core/platform/native_desktop_tray.dart';
+import 'core/storage/app_preferences.dart';
 import 'features/library/data/audio_file_arguments.dart';
 
 @pragma('vm:entry-point')
 Future<void> tuneberthOwnerMain() => runAndroidOwnerRuntime();
 
 Future<void> main(List<String> arguments) async {
-  WidgetsFlutterBinding.ensureInitialized();
+  final binding = TuneberthWidgetsBinding();
   final initialPaths = AudioFileArguments.parse(arguments);
   final window = DesktopWindow();
   DesktopInstance? desktop;
@@ -39,17 +44,47 @@ Future<void> main(List<String> arguments) async {
     }
   }
   final process = AppProcessServices.live(desktopInstance: desktop);
+  DesktopShellController? desktopShell;
   final runtime = AppRuntimeHost(
     process: process,
-    activateWindow: desktop == null ? null : window.activate,
+    activateWindow: desktop == null
+        ? null
+        : () async {
+            final shell = desktopShell;
+            if (shell == null) {
+              await window.activate();
+            } else {
+              await shell.showWindow();
+            }
+          },
     initialAudioPaths: initialPaths,
   );
-  if (desktop != null) window.setCloseHandler(runtime.close);
+  binding.closeProcess = () async {
+    final shell = desktopShell;
+    if (shell == null) {
+      await runtime.close();
+    } else {
+      await shell.close();
+    }
+  };
+  if (desktop != null) {
+    desktopShell = DesktopShellController(
+      runtime: runtime,
+      window: window,
+      tray: NativeDesktopTray(),
+      preferences: await AppPreferences.load(),
+    );
+    window.setWindowCloseHandler(desktopShell.handleWindowClose);
+  }
   try {
     await runtime.start();
   } catch (_) {
     try {
-      await runtime.close();
+      if (desktopShell == null) {
+        await runtime.close();
+      } else {
+        await desktopShell.close();
+      }
     } catch (_) {
       debugPrint('播放器初始化失败，实例收尾未完成');
     }
@@ -58,7 +93,13 @@ Future<void> main(List<String> arguments) async {
     }
     rethrow;
   }
-  runApp(TuneberthApp(runtime: runtime));
+  runApp(TuneberthApp(runtime: runtime, desktopShell: desktopShell));
+  if (desktopShell != null) {
+    // Tray failures do not block the player or hide its first window.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(desktopShell!.initialize());
+    });
+  }
 }
 
 Future<Never> _failDesktopStartup(DesktopWindow window, String message) async {

@@ -11,18 +11,21 @@ import 'app_dependencies.dart';
 import 'app_runtime_host.dart';
 import 'app_shell.dart';
 import 'app_theme.dart';
+import 'desktop_shell_controller.dart';
 
 class TuneberthApp extends StatefulWidget {
   const TuneberthApp({
     super.key,
     this.dependencies,
     this.runtime,
+    this.desktopShell,
     this.pickBackupArchive,
     this.initialAudioPaths = const [],
   }) : assert(dependencies == null || runtime == null);
 
   final AppDependencies? dependencies;
   final AppRuntimeHost? runtime;
+  final DesktopShellController? desktopShell;
   final Future<Uint8List?> Function()? pickBackupArchive;
   final List<String> initialAudioPaths;
 
@@ -40,6 +43,7 @@ class _TuneberthAppState extends State<TuneberthApp>
       GlobalKey<ScaffoldMessengerState>();
   var _lastGeneration = -1;
   var _lastReady = false;
+  var _lastDesktopNotice = 0;
 
   AppDependencies? get _availableDependencies {
     final runtime = widget.runtime;
@@ -58,6 +62,7 @@ class _TuneberthAppState extends State<TuneberthApp>
   }
 
   void _bindInputs() {
+    _lastDesktopNotice = 0;
     _ownsDependencies = widget.runtime == null && widget.dependencies == null;
     _standaloneDependencies = null;
     if (widget.runtime == null) {
@@ -69,16 +74,19 @@ class _TuneberthAppState extends State<TuneberthApp>
     _lastGeneration = widget.runtime?.generation ?? -1;
     _lastReady = widget.runtime?.isReady ?? true;
     widget.runtime?.addListener(_onRuntimeChanged);
+    widget.desktopShell?.addListener(_onDesktopShellChanged);
   }
 
   @override
   void didUpdateWidget(covariant TuneberthApp oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (identical(oldWidget.runtime, widget.runtime) &&
-        identical(oldWidget.dependencies, widget.dependencies)) {
+        identical(oldWidget.dependencies, widget.dependencies) &&
+        identical(oldWidget.desktopShell, widget.desktopShell)) {
       return;
     }
     oldWidget.runtime?.removeListener(_onRuntimeChanged);
+    oldWidget.desktopShell?.removeListener(_onDesktopShellChanged);
     if (_ownsDependencies) unawaited(_standaloneDependencies!.dispose());
     _bindInputs();
     _navigatorKey = GlobalKey<NavigatorState>();
@@ -89,6 +97,7 @@ class _TuneberthAppState extends State<TuneberthApp>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.runtime?.removeListener(_onRuntimeChanged);
+    widget.desktopShell?.removeListener(_onDesktopShellChanged);
     if (_ownsDependencies) {
       unawaited(_standaloneDependencies!.dispose());
     }
@@ -108,6 +117,24 @@ class _TuneberthAppState extends State<TuneberthApp>
         ),
       );
     }
+  }
+
+  void _onDesktopShellChanged() {
+    final notice = widget.desktopShell?.notice;
+    if (!mounted || notice == null || notice.sequence == _lastDesktopNotice) {
+      return;
+    }
+    _lastDesktopNotice = notice.sequence;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          widget.desktopShell?.notice?.sequence != notice.sequence) {
+        return;
+      }
+      _messengerKey.currentState
+        ?..removeCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(notice.message)));
+    });
+    WidgetsBinding.instance.scheduleFrame();
   }
 
   void _onRuntimeChanged() {
@@ -205,6 +232,7 @@ class _TuneberthAppState extends State<TuneberthApp>
           themeMode: _themeMode,
           onThemeModeChanged: _updateThemeMode,
           dependencies: dependencies,
+          desktopShell: widget.desktopShell,
           initialAudioPaths: widget.runtime == null
               ? widget.initialAudioPaths
               : const [],

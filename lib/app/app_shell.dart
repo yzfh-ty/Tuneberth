@@ -13,6 +13,7 @@ import '../features/playback/presentation/playback_shortcuts.dart';
 import '../features/settings/presentation/settings_page.dart';
 import 'app_dependencies.dart';
 import 'app_theme.dart';
+import 'desktop_shell_controller.dart';
 
 enum AppSection {
   library('音乐库', Icons.library_music_outlined),
@@ -33,6 +34,7 @@ class AppShell extends StatefulWidget {
     required this.themeMode,
     required this.onThemeModeChanged,
     required this.dependencies,
+    this.desktopShell,
     this.pickBackupArchive,
     this.prepareRestore,
     this.initialAudioPaths = const [],
@@ -41,6 +43,7 @@ class AppShell extends StatefulWidget {
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final AppDependencies dependencies;
+  final DesktopShellController? desktopShell;
   final Future<Uint8List?> Function()? pickBackupArchive;
   final Future<void> Function(Uint8List bytes)? prepareRestore;
   final List<String> initialAudioPaths;
@@ -211,6 +214,7 @@ class _AppShellState extends State<AppShell> {
         compact: compact,
       ),
       AppSection.settings => SettingsPage(
+        desktopShell: widget.desktopShell,
         themeMode: widget.themeMode,
         onThemeModeChanged: widget.onThemeModeChanged,
         authSession: deps.authSession,

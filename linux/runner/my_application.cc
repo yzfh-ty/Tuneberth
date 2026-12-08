@@ -29,7 +29,30 @@ static void desktop_method_call(FlMethodChannel* channel, FlMethodCall* call,
   g_autoptr(FlMethodResponse) response = nullptr;
   if (g_strcmp0(method, "activate") == 0) {
     if (self->window) gtk_window_present(self->window);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+    response = self->window && gtk_widget_get_visible(GTK_WIDGET(self->window))
+        ? FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr))
+        : FL_METHOD_RESPONSE(fl_method_error_response_new(
+              "window_unavailable", "The player window could not be shown.", nullptr));
+  } else if (g_strcmp0(method, "hide") == 0) {
+    if (self->window) gtk_widget_hide(GTK_WIDGET(self->window));
+    response = self->window && !gtk_widget_get_visible(GTK_WIDGET(self->window))
+        ? FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr))
+        : FL_METHOD_RESPONSE(fl_method_error_response_new(
+              "window_unavailable", "The player window could not be hidden.", nullptr));
+  } else if (g_strcmp0(method, "requestClose") == 0) {
+    if (self->window) {
+      // Complete this method reply before a close can tear down the messenger.
+      g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+          [](gpointer data) -> gboolean {
+            MyApplication* application = MY_APPLICATION(data);
+            if (application->window) gtk_window_close(application->window);
+            return G_SOURCE_REMOVE;
+          }, g_object_ref(self), g_object_unref);
+      response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
+    } else {
+      response = FL_METHOD_RESPONSE(fl_method_error_response_new(
+          "window_unavailable", "The player window is unavailable.", nullptr));
+    }
   } else if (g_strcmp0(method, "allowForeground") == 0) {
     // Window activation is mediated by the desktop compositor on Linux.
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
@@ -70,6 +93,17 @@ static void desktop_close_finished(GObject* object, GAsyncResult* result,
   if (error || !response || !FL_IS_METHOD_SUCCESS_RESPONSE(response)) {
     // Keep the window and process resources alive when Dart cannot confirm
     // that its runtime graph has drained. The user can request exit again.
+    self->closing = FALSE;
+    g_object_unref(self);
+    return;
+  }
+  FlValue* value = fl_method_success_response_get_result(
+      FL_METHOD_SUCCESS_RESPONSE(response));
+  const gchar* action = value && fl_value_get_type(value) == FL_VALUE_TYPE_STRING
+      ? fl_value_get_string(value) : nullptr;
+  if (g_strcmp0(action, "exit") != 0) {
+    // A hide decision has already confirmed window hiding in Dart. Keep the
+    // same view and audio owners; malformed replies also never grant exit.
     self->closing = FALSE;
     g_object_unref(self);
     return;

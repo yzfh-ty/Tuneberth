@@ -3,14 +3,16 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+enum DesktopCloseAction { hide, exit }
+
 /// Small native lifecycle bridge; it never owns audio or imports files itself.
 final class DesktopWindow {
   DesktopWindow({MethodChannel? channel})
     : _channel = channel ?? const MethodChannel('tuneberth/desktop_window');
 
   final MethodChannel _channel;
-  Future<void> Function()? _close;
-  Future<void>? _closing;
+  Future<DesktopCloseAction> Function()? _close;
+  Future<DesktopCloseAction>? _closing;
 
   static bool get isSupported => Platform.isWindows || Platform.isLinux;
 
@@ -23,18 +25,25 @@ final class DesktopWindow {
   }
 
   void setCloseHandler(Future<void> Function() handler) {
-    _close = handler;
-    _channel.setMethodCallHandler((call) async {
-      if (call.method != 'requestClose') throw MissingPluginException();
-      await _requestClose();
+    setWindowCloseHandler(() async {
+      await handler();
+      return DesktopCloseAction.exit;
     });
   }
 
-  Future<void> _requestClose() {
+  void setWindowCloseHandler(Future<DesktopCloseAction> Function() handler) {
+    _close = handler;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'requestClose') throw MissingPluginException();
+      return (await _requestClose()).name;
+    });
+  }
+
+  Future<DesktopCloseAction> _requestClose() {
     final existing = _closing;
     if (existing != null) return existing;
 
-    final completion = Completer<void>();
+    final completion = Completer<DesktopCloseAction>();
     final operation = completion.future;
     _closing = operation;
     // Keep a successful close terminal, but let a failed drain be retried by
@@ -42,8 +51,12 @@ final class DesktopWindow {
     // the handler so synchronous reentry cannot start a second drain.
     unawaited(() async {
       try {
-        await _close!();
-        completion.complete();
+        final action = await _close!();
+        if (action == DesktopCloseAction.hide &&
+            identical(_closing, operation)) {
+          _closing = null;
+        }
+        completion.complete(action);
       } catch (error, stack) {
         if (identical(_closing, operation)) _closing = null;
         completion.completeError(error, stack);
@@ -53,6 +66,12 @@ final class DesktopWindow {
   }
 
   Future<void> activate() => _channel.invokeMethod<void>('activate');
+
+  Future<void> hide() => _channel.invokeMethod<void>('hide');
+
+  /// Posts an ordinary native close request. Its decision and final teardown
+  /// still go through the installed process close handler.
+  Future<void> requestClose() => _channel.invokeMethod<void>('requestClose');
 
   Future<void> allowForeground(int processId) =>
       _channel.invokeMethod<void>('allowForeground', processId);

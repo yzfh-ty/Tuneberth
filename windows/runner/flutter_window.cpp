@@ -122,7 +122,25 @@ bool FlutterWindow::OnCreate() {
           const HWND window = GetHandle();
           ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
           SetForegroundWindow(window);
-          result->Success();
+          if (IsWindowVisible(window)) {
+            result->Success();
+          } else {
+            result->Error("window_unavailable", "The player window could not be shown.");
+          }
+        } else if (call.method_name() == "hide") {
+          const HWND window = GetHandle();
+          ShowWindow(window, SW_HIDE);
+          if (IsWindow(window) && !IsWindowVisible(window)) {
+            result->Success();
+          } else {
+            result->Error("window_unavailable", "The player window could not be hidden.");
+          }
+        } else if (call.method_name() == "requestClose") {
+          if (IsWindow(GetHandle()) && PostMessage(GetHandle(), WM_CLOSE, 0, 0)) {
+            result->Success();
+          } else {
+            result->Error("window_unavailable", "The player window could not be closed.");
+          }
         } else if (call.method_name() == "allowForeground") {
           const auto* value = call.arguments();
           const auto* process_id = value ? std::get_if<int32_t>(value) : nullptr;
@@ -179,14 +197,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (message == kDesktopCloseResolved) {
-    if (wparam != 0) {
+    if (wparam == 1) {
       // A success ACK can arrive from inside Flutter's method-reply stack.
       // Queue actual destruction for after that callback returns.
       if (!PostMessage(hwnd, kDesktopCloseAfterDrain, 0, 0)) {
         closing_ = false;
       }
     } else {
-      // Keep the window and engine alive so the user can retry explicit close.
+      // Keep the same view after hiding or failed close, and allow later close
+      // requests. Only an explicit exit acknowledgement can destroy it.
       closing_ = false;
     }
     return 0;
@@ -212,7 +231,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           "requestClose", nullptr,
           std::make_unique<
               flutter::MethodResultFunctions<flutter::EncodableValue>>(
-              [resolve](const flutter::EncodableValue*) { resolve(true); },
+              [resolve](const flutter::EncodableValue* value) {
+                const auto* action = value ? std::get_if<std::string>(value) : nullptr;
+                resolve(action && *action == "exit");
+              },
               [resolve](const std::string&, const std::string&,
                         const flutter::EncodableValue*) { resolve(false); },
               [resolve]() { resolve(false); }));

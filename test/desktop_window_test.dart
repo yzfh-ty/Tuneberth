@@ -87,6 +87,46 @@ void main() {
     expect(calls.first.arguments, 12345);
   });
 
+  test('hiding and explicit close use distinct native requests', () async {
+    await window.hide();
+    await window.requestClose();
+    expect(calls.map((call) => call.method), ['hide', 'requestClose']);
+  });
+
+  test('hide acknowledgements can repeat before one terminal exit', () async {
+    var requests = 0;
+    window.setWindowCloseHandler(() async {
+      requests++;
+      return requests < 3 ? DesktopCloseAction.hide : DesktopCloseAction.exit;
+    });
+    expect(await fromNative('requestClose'), 'hide');
+    expect(await fromNative('requestClose'), 'hide');
+    expect(await fromNative('requestClose'), 'exit');
+    expect(await fromNative('requestClose'), 'exit');
+    expect(requests, 3);
+  });
+
+  test(
+    'concurrent hides share a decision without making it terminal',
+    () async {
+      final ready = Completer<DesktopCloseAction>();
+      var requests = 0;
+      window.setWindowCloseHandler(() {
+        requests++;
+        return ready.future;
+      });
+      final first = fromNative('requestClose');
+      final second = fromNative('requestClose');
+      await Future<void>.delayed(Duration.zero);
+      expect(requests, 1);
+      ready.complete(DesktopCloseAction.hide);
+      expect(await first, 'hide');
+      expect(await second, 'hide');
+      expect(await fromNative('requestClose'), 'hide');
+      expect(requests, 2);
+    },
+  );
+
   test(
     'startup failure can display a safe message before the first frame',
     () async {
