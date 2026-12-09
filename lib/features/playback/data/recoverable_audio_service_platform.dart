@@ -4,6 +4,7 @@ import 'package:audio_service_platform_interface/audio_service_platform_interfac
 import 'package:flutter/services.dart';
 
 import '../domain/system_media_health.dart';
+import '../domain/system_media_session.dart';
 
 /// The process-lifetime platform seen by audio_service's single set of observers.
 ///
@@ -11,7 +12,10 @@ import '../domain/system_media_health.dart';
 /// particular, a failed native configure must not force another AudioService
 /// initialization, and a Dart timeout must never be mistaken for cancellation.
 final class RecoverableAudioServicePlatform extends AudioServicePlatform
-    implements SystemMediaDiagnostics {
+    implements
+        SystemMediaDiagnostics,
+        SystemMediaSettingsPublisher,
+        SystemMediaSettingsControlHost {
   RecoverableAudioServicePlatform({
     required this.platform,
     required this.delegateFactory,
@@ -44,6 +48,7 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
   );
   AudioServicePlatform? _delegate;
   AudioHandlerCallbacks? _callbacks;
+  SystemMediaControls? _settingsControls;
   ConfigureRequest? _configuration;
   Future<void>? _initialConfiguration;
   Future<void>? _reconnecting;
@@ -72,6 +77,9 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
   SetMediaItemRequest? _metadata;
   SetStateRequest? _state;
   SetAndroidPlaybackInfoRequest? _playbackInfo;
+  SystemMediaPlaybackSettings? _playbackSettings;
+  int _settingsVersion = 0;
+  int _sentSettingsVersion = -1;
   int _queueVersion = 0;
   int _metadataVersion = 0;
   int _stateVersion = 0;
@@ -168,9 +176,59 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
     final generation = _generation;
     if (delegate != null) {
       delegate.setHandlerCallbacks(
-        _GuardedCallbacks(() => _isCurrent(generation) ? callbacks : null),
+        _GuardedCallbacks(
+          () => _isCurrent(generation) && _configured && !_suspended
+              ? callbacks
+              : null,
+        ),
       );
     }
+  }
+
+  @override
+  void bindPlaybackSettingsControls(SystemMediaControls controls) {
+    if (_closed) return;
+    _settingsControls = controls;
+    final delegate = _delegate;
+    if (delegate is SystemMediaSettingsControlHost) {
+      (delegate as SystemMediaSettingsControlHost).bindPlaybackSettingsControls(
+        _guardSettingsControls(controls, _generation),
+      );
+    }
+  }
+
+  SystemMediaControls _guardSettingsControls(
+    SystemMediaControls controls,
+    int generation,
+  ) {
+    Future<void> run(Future<void> Function() action) {
+      if (!_isCurrent(generation) ||
+          !_configured ||
+          _suspended ||
+          !identical(_settingsControls, controls)) {
+        return Future.error(StateError('系统媒体设置控制已退休'));
+      }
+      return Future<void>.sync(action);
+    }
+
+    return SystemMediaControls(
+      play: controls.play,
+      pause: controls.pause,
+      stop: controls.stop,
+      next: controls.next,
+      previous: controls.previous,
+      seek: controls.seek,
+      skipToQueueItem: controls.skipToQueueItem,
+      setVolume: controls.setVolume == null
+          ? null
+          : (value) => run(() => controls.setVolume!(value)),
+      setLoopMode: controls.setLoopMode == null
+          ? null
+          : (mode) => run(() => controls.setLoopMode!(mode)),
+      setShuffle: controls.setShuffle == null
+          ? null
+          : (enabled) => run(() => controls.setShuffle!(enabled)),
+    );
   }
 
   @override
@@ -199,10 +257,22 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
       });
       _delegate = delegate;
       _delegates.add(delegate);
+      final settingsControls = _settingsControls;
+      if (settingsControls != null &&
+          delegate is SystemMediaSettingsControlHost) {
+        (delegate as SystemMediaSettingsControlHost)
+            .bindPlaybackSettingsControls(
+              _guardSettingsControls(settingsControls, generation),
+            );
+      }
       final callbacks = _callbacks;
       if (callbacks != null) {
         delegate.setHandlerCallbacks(
-          _GuardedCallbacks(() => _isCurrent(generation) ? callbacks : null),
+          _GuardedCallbacks(
+            () => _isCurrent(generation) && _configured && !_suspended
+                ? callbacks
+                : null,
+          ),
         );
       }
       var configurationTimedOut = false;
@@ -345,6 +415,20 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
     return _flushLatest();
   }
 
+  @override
+  Future<void> updatePlaybackSettings(SystemMediaPlaybackSettings settings) {
+    if (_closed) return Future.value();
+    if (!settings.volume.isFinite ||
+        settings.volume < 0 ||
+        settings.volume > 1) {
+      return Future.error(ArgumentError.value(settings.volume, 'volume'));
+    }
+    _playbackSettings = settings;
+    _settingsVersion++;
+    _snapshotVersion++;
+    return _flushLatest();
+  }
+
   Future<void> _flushLatest() {
     if (_closed || !_configured || _suspended) return Future.value();
     final existing = _draining;
@@ -414,6 +498,19 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
           if (snapshot != _snapshotVersion) continue;
         }
         final state = _state;
+        final settings = _playbackSettings;
+        final settingsVersion = _settingsVersion;
+        if (settings != null && settingsVersion != _sentSettingsVersion) {
+          await _invoke(generation, (delegate) async {
+            if (delegate is SystemMediaSettingsPublisher) {
+              await (delegate as SystemMediaSettingsPublisher)
+                  .updatePlaybackSettings(settings);
+            }
+          }, isCurrentRequest: () => identical(_playbackSettings, settings));
+          if (!_isCurrent(generation) || _suspended) return;
+          _sentSettingsVersion = settingsVersion;
+          if (snapshot != _snapshotVersion) continue;
+        }
         final stateVersion = _stateVersion;
         if (state != null &&
             _canPublishState &&
@@ -454,6 +551,7 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
     _sentMetadataVersion = -1;
     _sentStateVersion = -1;
     _sentInfoVersion = -1;
+    _sentSettingsVersion = -1;
     // A fresh Linux session is already stopped. Replay an explicit idle state
     // or pending stop, but do not create a blank session just to clear it.
     _sentStopVersion = _currentStateIsIdle && _stopVersion > 0
@@ -678,9 +776,11 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
     _recovering = false;
     _generation++;
     _callbacks = null;
+    _settingsControls = null;
     _metadata = null;
     _queue = null;
     _state = null;
+    _playbackSettings = null;
     _health = const SystemMediaHealth(
       status: SystemMediaStatus.closed,
       message: '系统媒体控制已关闭',
@@ -750,10 +850,13 @@ final class RecoverableAudioServicePlatform extends AudioServicePlatform
 
 /// Delegates may retain callbacks after their transport is retired. Each view
 /// is bound to one generation and cannot command playback after close/reconnect.
-final class _GuardedCallbacks implements AudioHandlerCallbacks {
+final class _GuardedCallbacks
+    implements AudioHandlerCallbacks, SystemMediaControlAvailability {
   _GuardedCallbacks(this._current);
 
   final AudioHandlerCallbacks? Function() _current;
+  @override
+  bool get systemMediaControlsAvailable => _current() != null;
 
   Future<void> _run(
     Future<void> Function(AudioHandlerCallbacks callbacks) action,

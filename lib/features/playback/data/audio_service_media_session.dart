@@ -15,7 +15,10 @@ import 'recoverable_audio_service_platform.dart';
 /// Publishes the same queue and state on Android, Windows SMTC and Linux MPRIS.
 /// Playback remains owned by the coordinator; this handler owns no player.
 final class AudioServiceMediaSession extends system.BaseAudioHandler
-    implements SystemMediaSession, SystemMediaDiagnostics {
+    implements
+        SystemMediaSession,
+        SystemMediaDiagnostics,
+        SystemMediaSettingsPublisher {
   AudioServiceMediaSession({this._platform});
 
   // audio_service owns process-global observers and cannot safely initialize
@@ -89,6 +92,8 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
   bool _canGoPrevious = false;
   int? _queueIndex;
   PlaybackStatus? _lastStatus;
+  SystemMediaPlaybackSettings _settings = SystemMediaPlaybackSettings.inactive;
+  static const setVolumeAction = 'tuneberth.setVolume';
 
   @override
   SystemMediaHealth get health =>
@@ -114,8 +119,31 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
 
   @override
   void bindControls(SystemMediaControls controls) {
-    if (!_disposed) _controls = controls;
+    if (!_disposed) {
+      _controls = controls;
+      _platform?.bindPlaybackSettingsControls(controls);
+    }
   }
+
+  @override
+  Future<void> updatePlaybackSettings(
+    SystemMediaPlaybackSettings settings,
+  ) async {
+    if (_disposed) return;
+    if (!settings.volume.isFinite ||
+        settings.volume < 0 ||
+        settings.volume > 1) {
+      throw ArgumentError.value(settings.volume, 'volume');
+    }
+    _settings = settings;
+    await _platform?.updatePlaybackSettings(settings);
+  }
+
+  system.AudioServiceRepeatMode get _repeatMode => switch (_settings.loopMode) {
+    SystemMediaLoopMode.none => system.AudioServiceRepeatMode.none,
+    SystemMediaLoopMode.track => system.AudioServiceRepeatMode.one,
+    SystemMediaLoopMode.playlist => system.AudioServiceRepeatMode.all,
+  };
 
   @override
   Future<void> updateMetadata(MusicTrack? track) async {
@@ -181,6 +209,11 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
     // most every five seconds, but publish seeks and status changes immediately.
     if (_lastStatus == state.status &&
         previous.speed == state.playbackRate &&
+        previous.repeatMode == _repeatMode &&
+        previous.shuffleMode ==
+            (_settings.shuffle
+                ? system.AudioServiceShuffleMode.all
+                : system.AudioServiceShuffleMode.none) &&
         !controlsChanged &&
         previous.queueIndex == (hasItem ? _queueIndex : null) &&
         (previous.position - state.position).abs() <
@@ -222,10 +255,20 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
           for (var i = 0; i < controls.length && i < 3; i++) i,
         ],
         systemActions: {
-          if (hasItem) system.MediaAction.seek,
+          if (hasItem &&
+              (state.status == PlaybackStatus.playing ||
+                  state.status == PlaybackStatus.paused ||
+                  state.status == PlaybackStatus.completed))
+            system.MediaAction.seek,
           if (hasItem && _controls?.setPlaybackRate != null)
             system.MediaAction.setSpeed,
+          if (_controls?.setLoopMode != null) system.MediaAction.setRepeatMode,
+          if (_controls?.setShuffle != null) system.MediaAction.setShuffleMode,
         },
+        repeatMode: _repeatMode,
+        shuffleMode: _settings.shuffle
+            ? system.AudioServiceShuffleMode.all
+            : system.AudioServiceShuffleMode.none,
         speed:
             state.playbackRate.isFinite &&
                 state.playbackRate >= PlaybackRates.minimum &&
@@ -313,6 +356,51 @@ final class AudioServiceMediaSession extends system.BaseAudioHandler
     final setRate = _controls?.setPlaybackRate;
     if (setRate == null) throw UnsupportedError('当前播放引擎不支持倍速');
     await setRate(speed);
+  }
+
+  @override
+  Future<void> setRepeatMode(system.AudioServiceRepeatMode repeatMode) async {
+    if (_disposed) return;
+    final setMode = _controls?.setLoopMode;
+    if (setMode == null) throw UnsupportedError('当前播放会话不支持循环控制');
+    final loop = switch (repeatMode) {
+      system.AudioServiceRepeatMode.none => SystemMediaLoopMode.none,
+      system.AudioServiceRepeatMode.one => SystemMediaLoopMode.track,
+      system.AudioServiceRepeatMode.all => SystemMediaLoopMode.playlist,
+      system.AudioServiceRepeatMode.group => throw UnsupportedError(
+        '当前播放会话不支持组循环',
+      ),
+    };
+    await setMode(loop);
+  }
+
+  @override
+  Future<void> setShuffleMode(
+    system.AudioServiceShuffleMode shuffleMode,
+  ) async {
+    if (_disposed) return;
+    final setShuffle = _controls?.setShuffle;
+    if (setShuffle == null) throw UnsupportedError('当前播放会话不支持随机控制');
+    if (shuffleMode == system.AudioServiceShuffleMode.group) {
+      throw UnsupportedError('当前播放会话不支持组随机');
+    }
+    await setShuffle(shuffleMode == system.AudioServiceShuffleMode.all);
+  }
+
+  @override
+  Future<dynamic> customAction(
+    String name, [
+    Map<String, dynamic>? extras,
+  ]) async {
+    if (_disposed) return;
+    if (name != setVolumeAction) return super.customAction(name, extras);
+    final value = extras?['volume'];
+    if (value is! num || !value.isFinite || value < 0 || value > 1) {
+      throw ArgumentError.value(value, 'volume');
+    }
+    final setVolume = _controls?.setVolume;
+    if (setVolume == null) throw UnsupportedError('当前播放会话不支持音量控制');
+    await setVolume(value.toDouble());
   }
 
   @override

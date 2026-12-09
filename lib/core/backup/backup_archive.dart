@@ -770,6 +770,8 @@ final class BackupArchiveCodec {
       'repeatAll',
       'repeatOne',
       'shuffle',
+      'shuffleOnce',
+      'shuffleRepeatOne',
     }.contains(playbackMode)) {
       _invalid();
     }

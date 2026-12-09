@@ -83,6 +83,8 @@ class _Callbacks implements AudioHandlerCallbacks {
   final seeks = <Duration>[];
   final rates = <double>[];
   bool failRate = false;
+  Completer<void>? nextGate;
+  Completer<void>? nextEntered;
 
   @override
   Future<void> setSpeed(SetSpeedRequest request) async {
@@ -100,8 +102,11 @@ class _Callbacks implements AudioHandlerCallbacks {
   Future<void> pause(PauseRequest request) async => controls.add('pause');
 
   @override
-  Future<void> skipToNext(SkipToNextRequest request) async =>
-      controls.add('next');
+  Future<void> skipToNext(SkipToNextRequest request) async {
+    controls.add('next');
+    if (!(nextEntered?.isCompleted ?? true)) nextEntered!.complete();
+    await nextGate?.future;
+  }
 
   @override
   Future<void> skipToPrevious(SkipToPreviousRequest request) async =>
@@ -634,6 +639,94 @@ void main() {
     await setTrack('local:different');
     expect(platform.player!.trackPath, isNot(firstPath));
   });
+
+  test('typed SetPosition dispatch uses the actual object path and preserves stale guards', () async {
+    await configure();
+    await setTrack();
+    await setState();
+    final player = platform.player!;
+    final path = player.trackPath!;
+    Future<DBusMethodResponse> dispatch(DBusValue track) =>
+        player.handleMethodCall(
+          DBusMethodCall(
+            sender: ':test-client',
+            interface: 'org.mpris.MediaPlayer2.Player',
+            name: 'SetPosition',
+            values: [track, const DBusInt64(25000000)],
+          ),
+        );
+    expect(
+      await dispatch(DBusObjectPath(path)),
+      isA<DBusMethodSuccessResponse>(),
+    );
+    expect(callbacks.seeks, [const Duration(seconds: 25)]);
+    expect(player.currentPosition, const Duration(seconds: 25));
+    expect(
+      await dispatch(DBusObjectPath('/stale/track')),
+      isA<DBusMethodSuccessResponse>(),
+    );
+    expect(callbacks.seeks, hasLength(1));
+    expect(
+      (await dispatch(DBusString(path)) as DBusMethodErrorResponse).errorName,
+      'org.freedesktop.DBus.Error.InvalidArgs',
+    );
+    expect(callbacks.seeks, hasLength(1));
+  });
+
+  test(
+    'new metadata and loading revoke old seek while Next waits its callback',
+    () async {
+      await configure();
+      await setTrack('old-track');
+      await setState();
+      final player = platform.player!;
+      expect(player.getCanSeek().value, isTrue);
+      callbacks.nextGate = Completer<void>();
+      callbacks.nextEntered = Completer<void>();
+      var ack = false;
+      final next = player
+          .handleMethodCall(
+            const DBusMethodCall(
+              sender: ':test-client',
+              interface: 'org.mpris.MediaPlayer2.Player',
+              name: 'Next',
+            ),
+          )
+          .then((response) {
+            ack = true;
+            return response;
+          });
+      await callbacks.nextEntered!.future;
+      expect(ack, isFalse);
+      await setTrack('new-track');
+      final newPath = player.trackPath!;
+      expect(player.getCanSeek().value, isFalse);
+      Future<DBusMethodResponse> seek() => player.handleMethodCall(
+        DBusMethodCall(
+          sender: ':test-client',
+          interface: 'org.mpris.MediaPlayer2.Player',
+          name: 'SetPosition',
+          values: [DBusObjectPath(newPath), const DBusInt64(25000000)],
+        ),
+      );
+      expect(await seek(), isA<DBusMethodSuccessResponse>());
+      expect(callbacks.seeks, isEmpty);
+      // Even a legacy loading message that includes Seek must not advertise it.
+      await setState(processing: AudioProcessingStateMessage.loading);
+      expect(player.getCanSeek().value, isFalse);
+      callbacks.nextGate!.complete();
+      expect(await next, isA<DBusMethodSuccessResponse>());
+      expect(player.getCanSeek().value, isFalse);
+      await setState(
+        playing: false,
+        processing: AudioProcessingStateMessage.ready,
+      );
+      expect(player.getCanSeek().value, isTrue);
+      expect(await seek(), isA<DBusMethodSuccessResponse>());
+      expect(callbacks.seeks, [const Duration(seconds: 25)]);
+      expect(player.currentPosition, const Duration(seconds: 25));
+    },
+  );
 
   test('SetPosition ignores stale tracks and invalid positions', () async {
     await configure();

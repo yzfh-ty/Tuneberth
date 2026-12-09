@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
@@ -10,12 +11,14 @@ import '../../playback/domain/playback_source.dart';
 import '../domain/offline_download.dart';
 import '../domain/offline_downloads.dart';
 import '../domain/offline_owner_protocol.dart';
+import '../domain/offline_content_verification.dart';
+import '../../library/domain/media_content_verification.dart';
 
 /// UI projection of the sole download owner. No file, network or credential
 /// resources are acquired here. A native connection can implement the same
 /// protocol once its account authority and system scheduling are installed.
 final class OfflineOwnerDownloads extends ChangeNotifier
-    implements OfflineDownloads {
+    implements OfflineDownloads, OfflineContentVerificationSource {
   OfflineOwnerDownloads(
     OfflineOwnerConnection connection, {
     this._reloadCatalog,
@@ -40,6 +43,7 @@ final class OfflineOwnerDownloads extends ChangeNotifier
   }
 
   final OfflineOwnerConnection _connection;
+  final _contentReads = <Future<void>>{};
   final Future<void> Function(int minimumRevision)? _reloadCatalog;
   final String _clientId;
   late final StreamSubscription<void> _subscription;
@@ -467,14 +471,32 @@ final class OfflineOwnerDownloads extends ChangeNotifier
 
   @override
   Future<PlaybackSource?> resolveLocalSource(MusicTrack track) async {
+    final expected = entryFor(track);
+    final expectedUri = expected == null
+        ? null
+        : expected.mediaReference?.uri ?? File(expected.filePath).uri;
     final value = await _command(
       OfflineOwnerOperation.resolveLocalSource,
       tracks: [track],
     );
     if (value == null) return null;
+    final current = entryFor(track);
     if (value is! PlaybackSource ||
+        expected == null ||
+        !expected.isComplete ||
         value.trackId != track.id ||
-        value.uri.scheme != 'file' ||
+        !const {'file', 'content'}.contains(value.uri.scheme) ||
+        value.uri != expectedUri ||
+        current == null ||
+        !current.isComplete ||
+        current.contentSha1 != expected.contentSha1 ||
+        current.receivedBytes != expected.receivedBytes ||
+        (current.mediaReference?.uri ?? File(current.filePath).uri) !=
+            expectedUri ||
+        (value.uri.scheme == 'content' &&
+            (expected.mediaReference == null || !value.uri.hasAuthority)) ||
+        !value.uri.hasAbsolutePath ||
+        value.uri.hasPort ||
         value.uri.hasQuery ||
         value.uri.hasFragment ||
         value.uri.userInfo.isNotEmpty ||
@@ -483,6 +505,75 @@ final class OfflineOwnerDownloads extends ChangeNotifier
       throw const OfflineOwnerProtocolException();
     }
     return value;
+  }
+
+  @override
+  bool canVerifyOfflineTarget(MusicTrack target) =>
+      !_closed &&
+      !_transportClosed &&
+      _state == OfflineConnectionState.ready &&
+      isCompletedOfflineTarget(target, entryFor(target));
+
+  @override
+  Future<OfflineContentObservation> verifyOfflineContent(
+    MusicTrack selectedTarget, {
+    required MediaContentFingerprint expected,
+    bool Function()? isCancelled,
+  }) async {
+    if (!canVerifyOfflineTarget(selectedTarget)) {
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.invalidTarget,
+      );
+    }
+    final connection = _connection;
+    if (connection is! OfflineContentReader) {
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.unavailable,
+      );
+    }
+    final settled = Completer<void>();
+    _contentReads.add(settled.future);
+    bool cancelled() =>
+        _closed || _transportClosed || (isCancelled?.call() ?? false);
+    try {
+      if (cancelled()) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.cancelled,
+        );
+      }
+      final observed = await (connection as OfflineContentReader)
+          .verifyOfflineContent(
+            selectedTarget,
+            expected: expected,
+            isCancelled: cancelled,
+          );
+      if (cancelled()) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.cancelled,
+        );
+      }
+      if (observed.trackId != selectedTarget.id ||
+          observed.fingerprint != expected) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.sourceChanged,
+        );
+      }
+      return observed;
+    } on MediaContentVerificationException {
+      rethrow;
+    } catch (_) {
+      if (cancelled()) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.cancelled,
+        );
+      }
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.unavailable,
+      );
+    } finally {
+      _contentReads.remove(settled.future);
+      settled.complete();
+    }
   }
 
   /// Detach is deliberately separate from dispose so the composition root can
@@ -500,6 +591,7 @@ final class OfflineOwnerDownloads extends ChangeNotifier
       try {
         try {
           await _subscription.cancel();
+          await Future.wait(_contentReads.toList());
         } finally {
           await _connection.detach();
         }

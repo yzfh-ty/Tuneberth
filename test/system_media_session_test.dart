@@ -109,6 +109,35 @@ void main() {
     },
   );
 
+  test(
+    'loading and error do not advertise seek; paused-ready remains seekable',
+    () async {
+      await session.updateMetadata(_track);
+      for (final status in [
+        PlaybackStatus.loading,
+        PlaybackStatus.error,
+        PlaybackStatus.idle,
+      ]) {
+        await session.updatePlaybackState(PlaybackState(status: status));
+        expect(
+          session.playbackState.value.systemActions,
+          isNot(contains(system.MediaAction.seek)),
+        );
+      }
+      for (final status in [
+        PlaybackStatus.paused,
+        PlaybackStatus.playing,
+        PlaybackStatus.completed,
+      ]) {
+        await session.updatePlaybackState(PlaybackState(status: status));
+        expect(
+          session.playbackState.value.systemActions,
+          contains(system.MediaAction.seek),
+        );
+      }
+    },
+  );
+
   test('every playback status maps to a system processing state', () async {
     await session.updateMetadata(_track);
     const expected = {

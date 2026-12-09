@@ -13,6 +13,9 @@ final class SystemMediaControls {
     required this.seek,
     required this.skipToQueueItem,
     this.setPlaybackRate,
+    this.setVolume,
+    this.setLoopMode,
+    this.setShuffle,
   });
 
   final Future<void> Function() play;
@@ -25,6 +28,47 @@ final class SystemMediaControls {
 
   /// Null when the active engine cannot change rate while preserving pitch.
   final Future<void> Function(double rate)? setPlaybackRate;
+  final Future<void> Function(double volume)? setVolume;
+  final Future<void> Function(SystemMediaLoopMode mode)? setLoopMode;
+  final Future<void> Function(bool enabled)? setShuffle;
+}
+
+enum SystemMediaLoopMode { none, track, playlist }
+
+/// Confirmed application-level settings; volume is zero while muted.
+final class SystemMediaPlaybackSettings {
+  const SystemMediaPlaybackSettings({
+    required this.volume,
+    this.loopMode = SystemMediaLoopMode.none,
+    this.shuffle = false,
+    this.canSetVolume = false,
+    this.canSetLoopMode = false,
+    this.canSetShuffle = false,
+  });
+
+  final double volume;
+  final SystemMediaLoopMode loopMode;
+  final bool shuffle;
+  final bool canSetVolume;
+  final bool canSetLoopMode;
+  final bool canSetShuffle;
+
+  static const inactive = SystemMediaPlaybackSettings(volume: 1);
+}
+
+/// Optional settings publication keeps existing platform session contracts
+/// valid while Linux receives controls unsupported by some other platforms.
+abstract interface class SystemMediaSettingsPublisher {
+  Future<void> updatePlaybackSettings(SystemMediaPlaybackSettings settings);
+}
+
+/// Settings dispatch snapshots the graph's controls before its first await.
+abstract interface class SystemMediaSettingsControlHost {
+  void bindPlaybackSettingsControls(SystemMediaControls controls);
+}
+
+abstract interface class SystemMediaControlAvailability {
+  bool get systemMediaControlsAvailable;
 }
 
 /// Boundary for platform media controls (Android MediaSession, Windows SMTC,

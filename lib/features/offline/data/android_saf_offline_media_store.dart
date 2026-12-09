@@ -7,7 +7,8 @@ import 'offline_media_store.dart';
 
 /// One adapter owns one native facade and drains its real provider calls before
 /// releasing the manager's directory lease. Persistent grants remain claimed.
-final class AndroidSafOfflineMediaStore implements OfflineMediaStore {
+final class AndroidSafOfflineMediaStore
+    implements OfflineMediaStore, OfflineMediaStoreContentScope {
   AndroidSafOfflineMediaStore({
     required this.descriptor,
     AndroidSafMediaStoreBridge? bridge,
@@ -26,6 +27,18 @@ final class AndroidSafOfflineMediaStore implements OfflineMediaStore {
   final _pending = <Future<void>>{};
   Future<void>? _closing;
   bool _closed = false;
+
+  @override
+  Map<String, String> get contentVerificationScope {
+    final current = _native;
+    return {
+      'treeUri': current.treeUri.toString(),
+      'rootUri': current.rootUri.toString(),
+      'markerUri': current.markerUri.toString(),
+      'grantPersistedAtMillis': current.grantPersistedAtMillis.toString(),
+    };
+  }
+
   SafNativeStore get _native {
     final original = descriptor.nativeStore!;
     final effective = _effectiveNativeStore?.call() ?? original;

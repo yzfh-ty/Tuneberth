@@ -492,6 +492,8 @@ class AppPreferences {
     'repeatAll',
     'repeatOne',
     'shuffle',
+    'shuffleOnce',
+    'shuffleRepeatOne',
   };
   String get playbackMode {
     final raw = _read(_keyPlaybackMode);

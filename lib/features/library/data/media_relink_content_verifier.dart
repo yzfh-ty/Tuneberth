@@ -7,17 +7,20 @@ import '../domain/music_track.dart';
 /// their verification work, while their account/SAF connections remain borrowed.
 /// A later maintenance attempt needs a new verification environment; retirement
 /// never reopens this graph or promotes its observations into durable grants.
-final class MediaRelinkContentVerifier implements MediaContentVerifier {
+final class MediaRelinkContentVerifier
+    implements MediaContentVerifier, MediaContentTargetAvailability {
   MediaRelinkContentVerifier({
     required this._local,
     this._saf,
     this._cloud,
+    this._offline,
     this._requireAdmission,
   });
 
   final MediaContentVerifier _local;
   final MediaContentVerifier? _saf;
   final MediaContentVerifier? _cloud;
+  final MediaContentVerifier? _offline;
   final void Function()? _requireAdmission;
   final _accepted = <Future<void>>{};
   bool _accepting = true;
@@ -78,6 +81,12 @@ final class MediaRelinkContentVerifier implements MediaContentVerifier {
       case MusicSourceType.cloud115:
         adapter = _cloud;
       case MusicSourceType.offline:
+        if (!track.id.startsWith('offline:')) {
+          throw const MediaContentVerificationException(
+            MediaContentVerificationFailure.invalidTarget,
+          );
+        }
+        adapter = _offline;
       case MusicSourceType.unresolved:
         throw const MediaContentVerificationException(
           MediaContentVerificationFailure.invalidTarget,
@@ -89,6 +98,21 @@ final class MediaRelinkContentVerifier implements MediaContentVerifier {
       );
     }
     return adapter;
+  }
+
+  @override
+  bool isTargetAvailable(MusicTrack target) {
+    if (!_accepting) return false;
+    try {
+      final adapter = _adapter(target);
+      return adapter is MediaContentTargetAvailability
+          ? (adapter as MediaContentTargetAvailability).isTargetAvailable(
+              target,
+            )
+          : target.sourceType != MusicSourceType.offline;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
@@ -186,7 +210,12 @@ final class MediaRelinkContentVerifier implements MediaContentVerifier {
     unawaited(() async {
       try {
         await Future.wait([
-          for (final adapter in <MediaContentVerifier>{_local, ?_saf, ?_cloud})
+          for (final adapter in <MediaContentVerifier>{
+            _local,
+            ?_saf,
+            ?_cloud,
+            ?_offline,
+          })
             Future<void>.sync(adapter.close),
           ..._accepted,
         ]);

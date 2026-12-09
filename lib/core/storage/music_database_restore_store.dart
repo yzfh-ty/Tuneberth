@@ -1182,7 +1182,9 @@ extension RestoredMediaRelinkDatabaseOperations on MusicDatabase {
         selectedTarget.needsRelink ||
         selectedTarget.isTemporary ||
         (selectedTarget.sourceType != MusicSourceType.local &&
-            selectedTarget.sourceType != MusicSourceType.cloud115) ||
+            selectedTarget.sourceType != MusicSourceType.cloud115 &&
+            !(selectedTarget.sourceType == MusicSourceType.offline &&
+                selectedTarget.id.startsWith('offline:'))) ||
         missingTrack.fileSize <= 0 ||
         selectedTarget.fileSize != missingTrack.fileSize ||
         !RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(missingTrack.sha1) ||

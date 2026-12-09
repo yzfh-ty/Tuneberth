@@ -330,7 +330,10 @@ class LibraryController extends ChangeNotifier {
             !track.needsRelink &&
             !track.isTemporary &&
             (track.sourceType == MusicSourceType.local ||
-                track.sourceType == MusicSourceType.cloud115) &&
+                track.sourceType == MusicSourceType.cloud115 ||
+                (track.sourceType == MusicSourceType.offline &&
+                    (_mediaRelinkService?.isTargetAvailable(track) ??
+                        false))) &&
             track.fileSize == missingTrack.fileSize &&
             track.sha1.toLowerCase() == missingTrack.sha1.toLowerCase(),
       ),

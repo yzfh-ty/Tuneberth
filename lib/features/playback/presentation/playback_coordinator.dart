@@ -28,10 +28,21 @@ enum PlaybackMode {
   sequence('顺序播放'),
   repeatAll('列表循环'),
   repeatOne('单曲循环'),
-  shuffle('随机播放');
+  shuffle('随机播放'),
+  shuffleOnce('随机播放 · 不循环'),
+  shuffleRepeatOne('随机播放 · 单曲循环');
 
   const PlaybackMode(this.label);
   final String label;
+  bool get isShuffle =>
+      this == shuffle || this == shuffleOnce || this == shuffleRepeatOne;
+  bool get repeatsOne => this == repeatOne || this == shuffleRepeatOne;
+  bool get repeatsAll => this == repeatAll || this == shuffle;
+  SystemMediaLoopMode get loopMode => repeatsOne
+      ? SystemMediaLoopMode.track
+      : repeatsAll
+      ? SystemMediaLoopMode.playlist
+      : SystemMediaLoopMode.none;
 
   static PlaybackMode fromName(String raw) {
     return PlaybackMode.values.firstWhere(
@@ -132,6 +143,9 @@ class PlaybackCoordinator extends ChangeNotifier {
         seek: seek,
         skipToQueueItem: playQueueIndex,
         setPlaybackRate: supportsPlaybackRate ? setPlaybackRate : null,
+        setVolume: setVolume,
+        setLoopMode: setSystemLoopMode,
+        setShuffle: setSystemShuffle,
       ),
     );
     _mediaHealthSub = _mediaDiagnostics?.healthChanges.listen((_) {
@@ -236,6 +250,8 @@ class PlaybackCoordinator extends ChangeNotifier {
       await _mediaSession.updateQueueMetadata(queue, index);
       _requirePreparedActivation();
       await _mediaSession.updateMetadata(selected);
+      _requirePreparedActivation();
+      await _publishMediaSettings(strict: true);
       _requirePreparedActivation();
       await _mediaSession.updatePlaybackState(
         snapshot,
@@ -835,15 +851,22 @@ class PlaybackCoordinator extends ChangeNotifier {
 
   bool get canGoPrevious =>
       _queue.isNotEmpty &&
-      ((_mode == PlaybackMode.shuffle ? _shuffleCursor > 0 : _queueIndex > 0) ||
-          _mode == PlaybackMode.repeatAll ||
+      ((_mode.isShuffle ? _shuffleCursor > 0 : _queueIndex > 0) ||
+          (!_mode.isShuffle && _mode.repeatsAll) ||
           position.inSeconds > 3);
 
   bool get canGoNext =>
       _queue.isNotEmpty &&
-      (_queueIndex < _queue.length - 1 ||
-          _mode == PlaybackMode.repeatAll ||
-          _mode == PlaybackMode.shuffle);
+      (_mode.isShuffle
+          ? _mode.repeatsAll ||
+                _shuffleHistory
+                    .skip(_shuffleCursor + 1)
+                    .any((id) => _queue.any((t) => t.id == id)) ||
+                _shuffleRemaining.any(
+                  (id) =>
+                      id != currentTrack?.id && _queue.any((t) => t.id == id),
+                )
+          : _queueIndex < _queue.length - 1 || _mode.repeatsAll);
 
   Future<void> _applyInitialEngineConfig() async {
     final rateVersion = _playbackRateRequestVersion;
@@ -885,6 +908,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       }
     }
     if (!_disposed) await _trackOperation(_refreshAudioDevicesCommand);
+    if (!_disposed && _lifecycle.isActive) await _publishMediaSettings();
   }
 
   Future<List<({MusicTrack track, PlayHistoryEntry entry})>> recentHistory() =>
@@ -1235,9 +1259,7 @@ class PlaybackCoordinator extends ChangeNotifier {
         ),
       );
     final shuffle = snapshot.shuffle;
-    if (_mode == PlaybackMode.shuffle &&
-        restoredIndex >= 0 &&
-        shuffle != null) {
+    if (_mode.isShuffle && restoredIndex >= 0 && shuffle != null) {
       _shuffleHistory.addAll(shuffle.historyIds.where(knownIds.contains));
       _shuffleCursor =
           shuffle.historyIds
@@ -1353,7 +1375,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   PlaybackShuffleSnapshot? _sessionShuffle(Set<String> durableIds) {
-    if (_mode != PlaybackMode.shuffle ||
+    if (!_mode.isShuffle ||
         _shuffleCursor < 0 ||
         _shuffleCursor >= _shuffleHistory.length ||
         _shuffleHistory[_shuffleCursor] != currentTrack?.id) {
@@ -1565,7 +1587,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   }
 
   void _rememberShuffle(String id) {
-    if (_mode != PlaybackMode.shuffle) return;
+    if (!_mode.isShuffle) return;
     if (_shuffleCursor >= 0 && _shuffleHistory[_shuffleCursor] == id) return;
     _shuffleHistory.removeRange(_shuffleCursor + 1, _shuffleHistory.length);
     _shuffleHistory.add(id);
@@ -2026,7 +2048,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     if (_queue.isEmpty) return;
     final selection = autoAdvance
         ? _nextSelection ?? _selectSuccessor(autoAdvance: true)
-        : _mode == PlaybackMode.repeatOne
+        : _mode.repeatsOne
         ? _selectSuccessor(autoAdvance: false)
         : _nextSelection ?? _selectSuccessor(autoAdvance: false);
     if (selection == null) {
@@ -2049,7 +2071,7 @@ class PlaybackCoordinator extends ChangeNotifier {
       await _seekCommand(Duration.zero);
       return;
     }
-    if (_mode == PlaybackMode.shuffle && _queue.length > 1) {
+    if (_mode.isShuffle && _queue.length > 1) {
       while (_shuffleCursor > 0) {
         final id = _shuffleHistory[--_shuffleCursor];
         final index = _queue.indexWhere((track) => track.id == id);
@@ -2063,7 +2085,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     }
     if (_queueIndex > 0) {
       await _playIndex(_queueIndex - 1);
-    } else if (_mode == PlaybackMode.repeatAll) {
+    } else if (!_mode.isShuffle && _mode.repeatsAll) {
       await _playIndex(_queue.length - 1);
     } else {
       await _seekCommand(Duration.zero);
@@ -2111,6 +2133,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     } finally {
       // A partial native change (unmute followed by a rejected volume) is
       // still real. Storage failure must never suppress its UI notification.
+      await _publishMediaSettings();
       notifyListeners();
     }
     // Also save a confirmed unmute from an earlier partially failed command.
@@ -2225,6 +2248,7 @@ class PlaybackCoordinator extends ChangeNotifier {
     final target = !_muted;
     await _engine.setMuted(target);
     _muted = target;
+    await _publishMediaSettings();
     notifyListeners();
     await _saveAudioLevels(muted: target);
   }
@@ -2233,11 +2257,61 @@ class PlaybackCoordinator extends ChangeNotifier {
       _runSelectionCommand(_cyclePlaybackModeCommand);
 
   Future<void> _cyclePlaybackModeCommand() async {
-    unawaited(_invalidateSuccessor(queueChanged: true));
-    const values = PlaybackMode.values;
-    _mode = values[(values.indexOf(_mode) + 1) % values.length];
-    _resetShuffle();
-    if (currentTrack != null) _rememberShuffle(currentTrack!.id);
+    const values = [
+      PlaybackMode.sequence,
+      PlaybackMode.repeatAll,
+      PlaybackMode.repeatOne,
+      PlaybackMode.shuffle,
+    ];
+    final current = _mode.isShuffle ? PlaybackMode.shuffle : _mode;
+    await _setPlaybackModeCommand(
+      values[(values.indexOf(current) + 1) % values.length],
+    );
+  }
+
+  Future<void> setSystemLoopMode(SystemMediaLoopMode mode) =>
+      _runSelectionCommand(
+        () => _setPlaybackModeCommand(
+          _mode.isShuffle
+              ? switch (mode) {
+                  SystemMediaLoopMode.none => PlaybackMode.shuffleOnce,
+                  SystemMediaLoopMode.track => PlaybackMode.shuffleRepeatOne,
+                  SystemMediaLoopMode.playlist => PlaybackMode.shuffle,
+                }
+              : switch (mode) {
+                  SystemMediaLoopMode.none => PlaybackMode.sequence,
+                  SystemMediaLoopMode.track => PlaybackMode.repeatOne,
+                  SystemMediaLoopMode.playlist => PlaybackMode.repeatAll,
+                },
+        ),
+      );
+
+  Future<void> setSystemShuffle(bool enabled) => _runSelectionCommand(
+    () => _setPlaybackModeCommand(
+      enabled
+          ? switch (_mode.loopMode) {
+              SystemMediaLoopMode.none => PlaybackMode.shuffleOnce,
+              SystemMediaLoopMode.track => PlaybackMode.shuffleRepeatOne,
+              SystemMediaLoopMode.playlist => PlaybackMode.shuffle,
+            }
+          : switch (_mode.loopMode) {
+              SystemMediaLoopMode.none => PlaybackMode.sequence,
+              SystemMediaLoopMode.track => PlaybackMode.repeatOne,
+              SystemMediaLoopMode.playlist => PlaybackMode.repeatAll,
+            },
+    ),
+  );
+
+  Future<void> _setPlaybackModeCommand(PlaybackMode target) async {
+    if (target != _mode) {
+      await _invalidateSuccessor(queueChanged: true);
+      final preserveShuffle = _mode.isShuffle && target.isShuffle;
+      _mode = target;
+      if (!preserveShuffle) {
+        _resetShuffle();
+        if (currentTrack != null) _rememberShuffle(currentTrack!.id);
+      }
+    }
     try {
       if (_lifecycle.canPersist) {
         await _preferences?.setPlaybackMode(_mode.name);
@@ -2517,9 +2591,10 @@ class PlaybackCoordinator extends ChangeNotifier {
       selectPlaybackSuccessor(
         queueIds: _queue.map((track) => track.id).toList(),
         currentIndex: _queueIndex,
-        repeatOne: _mode == PlaybackMode.repeatOne,
-        repeatAll: _mode == PlaybackMode.repeatAll,
-        shuffle: _mode == PlaybackMode.shuffle,
+        repeatOne: _mode.repeatsOne,
+        repeatAll: _mode.repeatsAll,
+        shuffle: _mode.isShuffle,
+        shuffleRepeats: _mode.repeatsAll,
         autoAdvance: autoAdvance,
         nextUp: _nextUp,
         shuffleHistory: _shuffleHistory,
@@ -3060,6 +3135,7 @@ class PlaybackCoordinator extends ChangeNotifier {
   Future<void> _publishMediaStateCommand() async {
     if (!_lifecycle.isActive || _disposed || _retirementAdmission) return;
     try {
+      await _publishMediaSettings();
       await _mediaSession.updatePlaybackState(
         _state.copyWith(playbackRate: _playbackRate),
         canGoNext: canGoNext,
@@ -3067,6 +3143,27 @@ class PlaybackCoordinator extends ChangeNotifier {
       );
     } catch (error) {
       debugPrint('系统媒体状态更新失败：$error');
+    }
+  }
+
+  Future<void> _publishMediaSettings({bool strict = false}) async {
+    if (_disposed || _retirementAdmission) return;
+    final session = _mediaSession;
+    if (session is! SystemMediaSettingsPublisher) return;
+    try {
+      await (session as SystemMediaSettingsPublisher).updatePlaybackSettings(
+        SystemMediaPlaybackSettings(
+          volume: _muted ? 0 : _volume,
+          loopMode: _mode.loopMode,
+          shuffle: _mode.isShuffle,
+          canSetVolume: true,
+          canSetLoopMode: true,
+          canSetShuffle: true,
+        ),
+      );
+    } catch (error) {
+      if (strict) rethrow;
+      debugPrint('系统媒体播放设置更新失败：${error.runtimeType}');
     }
   }
 

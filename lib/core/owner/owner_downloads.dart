@@ -5,16 +5,27 @@ import '../../features/offline/data/offline_owner_endpoint.dart';
 import '../../features/offline/domain/offline_download.dart';
 import '../../features/offline/domain/offline_media_store.dart';
 import '../../features/offline/domain/offline_owner_protocol.dart';
+import '../../features/offline/domain/offline_content_verification.dart';
+import '../../features/library/domain/media_content_verification.dart';
+import '../../features/library/domain/music_track.dart';
 import '../../features/playback/domain/playback_source.dart';
 import 'owner_model_codec.dart';
 import 'owner_rpc.dart';
 import 'owner_wire.dart';
 
-final class NativeOfflineOwnerConnection implements OfflineOwnerConnection {
+final class NativeOfflineOwnerConnection
+    implements OfflineOwnerConnection, OfflineContentReader {
   NativeOfflineOwnerConnection(this._rpc) {
     _subscription = _rpc.events.listen(
       (event) {
         if (_detached) return;
+        if (const {
+          'disconnected',
+          'closed',
+          'unavailable',
+        }.contains(event.kind)) {
+          _contentConnectionRevision++;
+        }
         if (event.kind == 'downloads' ||
             event.kind == 'account' ||
             event.kind == 'connected') {
@@ -31,6 +42,7 @@ final class NativeOfflineOwnerConnection implements OfflineOwnerConnection {
   final _invalidations = StreamController<void>.broadcast();
   late final StreamSubscription<OwnerRpcEvent> _subscription;
   bool _detached = false;
+  int _contentConnectionRevision = 0;
   @override
   Stream<void> get invalidations => _invalidations.stream;
   void _check() {
@@ -69,6 +81,65 @@ final class NativeOfflineOwnerConnection implements OfflineOwnerConnection {
   }
 
   @override
+  Future<OfflineContentObservation> verifyOfflineContent(
+    MusicTrack selectedTarget, {
+    required MediaContentFingerprint expected,
+    bool Function()? isCancelled,
+  }) async {
+    _check();
+    final rpc = _rpc;
+    if (rpc is OwnerRpcReady) await (rpc as OwnerRpcReady).ensureConnected();
+    _check();
+    final boot = rpc.bootId;
+    final revision = _contentConnectionRevision;
+    bool cancelled() =>
+        _detached ||
+        rpc.isClosed ||
+        rpc.bootId != boot ||
+        revision != _contentConnectionRevision ||
+        (isCancelled?.call() ?? false);
+    if (cancelled()) {
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.cancelled,
+      );
+    }
+    final result = await rpc.call('downloads.verifyMedia', {
+      'track': OwnerModelCodec.track(selectedTarget),
+      'expected': expected.toJson(),
+    }, isCancelled: cancelled);
+    if (cancelled()) {
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.cancelled,
+      );
+    }
+    if (result.containsKey('failure')) {
+      OwnerModelCodec.fields(result, {'failure'});
+      final failure = MediaContentVerificationFailure.values
+          .where((item) => item.name == result['failure'])
+          .firstOrNull;
+      if (failure == null) throw const OwnerProtocolException();
+      throw MediaContentVerificationException(failure);
+    }
+    OwnerModelCodec.fields(result, {'observation'});
+    final observation = OfflineContentObservation.fromJson(
+      result['observation'],
+    );
+    if (observation.trackId != selectedTarget.id ||
+        observation.fingerprint != expected) {
+      throw const OwnerProtocolException();
+    }
+    return OfflineContentObservation(
+      trackId: observation.trackId,
+      fingerprint: observation.fingerprint,
+      sourceScope: {
+        ...observation.sourceScope,
+        'ownerBootId': boot,
+        'ownerConnectionRevision': revision.toString(),
+      },
+    );
+  }
+
+  @override
   Future<void> detach() async {
     if (_detached) return;
     _detached = true;
@@ -94,6 +165,7 @@ final class OwnerDownloadsHandler implements OwnerRpcHandler {
     'downloads.page',
     'downloads.release',
     'downloads.execute',
+    'downloads.verifyMedia',
   }.contains(operation);
   OfflineOwnerConnection _connection(String id) =>
       _connections.putIfAbsent(id, () {
@@ -134,6 +206,24 @@ final class OwnerDownloadsHandler implements OwnerRpcHandler {
           OwnerModelCodec.text(payload, 'snapshotId', maxLength: 128),
         );
         return {};
+      case 'downloads.verifyMedia':
+        OwnerModelCodec.fields(payload, {'track', 'expected'});
+        if (connection is! OfflineContentReader) {
+          throw const OwnerUnavailableException();
+        }
+        final target = OwnerModelCodec.readTrack(payload['track']);
+        final expected = MediaContentFingerprint.fromJson(payload['expected']);
+        try {
+          final observation = await (connection as OfflineContentReader)
+              .verifyOfflineContent(
+                target,
+                expected: expected,
+                isCancelled: context.isCancelled,
+              );
+          return {'observation': observation.toJson()};
+        } on MediaContentVerificationException catch (error) {
+          return {'failure': error.failure.name};
+        }
       case 'downloads.execute':
         final decoded = _DownloadCodec.readCommand(payload);
         final canonical = jsonEncode(_DownloadCodec.command(decoded));

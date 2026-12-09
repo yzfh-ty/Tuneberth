@@ -3,6 +3,9 @@ import 'dart:async';
 import '../domain/offline_download.dart';
 import '../domain/offline_downloads.dart';
 import '../domain/offline_owner_protocol.dart';
+import '../domain/offline_content_verification.dart';
+import '../../library/domain/media_content_verification.dart';
+import '../../library/domain/music_track.dart';
 
 /// Download-side boundary reusable by an in-process connection or a native RPC
 /// adapter. The host still owns authentication, execution permits and shutdown.
@@ -55,7 +58,8 @@ final class OfflineOwnerEndpoint {
   }
 }
 
-final class _LocalConnection implements OfflineOwnerConnection {
+final class _LocalConnection
+    implements OfflineOwnerConnection, OfflineContentReader {
   _LocalConnection(this.owner, this.id);
 
   final OfflineOwnerEndpoint owner;
@@ -63,6 +67,7 @@ final class _LocalConnection implements OfflineOwnerConnection {
   final _events = StreamController<void>.broadcast();
   final _snapshots = <String, _FrozenSnapshot>{};
   final Map<String, _CommandRecord> _receipts = {};
+  final _contentReads = <Future<void>>{};
   var _snapshotId = 0;
   var _pendingCommands = 0;
   bool _detached = false;
@@ -174,6 +179,55 @@ final class _LocalConnection implements OfflineOwnerConnection {
   @override
   Future<void> releaseSnapshot(String snapshotId) async {
     _snapshots.remove(snapshotId);
+  }
+
+  @override
+  Future<OfflineContentObservation> verifyOfflineContent(
+    MusicTrack selectedTarget, {
+    required MediaContentFingerprint expected,
+    bool Function()? isCancelled,
+  }) async {
+    _check();
+    final source = owner._downloads;
+    if (source is! OfflineContentReader) {
+      throw const MediaContentVerificationException(
+        MediaContentVerificationFailure.unavailable,
+      );
+    }
+    final settled = Completer<void>();
+    _contentReads.add(settled.future);
+    bool cancelled() =>
+        _detached || owner._closed || (isCancelled?.call() ?? false);
+    try {
+      if (cancelled()) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.cancelled,
+        );
+      }
+      final observation = await (source as OfflineContentReader)
+          .verifyOfflineContent(
+            selectedTarget,
+            expected: expected,
+            isCancelled: cancelled,
+          );
+      _check();
+      if (cancelled()) {
+        throw const MediaContentVerificationException(
+          MediaContentVerificationFailure.cancelled,
+        );
+      }
+      return OfflineContentObservation(
+        trackId: observation.trackId,
+        fingerprint: observation.fingerprint,
+        sourceScope: {
+          ...observation.sourceScope,
+          'endpointConnection': id.toString(),
+        },
+      );
+    } finally {
+      _contentReads.remove(settled.future);
+      settled.complete();
+    }
   }
 
   @override
@@ -309,6 +363,7 @@ final class _LocalConnection implements OfflineOwnerConnection {
     owner._connections.remove(this);
     _snapshots.clear();
     _receipts.clear();
+    await Future.wait(_contentReads.toList());
     await _events.close();
   }
 }

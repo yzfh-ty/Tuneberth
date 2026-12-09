@@ -10,10 +10,13 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../../library/data/local_content_hasher.dart';
+import '../../library/data/local_media_content_verifier.dart';
+import '../../library/domain/media_content_verification.dart';
 import '../../library/domain/music_track.dart';
 import '../../playback/domain/playback_source.dart';
 import '../domain/offline_download.dart';
 import '../domain/offline_downloads.dart';
+import '../domain/offline_content_verification.dart';
 import '../domain/offline_promotion.dart';
 import '../domain/offline_schedule_outbox.dart';
 import 'offline_directory_lease.dart';
@@ -22,6 +25,7 @@ import 'offline_media_store.dart';
 
 part 'offline_download_media_store.dart';
 part 'android_offline_media_migration.dart';
+part 'offline_download_content_verification.dart';
 
 /// Serial, bounded-memory downloads into an application-owned directory.
 ///
@@ -29,7 +33,10 @@ part 'android_offline_media_migration.dart';
 /// copies belong to this device and remain explicitly accessible after logout;
 /// a cloud queue can reuse them only for the same verified account and version.
 class OfflineDownloadManager extends ChangeNotifier
-    implements OfflineDownloads, OfflineScheduleStore {
+    implements
+        OfflineDownloads,
+        OfflineScheduleStore,
+        OfflineContentVerificationSource {
   OfflineDownloadManager({
     required this._directory,
     required this._resolveSource,
@@ -91,6 +98,7 @@ class OfflineDownloadManager extends ChangeNotifier
   _ForegroundExecutionRequest? _foregroundResumeRequest;
   Future<void>? _maintenanceDrain;
   final _sourceResolutions = <Future<void>>{};
+  final _offlineReadOwners = Set<MediaContentVerifier>.identity();
   bool _executionPermitted;
   bool _mediaMigrationBlocked = false;
   int _mediaMigrationReservedBytes = 0;
@@ -167,7 +175,10 @@ class OfflineDownloadManager extends ChangeNotifier
   }
 
   Future<T> _serializeStorage<T>(Future<T> Function() action) {
-    final operation = _storageOperations.then((_) => action());
+    final operation = _storageOperations.then((_) async {
+      await _closeOfflineReadOwners();
+      return action();
+    });
     _storageOperations = operation.then<void>((_) {}, onError: (Object _) {});
     return operation;
   }
@@ -466,6 +477,20 @@ class OfflineDownloadManager extends ChangeNotifier
     final entry = _entries[_identity(track, account)];
     return entry == null ? null : _publicEntry(entry);
   }
+
+  @override
+  bool canVerifyOfflineTarget(MusicTrack target) =>
+      !_closed &&
+      !_mediaMigrationBlocked &&
+      isCompletedOfflineTarget(target, entryFor(target)) &&
+      !_pendingCompleteIds.contains(target.id.replaceFirst('offline:', ''));
+
+  @override
+  Future<OfflineContentObservation> verifyOfflineContent(
+    MusicTrack selectedTarget, {
+    required MediaContentFingerprint expected,
+    bool Function()? isCancelled,
+  }) => _verifyOfflineContent(selectedTarget, expected, isCancelled);
 
   Future<void> initialize() {
     _checkOpen();
@@ -3755,7 +3780,7 @@ class OfflineDownloadManager extends ChangeNotifier
         onError: (Object error, StackTrace stackTrace) {
           // Retain the directory lease if a native owner could not drain. A
           // later close joins that same owner's cleanup retry.
-          if (_lockHeld && mediaStores != null) _closing = null;
+          if (_lockHeld) _closing = null;
           completion.completeError(error, stackTrace);
         },
       ),
@@ -3802,6 +3827,7 @@ class OfflineDownloadManager extends ChangeNotifier
       await _pauseOperations;
       if (_lockHeld) await _persist();
     } finally {
+      await _closeOfflineReadOwners();
       await mediaStores?.close();
       await _releaseDirectoryLock();
       super.dispose();

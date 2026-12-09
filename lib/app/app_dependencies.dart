@@ -29,6 +29,7 @@ import '../features/library/data/local_media_content_verifier.dart';
 import '../features/library/data/android_saf_media_content_verifier.dart';
 import '../features/library/data/cloud_media_content_verifier.dart';
 import '../features/library/data/media_relink_content_verifier.dart';
+import '../features/library/data/offline_media_content_verifier.dart';
 import '../features/library/data/media_relink_service.dart';
 import '../features/library/data/tuneberth_library_repository.dart';
 import '../features/library/domain/local_folder_relocation.dart';
@@ -39,6 +40,7 @@ import '../features/offline/data/offline_download_manager.dart';
 import '../features/offline/data/offline_directory_coordinator.dart';
 import '../features/offline/data/android_saf_offline_store_picker.dart';
 import '../features/offline/domain/offline_downloads.dart';
+import '../features/offline/domain/offline_content_verification.dart';
 import '../features/offline/presentation/android_offline_directory_controller.dart';
 import '../features/offline/presentation/offline_directory_controller.dart';
 import '../features/playback/data/audio_focus_playback_engine.dart';
@@ -141,6 +143,14 @@ class AppDependencies {
               ? null
               : AndroidSafMediaContentVerifier(library: safLibrary!),
           cloud: CloudMediaContentVerifier(gateway: _gatewayCommands),
+          offline: OfflineMediaContentVerifier(
+            source: () {
+              final downloads = _rawDownloads;
+              return downloads is OfflineContentVerificationSource
+                  ? downloads as OfflineContentVerificationSource
+                  : null;
+            },
+          ),
           requireAdmission: _requireInteractiveActive,
         );
     mediaRelinkService = database == null

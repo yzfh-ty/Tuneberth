@@ -82,7 +82,10 @@ final class SystemMediaSessionHost {
 /// A graph-local view of the process session. Disposal revokes and drains this
 /// generation, leaving the underlying AudioService handler available to reuse.
 final class SystemMediaSessionLease
-    implements SystemMediaSession, SystemMediaDiagnostics {
+    implements
+        SystemMediaSession,
+        SystemMediaDiagnostics,
+        SystemMediaSettingsPublisher {
   SystemMediaSessionLease._(this._host, this.generation) {
     final diagnostics = _diagnostics;
     if (diagnostics != null) {
@@ -165,15 +168,41 @@ final class SystemMediaSessionLease
                       controls,
                       () => controls.setPlaybackRate!(rate),
                     ),
+              setVolume: controls.setVolume == null
+                  ? null
+                  : (volume) => _control(
+                      controls,
+                      () => controls.setVolume!(volume),
+                      requireActive: true,
+                    ),
+              setLoopMode: controls.setLoopMode == null
+                  ? null
+                  : (mode) => _control(
+                      controls,
+                      () => controls.setLoopMode!(mode),
+                      requireActive: true,
+                    ),
+              setShuffle: controls.setShuffle == null
+                  ? null
+                  : (enabled) => _control(
+                      controls,
+                      () => controls.setShuffle!(enabled),
+                      requireActive: true,
+                    ),
             ),
     );
   }
 
   Future<void> _control(
     SystemMediaControls controls,
-    Future<void> Function() action,
-  ) {
-    if (!_accepting || !identical(_controls, controls)) return Future.value();
+    Future<void> Function() action, {
+    bool requireActive = false,
+  }) {
+    if (!_accepting || !identical(_controls, controls)) {
+      return requireActive
+          ? Future.error(StateError('系统媒体设置权限已撤销'))
+          : Future.value();
+    }
     final settled = Completer<void>();
     // Register before action can synchronously reenter dispose or publication.
     _controlsInFlight.add(settled.future);
@@ -217,6 +246,16 @@ final class SystemMediaSessionLease
       canGoPrevious: canGoPrevious,
     ),
   );
+
+  @override
+  Future<void> updatePlaybackSettings(SystemMediaPlaybackSettings settings) =>
+      _publish(() async {
+        final session = _host._session;
+        if (session is SystemMediaSettingsPublisher) {
+          await (session as SystemMediaSettingsPublisher)
+              .updatePlaybackSettings(settings);
+        }
+      });
 
   static const _closedHealth = SystemMediaHealth(
     status: SystemMediaStatus.closed,
@@ -318,6 +357,14 @@ final class SystemMediaSessionLease
     }
 
     await clear(() => _host._session.bindControls(_silentControls));
+    await clear(() async {
+      final session = _host._session;
+      if (session is SystemMediaSettingsPublisher) {
+        await (session as SystemMediaSettingsPublisher).updatePlaybackSettings(
+          SystemMediaPlaybackSettings.inactive,
+        );
+      }
+    });
     await clear(() => _host._session.updateMetadata(null));
     await clear(() => _host._session.updateQueueMetadata(const [], -1));
     await clear(

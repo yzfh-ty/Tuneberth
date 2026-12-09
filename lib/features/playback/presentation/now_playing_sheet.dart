@@ -663,7 +663,9 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
       PlaybackMode.sequence => Icons.arrow_right_alt_rounded,
       PlaybackMode.repeatAll => Icons.repeat_rounded,
       PlaybackMode.repeatOne => Icons.repeat_one_rounded,
-      PlaybackMode.shuffle => Icons.shuffle_rounded,
+      PlaybackMode.shuffle ||
+      PlaybackMode.shuffleOnce ||
+      PlaybackMode.shuffleRepeatOne => Icons.shuffle_rounded,
     };
   }
 }

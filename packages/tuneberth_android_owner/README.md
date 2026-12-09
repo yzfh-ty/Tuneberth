@@ -144,6 +144,16 @@ account at the same generation. The native maintenance-open acknowledgement
 opens admission independently of profile restoration; it never authorizes a
 cloud transfer or restores a paused/cancelled intent.
 
+`downloads.verifyMedia` is a separate read-only proof request with exactly
+`{track,expected}`. It accepts only a currently confirmed completed independent
+offline entry and reads the complete expected bytes and SHA-1 through the actual
+manager/store. The observation is bound to the current connection, locator and
+store/grant scope; a relink recheck makes another complete read. Unknown account
+scope does not prevent device-local verification. This request does not enter
+the download mutation ledger or create a portable media permission. Detach and
+graph retirement withdraw and drain the accepted reader before closing its
+storage owner.
+
 ## Device offline storage
 
 The shared UI connection also exposes a typed `OwnerStorageClient`. Device

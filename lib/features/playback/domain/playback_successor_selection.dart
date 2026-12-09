@@ -40,6 +40,7 @@ PlaybackSuccessorSelection? selectPlaybackSuccessor({
   required bool repeatOne,
   required bool repeatAll,
   required bool shuffle,
+  bool shuffleRepeats = true,
   required bool autoAdvance,
   required List<String> nextUp,
   required List<String> shuffleHistory,
@@ -68,10 +69,12 @@ PlaybackSuccessorSelection? selectPlaybackSuccessor({
   }
   if (shuffle) {
     if (queueIds.length == 1) {
-      return PlaybackSuccessorSelection(
-        index: 0,
-        reason: SuccessorSelectionReason.shuffleRemaining,
-      );
+      return !shuffleRepeats
+          ? null
+          : PlaybackSuccessorSelection(
+              index: 0,
+              reason: SuccessorSelectionReason.shuffleRemaining,
+            );
     }
     for (
       var cursor = shuffleCursor + 1;
@@ -94,6 +97,7 @@ PlaybackSuccessorSelection? selectPlaybackSuccessor({
         .toSet()
         .toList();
     if (candidates.isEmpty) {
+      if (!shuffleRepeats) return null;
       candidates = known.where((id) => id != currentId).toList();
     }
     if (candidates.isEmpty) {

@@ -66,6 +66,12 @@ abstract interface class OfflineMediaStore {
   Future<void> close();
 }
 
+/// The effective grant can change while the retained media descriptor remains
+/// stable. Fresh observations bind both sides of an actual body read to it.
+abstract interface class OfflineMediaStoreContentScope {
+  Map<String, String> get contentVerificationScope;
+}
+
 /// Resolve retained references against their original store, independently of
 /// the active destination for new publications. A returned store owns all of
 /// its native calls; a failing factory must retain its own rollback resources.

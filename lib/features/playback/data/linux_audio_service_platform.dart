@@ -7,11 +7,14 @@ import 'package:audio_service_platform_interface/audio_service_platform_interfac
 import 'package:crypto/crypto.dart';
 import 'package:dbus/dbus.dart';
 
+import '../domain/system_media_session.dart';
+
 /// Small MPRIS bridge that fixes upstream Stop/relative Seek and owns its bus.
 ///
 /// Register before AudioService.init and close after the audio handler is done.
-/// Queue browsing, OpenUri, volume, and loop changes are unsupported.
-final class LinuxAudioServicePlatform extends AudioServicePlatform {
+/// Queue browsing and OpenUri remain unsupported.
+final class LinuxAudioServicePlatform extends AudioServicePlatform
+    implements SystemMediaSettingsPublisher, SystemMediaSettingsControlHost {
   LinuxAudioServicePlatform({
     DBusClient Function()? clientFactory,
     DateTime Function()? clock,
@@ -26,6 +29,7 @@ final class LinuxAudioServicePlatform extends AudioServicePlatform {
   LinuxMprisPlayer? _player;
   String? _busName;
   AudioHandlerCallbacks? _callbacks;
+  SystemMediaControls? _settingsControls;
   bool _registeredObject = false;
   bool _closed = false;
   bool _closingRequested = false;
@@ -58,6 +62,8 @@ final class LinuxAudioServicePlatform extends AudioServicePlatform {
         identity: request.config.androidNotificationChannelName,
         clock: _clock,
         callbacks: () => _closed || !_configured ? null : _callbacks,
+        settingsControls: () =>
+            _closed || !_configured ? null : _settingsControls,
         onError: _reportError,
       );
       _client = client;
@@ -97,8 +103,17 @@ final class LinuxAudioServicePlatform extends AudioServicePlatform {
   }
 
   @override
+  void bindPlaybackSettingsControls(SystemMediaControls controls) {
+    if (!_closed) _settingsControls = controls;
+  }
+
+  @override
   Future<void> setState(SetStateRequest request) =>
       _update((player) => player.updateState(request.state));
+
+  @override
+  Future<void> updatePlaybackSettings(SystemMediaPlaybackSettings settings) =>
+      _update((player) => player.updateSettings(settings));
 
   @override
   Future<void> setMediaItem(SetMediaItemRequest request) =>
@@ -170,6 +185,7 @@ final class LinuxAudioServicePlatform extends AudioServicePlatform {
     _closed = true;
     _closingRequested = true;
     _callbacks = null;
+    _settingsControls = null;
     _player?.retire();
     // DBusClient cannot cancel an in-flight connect. Retain ownership until
     // it settles; a late registration/name acquisition must still be released.
@@ -238,11 +254,24 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
     required super.identity,
     required this._clock,
     required this._callbacks,
+    SystemMediaControls? Function()? settingsControls,
     this._onError,
-  }) : super(path: DBusObjectPath('/org/mpris/MediaPlayer2'));
+  }) : _settingsControls = settingsControls ?? (() => null),
+       super(path: DBusObjectPath('/org/mpris/MediaPlayer2'));
 
   final DateTime Function() _clock;
   final AudioHandlerCallbacks? Function() _callbacks;
+  final SystemMediaControls? Function() _settingsControls;
+  AudioHandlerCallbacks? get _activeCallbacks {
+    final callbacks = _retired ? null : _callbacks();
+    if (callbacks is SystemMediaControlAvailability &&
+        !(callbacks as SystemMediaControlAvailability)
+            .systemMediaControlsAvailable) {
+      return null;
+    }
+    return callbacks;
+  }
+
   final void Function(Object, StackTrace)? _onError;
   Future<void> _signals = Future.value();
   List<_SignalPublication>? _publicationBatch;
@@ -250,11 +279,13 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
   Set<MediaActionMessage> _actions = {};
   bool _playing = false;
   bool _advancing = false;
+  bool _seekReady = false;
   double _speed = 1;
   DateTime? _updateTime;
   Duration _updatePosition = Duration.zero;
   Duration? _duration;
   String? _trackPath;
+  SystemMediaPlaybackSettings _settings = SystemMediaPlaybackSettings.inactive;
 
   String? get trackPath => _trackPath;
 
@@ -323,6 +354,7 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
   void retire() {
     _retired = true;
     _actions = {};
+    _seekReady = false;
   }
 
   Future<void> drainSignals() => _signals;
@@ -356,6 +388,9 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
     _advancing =
         state.playing &&
         state.processingState == AudioProcessingStateMessage.ready;
+    _seekReady =
+        state.processingState == AudioProcessingStateMessage.ready ||
+        state.processingState == AudioProcessingStateMessage.completed;
     final stopped =
         state.processingState == AudioProcessingStateMessage.idle ||
         state.processingState == AudioProcessingStateMessage.completed ||
@@ -368,12 +403,36 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
     _emitCapabilities();
   });
 
+  Future<void> updateSettings(SystemMediaPlaybackSettings settings) {
+    if (!settings.volume.isFinite ||
+        settings.volume < 0 ||
+        settings.volume > 1) {
+      return Future.error(ArgumentError.value(settings.volume, 'volume'));
+    }
+    return _publish(() {
+      _settings = settings;
+      emitPropertiesChanged(
+        'org.mpris.MediaPlayer2.Player',
+        changedProperties: {
+          'Volume': getVolume(),
+          'LoopStatus': getLoopStatus(),
+          'Shuffle': getShuffle(),
+        },
+      );
+    });
+  }
+
   Future<void> updateMediaItem(MediaItemMessage item) => _publish(() {
     final path =
         '/org/mpris/MediaPlayer2/track/t${sha256.convert(utf8.encode(item.id))}';
     if (path != _trackPath) {
       _updatePosition = Duration.zero;
       _updateTime = _clock();
+      // New metadata arrives before source load finishes. None of the old
+      // track's controls or readiness can authorize a seek into the new one.
+      _actions = {};
+      _seekReady = false;
+      _advancing = false;
     }
     _trackPath = path;
     _duration = item.duration;
@@ -385,6 +444,7 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
     _playing = false;
     _advancing = false;
     _actions = {};
+    _seekReady = false;
     _updatePosition = Duration.zero;
     _updateTime = null;
     _duration = null;
@@ -396,7 +456,7 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
 
   bool _has(MediaActionMessage action) =>
       !_retired &&
-      _callbacks() != null &&
+      _activeCallbacks != null &&
       _trackPath != null &&
       _actions.contains(action);
 
@@ -422,6 +482,99 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
 
   @override
   DBusDouble getRate() => DBusDouble(_speed);
+
+  @override
+  DBusDouble getVolume() => DBusDouble(_settings.volume);
+
+  @override
+  DBusString getLoopStatus() => DBusString(switch (_settings.loopMode) {
+    SystemMediaLoopMode.none => 'None',
+    SystemMediaLoopMode.track => 'Track',
+    SystemMediaLoopMode.playlist => 'Playlist',
+  });
+
+  DBusBoolean getShuffle() => DBusBoolean(_settings.shuffle);
+
+  @override
+  List<DBusIntrospectInterface> introspect() => [
+    for (final interface in super.introspect())
+      if (interface.name == 'org.mpris.MediaPlayer2.Player')
+        DBusIntrospectInterface(
+          interface.name,
+          methods: interface.methods,
+          signals: interface.signals,
+          annotations: interface.annotations,
+          properties: [
+            ...interface.properties,
+            DBusIntrospectProperty(
+              'Shuffle',
+              DBusSignature('b'),
+              access: DBusPropertyAccess.readwrite,
+            ),
+          ],
+        )
+      else
+        interface,
+  ];
+
+  @override
+  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall methodCall) async {
+    if (methodCall.interface == 'org.mpris.MediaPlayer2.Player' &&
+        methodCall.name == 'SetPosition') {
+      if (methodCall.signature != DBusSignature('ox')) {
+        return DBusMethodErrorResponse.invalidArgs();
+      }
+      // DBusObjectPath.toString() is a diagnostic wrapper, not the wire path.
+      // Upstream passes that wrapper and silently fails the current-track test.
+      try {
+        return await doSetPosition(
+          methodCall.values[0].asObjectPath().value,
+          methodCall.values[1].asInt64(),
+        );
+      } catch (_) {
+        return DBusMethodErrorResponse.failed();
+      }
+    }
+    return super.handleMethodCall(methodCall);
+  }
+
+  @override
+  Future<DBusMethodResponse> getProperty(String interface, String name) async {
+    if (interface == 'org.mpris.MediaPlayer2.Player' && name == 'Shuffle') {
+      return DBusMethodSuccessResponse([DBusVariant(getShuffle())]);
+    }
+    return super.getProperty(interface, name);
+  }
+
+  @override
+  Future<DBusMethodResponse> setProperty(
+    String interface,
+    String name,
+    DBusValue value,
+  ) async {
+    if (interface == 'org.mpris.MediaPlayer2.Player' && name == 'Shuffle') {
+      if (value.signature != DBusSignature('b')) {
+        return DBusMethodErrorResponse.invalidArgs();
+      }
+      return setShuffle(value.asBoolean());
+    }
+    return super.setProperty(interface, name, value);
+  }
+
+  @override
+  Future<DBusMethodResponse> getAllProperties(String interface) async {
+    final response = await super.getAllProperties(interface);
+    if (interface != 'org.mpris.MediaPlayer2.Player' ||
+        response is! DBusMethodSuccessResponse) {
+      return response;
+    }
+    return DBusMethodSuccessResponse([
+      DBusDict.stringVariant({
+        ...response.values.single.asStringVariantDict(),
+        'Shuffle': getShuffle(),
+      }),
+    ]);
+  }
 
   @override
   DBusDouble getMinimumRate() => DBusDouble(
@@ -452,15 +605,16 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
   );
 
   @override
-  DBusBoolean getCanSeek() => DBusBoolean(_has(MediaActionMessage.seek));
+  DBusBoolean getCanSeek() =>
+      DBusBoolean(_seekReady && _has(MediaActionMessage.seek));
 
   @override
-  DBusBoolean getCanControl() => DBusBoolean(!_retired && _callbacks() != null);
+  DBusBoolean getCanControl() => DBusBoolean(_activeCallbacks != null);
 
   Future<DBusMethodResponse> _control(
     Future<void> Function(AudioHandlerCallbacks callbacks) action,
   ) async {
-    final callbacks = _retired ? null : _callbacks();
+    final callbacks = _activeCallbacks;
     if (callbacks != null) await action(callbacks);
     return DBusMethodSuccessResponse();
   }
@@ -499,7 +653,7 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
     if (!getCanSeek().value) return DBusMethodSuccessResponse();
     final clamped = _clamp(target);
     final track = _trackPath;
-    await _callbacks()!.seek(SeekRequest(position: clamped));
+    await _activeCallbacks!.seek(SeekRequest(position: clamped));
     if (_retired || track != _trackPath) return DBusMethodSuccessResponse();
     _updatePosition = clamped;
     _updateTime = _clock();
@@ -532,12 +686,66 @@ final class LinuxMprisPlayer extends OrgMprisMediaPlayer2 {
       DBusMethodErrorResponse.notSupported();
 
   @override
-  Future<DBusMethodResponse> setVolume(double value) async =>
-      DBusMethodErrorResponse.notSupported();
+  Future<DBusMethodResponse> setVolume(double value) async {
+    if (!value.isFinite) {
+      return DBusMethodErrorResponse.invalidArgs();
+    }
+    final controls = _retired ? null : _settingsControls();
+    final setVolume = controls?.setVolume;
+    if (_activeCallbacks == null ||
+        setVolume == null ||
+        !_settings.canSetVolume) {
+      return DBusMethodErrorResponse.notSupported();
+    }
+    try {
+      await setVolume(value.clamp(0.0, 1.0));
+      return DBusMethodSuccessResponse();
+    } catch (_) {
+      return DBusMethodErrorResponse.failed();
+    }
+  }
 
   @override
-  Future<DBusMethodResponse> setLoopStatus(String value) async =>
-      DBusMethodErrorResponse.notSupported();
+  Future<DBusMethodResponse> setLoopStatus(String value) async {
+    final repeat = switch (value) {
+      'None' => AudioServiceRepeatModeMessage.none,
+      'Track' => AudioServiceRepeatModeMessage.one,
+      'Playlist' => AudioServiceRepeatModeMessage.all,
+      _ => null,
+    };
+    if (repeat == null) return DBusMethodErrorResponse.invalidArgs();
+    final setMode = _retired ? null : _settingsControls()?.setLoopMode;
+    if (_activeCallbacks == null ||
+        setMode == null ||
+        !_settings.canSetLoopMode) {
+      return DBusMethodErrorResponse.notSupported();
+    }
+    try {
+      await setMode(switch (repeat) {
+        AudioServiceRepeatModeMessage.none => SystemMediaLoopMode.none,
+        AudioServiceRepeatModeMessage.one => SystemMediaLoopMode.track,
+        _ => SystemMediaLoopMode.playlist,
+      });
+      return DBusMethodSuccessResponse();
+    } catch (_) {
+      return DBusMethodErrorResponse.failed();
+    }
+  }
+
+  Future<DBusMethodResponse> setShuffle(bool value) async {
+    final setShuffle = _retired ? null : _settingsControls()?.setShuffle;
+    if (_activeCallbacks == null ||
+        setShuffle == null ||
+        !_settings.canSetShuffle) {
+      return DBusMethodErrorResponse.notSupported();
+    }
+    try {
+      await setShuffle(value);
+      return DBusMethodSuccessResponse();
+    } catch (_) {
+      return DBusMethodErrorResponse.failed();
+    }
+  }
 
   @override
   Future<DBusMethodResponse> setRate(double value) async {

@@ -42,6 +42,14 @@ final class MediaRelinkService {
   final Set<_IssuedMediaRelink> _open = {};
   bool _closed = false;
 
+  bool isTargetAvailable(MusicTrack target) {
+    if (_closed) return false;
+    final current = verifier;
+    return current is MediaContentTargetAvailability
+        ? (current as MediaContentTargetAvailability).isTargetAvailable(target)
+        : target.sourceType != MusicSourceType.offline;
+  }
+
   Future<MediaRelinkPreview> prepare(
     MusicTrack missingTrack,
     MusicTrack selectedTarget, {
@@ -160,7 +168,9 @@ final class MediaRelinkService {
       !current.needsRelink &&
       !current.isTemporary &&
       (current.sourceType == MusicSourceType.local ||
-          current.sourceType == MusicSourceType.cloud115) &&
+          current.sourceType == MusicSourceType.cloud115 ||
+          (current.sourceType == MusicSourceType.offline &&
+              current.id.startsWith('offline:'))) &&
       current.sourceType == expected.sourceType &&
       current.sourceId == expected.sourceId &&
       current.filePath == expected.filePath &&

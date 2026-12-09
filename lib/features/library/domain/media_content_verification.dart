@@ -95,6 +95,12 @@ abstract interface class MediaContentVerifier {
   Future<void> close();
 }
 
+/// Index availability is only candidate filtering; it never replaces the
+/// verifier's complete body observation and recheck.
+abstract interface class MediaContentTargetAvailability {
+  bool isTargetAvailable(MusicTrack target);
+}
+
 /// An observation from one verifier, not a portable grant or a database plan.
 /// Only the relink service's private attempt can turn its own observations into
 /// a commit. Source scope must never be imported as current-machine authority.
