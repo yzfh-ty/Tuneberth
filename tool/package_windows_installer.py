@@ -26,18 +26,18 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 APP_ID = "de.tyverse.tuneberth"
 ARCHITECTURES = {0x8664: "x64", 0xAA64: "arm64"}
 SYSTEM_DLLS = {
-    "advapi32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll",
+    "advapi32.dll", "avicap32.dll", "avrt.dll", "bcrypt.dll", "bcryptprimitives.dll",
     "cabinet.dll", "cfgmgr32.dll", "comctl32.dll", "comdlg32.dll", "crypt32.dll",
     "cryptbase.dll", "cryptnet.dll", "d2d1.dll", "d3d9.dll", "d3d11.dll",
-    "d3d12.dll", "d3dcompiler_47.dll", "dcomp.dll", "dnsapi.dll", "dwmapi.dll",
+    "d3d12.dll", "d3dcompiler_47.dll", "dbghelp.dll", "dcomp.dll", "dnsapi.dll", "dwmapi.dll",
     "dwrite.dll", "dxgi.dll", "dxva2.dll", "gdi32.dll", "gdiplus.dll", "hid.dll",
     "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll", "mf.dll",
     "mfcore.dll", "mfplat.dll", "mfreadwrite.dll", "mfuuid.dll", "mpr.dll", "msacm32.dll",
     "msimg32.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "normaliz.dll",
-    "ntdll.dll", "ole32.dll", "oleaut32.dll", "opengl32.dll", "pdh.dll",
+    "ntdll.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll", "opengl32.dll", "pdh.dll",
     "powrprof.dll", "propsys.dll", "psapi.dll", "rpcrt4.dll", "secur32.dll",
     "sensapi.dll", "setupapi.dll", "shell32.dll", "shlwapi.dll", "sspicli.dll",
-    "ucrtbase.dll", "user32.dll", "userenv.dll", "usp10.dll", "uxtheme.dll",
+    "ucrtbase.dll", "uiautomationcore.dll", "user32.dll", "userenv.dll", "usp10.dll", "uxtheme.dll",
     "version.dll", "wer.dll", "winhttp.dll", "wininet.dll", "winmm.dll",
     "winnsi.dll", "winspool.drv", "wintrust.dll", "wldap32.dll", "ws2_32.dll",
     "wtsapi32.dll", "xinput1_4.dll",
@@ -403,11 +403,13 @@ def validate_bundle(bundle: Path) -> tuple[str, str, tuple[int, int, int, int], 
             raise PackagingFailure("The application version changed while it was validated")
         value = json.loads(manifest_bytes.decode("utf-8-sig"))
         version, build = value["version"], str(value["build_number"])
+        has_flutter_version = "flutter_version" in value
+        flutter_version = value.get("flutter_version")
         if value["app_name"].lower() != "tuneberth" or value["package_name"].lower() != "tuneberth":
             raise PackagingFailure("The bundle belongs to another application")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise PackagingFailure("The built application version is invalid") from error
-    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", version) or not re.fullmatch(r"[1-9][0-9]{0,4}", build):
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", version) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,4})", build):
         raise PackagingFailure("The version cannot be safely represented in installer metadata")
     numeric = (*map(int, version.split("-")[0].split(".")), int(build))
     if any(number > 65535 for number in numeric):
@@ -421,6 +423,13 @@ def validate_bundle(bundle: Path) -> tuple[str, str, tuple[int, int, int, int], 
     if fixed != numeric or strings.get("ProductName") != "Tuneberth" or strings.get("InternalName") != "tuneberth" or strings.get("OriginalFilename") != "tuneberth.exe":
         raise PackagingFailure("The runner VERSIONINFO does not match the built application")
     expected_version = version + "+" + build
+    if has_flutter_version:
+        # Flutter --build-name without --build-number keeps no '+' suffix and
+        # maps the runner's numeric build field to zero. Preserve that exact
+        # build identity instead of manufacturing a '+0' suffix.
+        if not isinstance(flutter_version, str) or (flutter_version != expected_version and not (build == "0" and flutter_version == version)):
+            raise PackagingFailure("The Flutter version metadata differs from its version name or build number")
+        expected_version = flutter_version
     if strings.get("FileVersion") != expected_version or strings.get("ProductVersion") != expected_version:
         raise PackagingFailure("The runner and asset version strings differ")
     if aot_elf_architecture(bundle / "data/app.so", windows_product=True, expected_sha256=records['data/app.so']['sha256']) != player.architecture:

@@ -55,6 +55,11 @@ add_subdirectory("runner")
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
+# Android implementations of path_provider/shared_preferences depend on JNI.
+# The Windows implementations do not use Java; avoid making the desktop bundle
+# depend on whichever JDK happens to be installed on the build machine.
+set(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE)
+set(JNI_FOUND FALSE)
 include(flutter/generated_plugins.cmake)
 
 # C++/WinRT in the SMTC plugin needs standard coroutines with current MSVC.
@@ -78,6 +83,17 @@ endif()
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 
+# Ship the compiler's redistributable runtime alongside Release/Profile builds.
+# Windows 10+ supplies the Universal CRT; debug runtimes are not redistributed.
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+include(InstallRequiredSystemLibraries)
+if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+  install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    CONFIGURATIONS Profile;Release
+    COMPONENT Runtime)
+endif()
+
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
@@ -93,6 +109,10 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     COMPONENT Runtime)
 endif()
 
+# Remove the unused Android JNI library left by an earlier incremental build.
+install(CODE "file(REMOVE \"${INSTALL_BUNDLE_LIB_DIR}/dartjni.dll\")"
+  COMPONENT Runtime)
+
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
@@ -107,6 +127,14 @@ install(CODE "
   " COMPONENT Runtime)
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
+
+# Use the same Flutter build version as runner/Runner.rc. Desktop asset bundles
+# do not automatically contain the version.json required by the installer.
+string(REGEX REPLACE "\\+.*$" "" TUNEBERTH_VERSION_NAME "${FLUTTER_VERSION}")
+configure_file("version.json.in" "${CMAKE_CURRENT_BINARY_DIR}/version.json" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/version.json"
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}"
+  COMPONENT Runtime)
 
 # Install the AOT library on non-Debug builds only.
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

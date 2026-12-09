@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:tuneberth/app/app_dependencies.dart';
@@ -497,7 +498,7 @@ void main() {
   test('rescanning the same file preserves labels without caching them as file tags', () async {
     final directory = await Directory.systemTemp.createTemp('metadata-scan-');
     addTearDown(() => directory.delete(recursive: true));
-    final file = await File('${directory.path}/file-title.wav')
+    final file = await File(p.join(directory.path, 'file-title.wav'))
         .writeAsBytes([1, 2, 3]);
     final deps = AppDependencies.createInMemory(
       database: db,

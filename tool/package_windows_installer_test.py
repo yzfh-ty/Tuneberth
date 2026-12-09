@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from package_windows_installer import (
     APP_ID, REPOSITORY, PackagingFailure, PortableExecutable, aot_elf_architecture,
@@ -28,17 +29,19 @@ def version_block(key, value=b"", children=(), kind=1):
     return struct.pack("<HHH", length, len(value) // (2 if kind else 1), kind) + body[6:]
 
 
-def version_resource(*, debug=False, version="0.1.0+1"):
+def version_resource(*, debug=False, version="0.1.0+1", numeric_version=(0, 1, 0, 1)):
     strings = {
         "ProductName": "Tuneberth", "InternalName": "tuneberth",
         "OriginalFilename": "tuneberth.exe", "FileVersion": version, "ProductVersion": version,
     }
     children = [version_block(key, (value + "\0").encode("utf-16-le")) for key, value in strings.items()]
-    fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, 1, 1, 1, 1, 0x3F, int(debug), 0x40004, 1, 0, 0, 0)
+    high = numeric_version[0] << 16 | numeric_version[1]
+    low = numeric_version[2] << 16 | numeric_version[3]
+    fixed = struct.pack("<13I", 0xFEEF04BD, 0x10000, high, low, high, low, 0x3F, int(debug), 0x40004, 1, 0, 0, 0)
     return version_block("VS_VERSION_INFO", fixed, [version_block("StringFileInfo", children=[version_block("040904e4", children=children)])], kind=0)
 
 
-def pe_fixture(path, *, machine=0x8664, dll=False, resource=None, imports=()):
+def pe_fixture(path, *, machine=0x8664, dll=False, resource=None, imports=(), delayed_imports=()):
     """Structurally valid metadata image, deliberately not a runnable program."""
     content = bytearray()
     resource_size = 0
@@ -63,6 +66,17 @@ def pe_fixture(path, *, machine=0x8664, dll=False, resource=None, imports=()):
                              0x1000 + import_start + len(descriptors) + len(names), 0)
             names.extend(library.encode("ascii") + b"\0")
         content.extend(descriptors + names)
+    content = bytearray(aligned(bytes(content)))
+    delayed_start = len(content)
+    if delayed_imports:
+        descriptors = bytearray(32 * (len(delayed_imports) + 1))
+        names = bytearray()
+        for index, library in enumerate(delayed_imports):
+            struct.pack_into("<8I", descriptors, index * 32, 1,
+                             0x1000 + delayed_start + len(descriptors) + len(names),
+                             0, 0, 0, 0, 0, 0)
+            names.extend(library.encode("ascii") + b"\0")
+        content.extend(descriptors + names)
     if not content:
         content.extend(bytes(8))
     padded = (len(content) + 0x1FF) & ~0x1FF
@@ -79,6 +93,9 @@ def pe_fixture(path, *, machine=0x8664, dll=False, resource=None, imports=()):
         struct.pack_into("<II", raw, optional + 112 + 16, 0x1000, resource_size)
     if imports:
         struct.pack_into("<II", raw, optional + 112 + 8, 0x1000 + import_start, len(imports) * 20 + 20)
+    if delayed_imports:
+        struct.pack_into("<II", raw, optional + 112 + 13 * 8,
+                         0x1000 + delayed_start, len(delayed_imports) * 32 + 32)
     section = optional + 240
     raw[section:section + 8] = b".rdata\0\0"
     struct.pack_into("<IIII", raw, section + 8, len(content), 0x1000, padded, 0x200)
@@ -129,7 +146,8 @@ class WindowsPackagingInputsTest(unittest.TestCase):
             path.write_bytes(b"fixture metadata, not a runnable bundle")
         (self.bundle / "data/flutter_assets/version.json").write_text(json.dumps({
             "app_name": "tuneberth", "package_name": "tuneberth", "version": "0.1.0", "build_number": "1",
-        }))
+            "flutter_version": "0.1.0+1",
+        }), encoding="utf-8")
 
     def test_windows_aot_is_elf_and_matches_the_pe_architecture(self):
         architecture, version, numeric, records = validate_bundle(self.bundle)
@@ -171,11 +189,60 @@ class WindowsPackagingInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(PackagingFailure, "version strings"):
             validate_bundle(self.bundle)
         manifest = self.bundle / "data/flutter_assets/version.json"
-        value = json.loads(manifest.read_text())
+        value = json.loads(manifest.read_text(encoding="utf-8"))
         value["version"] = '0.1.0\nOutFile "unexpected.exe"'
-        manifest.write_text(json.dumps(value))
+        manifest.write_text(json.dumps(value), encoding="utf-8")
         with self.assertRaisesRegex(PackagingFailure, "represented"):
             validate_bundle(self.bundle)
+
+    def test_missing_build_version_metadata_is_not_inferred_from_the_runner(self):
+        (self.bundle / "data/flutter_assets/version.json").unlink()
+        with self.assertRaisesRegex(PackagingFailure, "complete player"):
+            validate_bundle(self.bundle)
+
+    def test_flutter_build_name_without_build_number_preserves_its_identity(self):
+        manifest = self.bundle / "data/flutter_assets/version.json"
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        for full_version in ["2.3.4", "2.3.4+0"]:
+            with self.subTest(flutter_version=full_version):
+                value.update(version="2.3.4", build_number="0", flutter_version=full_version)
+                manifest.write_text(json.dumps(value), encoding="utf-8")
+                pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(
+                    version=full_version, numeric_version=(2, 3, 4, 0)))
+                architecture, version, numeric, _ = validate_bundle(self.bundle)
+                self.assertEqual((architecture, version, numeric), ("x64", full_version, (2, 3, 4, 0)))
+
+    def test_flutter_version_metadata_must_match_name_number_and_runner(self):
+        manifest = self.bundle / "data/flutter_assets/version.json"
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        for full_version in ["0.2.0+1", "0.1.0+2", "0.1.0", None]:
+            with self.subTest(flutter_version=full_version):
+                value["flutter_version"] = full_version
+                manifest.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaisesRegex(PackagingFailure, "Flutter version metadata"):
+                    validate_bundle(self.bundle)
+        value.update(build_number="0", flutter_version="0.1.0")
+        manifest.write_text(json.dumps(value), encoding="utf-8")
+        pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(
+            version="0.1.0+0", numeric_version=(0, 1, 0, 0)))
+        with self.assertRaisesRegex(PackagingFailure, "version strings"):
+            validate_bundle(self.bundle)
+
+    def test_legacy_version_metadata_still_requires_the_build_suffix(self):
+        manifest = self.bundle / "data/flutter_assets/version.json"
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        value.pop("flutter_version")
+        manifest.write_text(json.dumps(value), encoding="utf-8")
+        self.assertEqual(validate_bundle(self.bundle)[1], "0.1.0+1")
+        value["build_number"] = "0"
+        manifest.write_text(json.dumps(value), encoding="utf-8")
+        pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(
+            version="0.1.0", numeric_version=(0, 1, 0, 0)))
+        with self.assertRaisesRegex(PackagingFailure, "version strings"):
+            validate_bundle(self.bundle)
+        pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(
+            version="0.1.0+0", numeric_version=(0, 1, 0, 0)))
+        self.assertEqual(validate_bundle(self.bundle)[1], "0.1.0+0")
 
     def test_native_dlls_cannot_mix_architecture(self):
         pe_fixture(self.bundle / "libmpv-2.dll", machine=0xAA64, dll=True)
@@ -191,6 +258,26 @@ class WindowsPackagingInputsTest(unittest.TestCase):
         _, _, _, records = validate_bundle(self.bundle)
         validate_dependencies(records["binaries"], set(records["files"]))
 
+    def test_windows_system_dlls_do_not_require_app_local_copies(self):
+        pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(),
+                   imports=["DBGHELP.dll", "OLEACC.dll"],
+                   delayed_imports=["UIAutomationCore.dll", "AVICAP32.dll"])
+        _, _, _, records = validate_bundle(self.bundle)
+        self.assertEqual(records["binaries"]["tuneberth.exe"].imports(), {
+            "dbghelp.dll", "oleacc.dll", "uiautomationcore.dll", "avicap32.dll",
+        })
+        validate_dependencies(records["binaries"], set(records["files"]))
+
+    def test_delayed_non_system_dependencies_must_still_be_packaged(self):
+        pe_fixture(self.bundle / "tuneberth.exe", resource=version_resource(),
+                   delayed_imports=["jvm.dll"])
+        _, _, _, records = validate_bundle(self.bundle)
+        with self.assertRaisesRegex(PackagingFailure, "jvm.dll"):
+            validate_dependencies(records["binaries"], set(records["files"]))
+        pe_fixture(self.bundle / "jvm.dll", dll=True)
+        _, _, _, records = validate_bundle(self.bundle)
+        validate_dependencies(records["binaries"], set(records["files"]))
+
     def test_malformed_pe_addresses_cannot_read_outside_the_image(self):
         image = self.bundle / "flutter_windows.dll"
         raw = bytearray(image.read_bytes())
@@ -199,15 +286,20 @@ class WindowsPackagingInputsTest(unittest.TestCase):
         with self.assertRaises(PackagingFailure):
             PortableExecutable(image)
 
-    def test_windows_path_collisions_reserved_names_and_links_are_rejected(self):
-        (self.bundle / "Case.dat").write_bytes(b"a")
-        (self.bundle / "case.dat").write_bytes(b"b")
-        with self.assertRaisesRegex(PackagingFailure, "Duplicate"):
+    def test_windows_case_collisions_are_rejected_on_any_host(self):
+        upper, lower = self.bundle / "Case.dat", self.bundle / "case.dat"
+        upper.write_bytes(b"a")
+        lower.write_bytes(b"b")
+        # NTFS normally aliases these paths. Supply both directory entries so
+        # snapshot exercises the real collision check on either kind of host.
+        with patch.object(Path, "rglob", return_value=iter([upper, lower])), \
+                self.assertRaisesRegex(PackagingFailure, "Duplicate"):
             snapshot(self.bundle)
+
+    def test_windows_reserved_names_and_links_are_rejected(self):
         for value in ["../outside", "data/NUL.txt", "data/item:stream", "data/file.", "data/file ", "data/quote\".dat"]:
             with self.subTest(value=value), self.assertRaises(PackagingFailure):
                 relative_name(value)
-        (self.bundle / "case.dat").unlink()
         (self.bundle / "link").symlink_to(self.root)
         with self.assertRaisesRegex(PackagingFailure, "links"):
             snapshot(self.bundle)
@@ -241,7 +333,7 @@ class WindowsPackagingInputsTest(unittest.TestCase):
         self.assertNotIn('RequestExecutionLevel admin', source)
 
     def test_script_associations_match_actual_player_formats(self):
-        script = (REPOSITORY / "tool/windows_installer.ps1").read_text()
+        script = (REPOSITORY / "tool/windows_installer.ps1").read_text(encoding="utf-8-sig")
         import re
         match = re.search(r"\$AudioExtensions\s*=\s*@\(([^)]+)\)", script)
         self.assertEqual(set(re.findall(r"'([a-z0-9]+)'", match[1])), set(supported_extensions()))
@@ -252,6 +344,57 @@ class WindowsPackagingInputsTest(unittest.TestCase):
 
 
 class WindowsPackagingToolchainTest(unittest.TestCase):
+    def test_actual_install_version_validation_accepts_flutter_build_identities(self):
+        executable = os.environ.get("TUNEBERTH_POWERSHELL") or shutil.which("pwsh")
+        if not executable:
+            self.skipTest("Opt in with TUNEBERTH_POWERSHELL for actual installer version validation")
+        cases = [
+            {"value": value, "expected": True} for value in [
+                "0.1.0", "0.1.0+0", "0.1.0+1", "2.3.4-beta.1", "2.3.4-beta.1+25",
+                "65535.65535.65535+65535",
+            ]
+        ] + [
+            {"value": value, "expected": False} for value in [
+                None, 1, True, ["0.1.0"], {"version": "0.1.0"},
+                "0.1.0\n", "0.1.0+1\nOutFile unexpected.exe", "0.1.0+foo", "0.1.0+01",
+                "0.1.0-beta..1+1", "0.1.0+65536", "65536.1.0", "0.65536.0", "0.1.65536",
+                "99999999999999999999999999999999999999.0.0", "0.1.0+1.2",
+            ]
+        ]
+        command = r'''
+$tokens=$null; $errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Installer did not parse'}
+$names=@('SupportedPackageVersion','Install')
+$functions=@($ast.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $node.Name},$true))
+if($functions.Length -ne 2){throw 'Actual installer version helpers were not found'}
+$functions | ForEach-Object {Invoke-Expression $_.Extent.Text}
+function ReadJson($path) {return $script:catalogValue}
+function NativeWindowsInfo {return @{architecture='x64';major=10;build=26100}}
+function CompatibleWindowsTarget($hostArchitecture,$targetArchitecture,$major,$build) {return $true}
+function ManagedVersions {throw 'Version validation passed'}
+function Fail($message) {throw $message}
+$AppId='de.tyverse.tuneberth'; $Protocol=1; $AudioExtensions=@('mp3'); $Catalog='unused'
+$cases=[IO.File]::ReadAllText($args[1],[Text.Encoding]::UTF8) | ConvertFrom-Json
+foreach($case in $cases){
+  if((SupportedPackageVersion $case.value) -ne $case.expected){throw 'Version helper did not match its case'}
+  $script:catalogValue=[pscustomobject]@{appId=$AppId;protocol=$Protocol;architecture='x64';version=$case.value;extensions=@('mp3');files=[pscustomobject]@{}}
+  try {Install @{}; throw 'Install proceeded past the isolated validation check'} catch {
+    $expected=if($case.expected){'Version validation passed'}else{'The payload does not match this Windows installation.'}
+    if($_.Exception.Message -ne $expected){throw ('Unexpected Install validation result: '+$_.Exception.Message)}
+  }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="powershell-version-protocol-") as temporary:
+            work = Path(temporary)
+            runner, inputs = work / "versions.ps1", work / "versions.json"
+            runner.write_text(command, encoding="utf-8")
+            inputs.write_text(json.dumps(cases), encoding="utf-8")
+            result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner),
+                                     str(REPOSITORY / "tool/windows_installer.ps1"), str(inputs)],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_windows_native_and_emulated_architecture_compatibility_is_explicit(self):
         executable = os.environ.get("TUNEBERTH_POWERSHELL") or shutil.which("pwsh")
         if not executable:
@@ -271,8 +414,8 @@ if(!($ast.Extent.Text.Contains('RtlGetVersion')) -or $ast.Extent.Text.Contains('
 '''
         with tempfile.TemporaryDirectory(prefix="powershell-architecture-protocol-") as temporary:
             runner=Path(temporary)/'architecture.ps1'
-            runner.write_text(command)
-            result=subprocess.run([executable,'-NoLogo','-NoProfile','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1')],text=True,capture_output=True)
+            runner.write_text(command, encoding="utf-8")
+            result=subprocess.run([executable,'-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1')],text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_nonowned_portable_registry_baseline_is_not_adopted_or_overwritten(self):
@@ -303,8 +446,8 @@ ConfirmRegistryValueOwner $key '' @{exists=$false;data=$null;kind='String'} $ver
 '''
         with tempfile.TemporaryDirectory(prefix="powershell-ownership-protocol-") as temporary:
             runner=Path(temporary)/'ownership.ps1'
-            runner.write_text(command)
-            result=subprocess.run([executable,'-NoLogo','-NoProfile','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1')],text=True,capture_output=True)
+            runner.write_text(command, encoding="utf-8")
+            result=subprocess.run([executable,'-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1')],text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_owned_directory_cleanup_preserves_unknown_empty_directories(self):
@@ -328,10 +471,10 @@ if(![IO.Directory]::Exists((Join-Path $root 'user-empty'))){throw 'Unknown empty
         with tempfile.TemporaryDirectory(prefix="powershell-directory-protocol-") as temporary:
             work=Path(temporary)
             runner=work/'directories.ps1'
-            runner.write_text(command)
+            runner.write_text(command, encoding="utf-8")
             root=work/'version'
             root.mkdir()
-            result=subprocess.run([executable,'-NoLogo','-NoProfile','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1'),str(root)],text=True,capture_output=True)
+            result=subprocess.run([executable,'-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',str(runner),str(REPOSITORY/'tool/windows_installer.ps1'),str(root)],text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_actual_transaction_helpers_recover_partial_registry_publication(self):
@@ -391,8 +534,8 @@ if(!(GetInstaller 'PendingTransaction')){throw 'Unconfirmed recovery lost its jo
 '''
         with tempfile.TemporaryDirectory(prefix="powershell-registry-protocol-") as temporary:
             runner = Path(temporary) / "protocol.ps1"
-            runner.write_text(command)
-            result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-File", str(runner), str(REPOSITORY / "tool/windows_installer.ps1")], text=True, capture_output=True)
+            runner.write_text(command, encoding="utf-8")
+            result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner), str(REPOSITORY / "tool/windows_installer.ps1")], text=True, capture_output=True)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
     def test_official_powershell_parser_and_registry_scope_helpers(self):
@@ -427,8 +570,8 @@ if($checks -contains $false){$checks | ConvertTo-Json; exit 1}
 '''
         with tempfile.TemporaryDirectory(prefix="powershell-installer-parser-") as temporary:
             runner = Path(temporary) / "parse.ps1"
-            runner.write_text(command)
-            result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-File", str(runner), str(script)], text=True, capture_output=True)
+            runner.write_text(command, encoding="utf-8")
+            result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(runner), str(script)], text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_nsis_fixture_compiles_but_aborts_before_any_installation(self):
@@ -441,11 +584,11 @@ if($checks -contains $false){$checks | ConvertTo-Json; exit 1}
             payload.mkdir()
             logical=payload/'data/${SEC_PLAYER}'/'literal ${UNDEFINED_MACRO} $dollar.txt'
             logical.parent.mkdir(parents=True)
-            logical.write_text("Compiler validation fixture; never distributed")
+            logical.write_text("Compiler validation fixture; never distributed", encoding="utf-8")
             packed=work/'packed'
             files=flatten_payload(payload,packed,snapshot(payload))
             catalog = work / "payload.json"
-            catalog.write_text(json.dumps({'files':files}))
+            catalog.write_text(json.dumps({'files':files}), encoding="utf-8")
             script=work/'installer.ps1'
             script.write_bytes(b'\xef\xbb\xbf'+(REPOSITORY/'tool/windows_installer.ps1').read_bytes())
             shutil.copyfile(REPOSITORY/'windows/runner/resources/app_icon.ico',work/'setup.ico')

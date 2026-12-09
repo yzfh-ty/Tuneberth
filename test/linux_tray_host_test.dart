@@ -92,6 +92,20 @@ Future<void> _until(bool Function() condition) async {
 }
 
 void main() {
+  group(
+    'Linux SNI protocol with a real D-Bus test server',
+    _registerTests,
+    // The dbus 0.7.15 server uses RawSocket.readMessage/sendMessage even for
+    // TCP connections. Dart does not support either operation on Windows.
+    // Keep the Unix-socket protocol coverage on supported hosts; Windows tray
+    // behavior has separate native tray tests.
+    skip: Platform.isWindows
+        ? 'The D-Bus test server requires socket message APIs unsupported on Windows.'
+        : false,
+  );
+}
+
+void _registerTests() {
   late DBusServer server;
   late DBusAddress address;
   late List<DBusClient> peers;

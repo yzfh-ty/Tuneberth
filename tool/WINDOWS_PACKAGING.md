@@ -3,8 +3,9 @@
 `package_windows_installer.py` 从已有的 Windows Flutter Release bundle
 构建按当前用户安装的 NSIS 安装器，不安装到打包主机，不修改主机注册表。
 
-当前仓库已提供生成器与安装事务代码。**本阶段没有真实 Windows Release
-bundle、Windows 运行环境或签名证书，因此尚未生成和验收真实播放器安装器。**
+当前仓库已提供生成器与安装事务代码。Windows x64 Release 已在真实 Windows
+主机构建；构建通过仍不等同于安装器、运行加载或安装升级验收。当前尚未完成
+真实播放器安装器的隔离安装、升级、卸载及正式签名验收。
 输入测试中的 PE/ELF 是结构测试数据；NSIS 编译测试产物会在启动时直接
 `Abort`，不能安装或卸载程序，不作为真实 Windows 发行物。
 
@@ -14,12 +15,24 @@ bundle、Windows 运行环境或签名证书，因此尚未生成和验收真实
 
 ```powershell
 flutter build windows --release --no-pub
-python tool/package_windows_installer.py build/windows/x64/runner/Release --compiler "C:\Program Files (x86)\NSIS\makensis.exe" --runtime-dir "C:\path\to\VC\Redist\MSVC\version\x64\Microsoft.VC143.CRT"
+python tool/package_windows_installer.py build/windows/x64/runner/Release --compiler "C:\Program Files (x86)\NSIS\makensis.exe"
 ```
 
-需要 Python 3.10+ 和 NSIS 3.08+。`--runtime-dir` 应指向对应编译工具链的
-Microsoft Visual C++ 可再发行 DLL 目录；已有 app-local 运行库时可省略。
+需要 Python 3.10+ 和 NSIS 3.08+。常规 Windows 构建已由 CMake 从编译工具链的
+配套 Redist 收集目标架构的 VC 运行库，随 Profile/Release 生成 app-local DLL，
+默认无需另传运行库目录。桌面实现不使用 Java，Windows 构建不探测可选 JNI，
+也不分发 Android 依赖带入的 `dartjni.dll`，运行播放器无需安装 JVM。
+
+旧版或自定义 bundle 缺少 app-local VC 运行库时，可追加
+`--runtime-dir "C:\path\to\VC\Redist\MSVC\version\x64\Microsoft.VC145.CRT"`。
+该参数应指向对应编译工具链的 Microsoft Visual C++ 可再发行 DLL 目录。
+使用工具链实际的 CRT 目录名，例如较新 Visual Studio 的 `Microsoft.VC145.CRT`
+或先前版本的 `Microsoft.VC143.CRT`，不要混用架构或不同来源的 DLL。
 目录中的 DLL 必须与播放器架构匹配，冲突文件和未满足的导入依赖会拒绝打包。
+`--runtime-dir` 只把经过 PE 与摘要校验的 VC 运行库复制到临时打包目录，不改写
+原始 Release bundle。普通和延迟导入都必须由包内库或明确的 Windows 系统库
+满足；延迟导入不会被直接忽略，JVM 等非系统库也不会因为开发机装有它就视为
+发行物已包含。
 系统 UCRT/API-set 依赖以 Windows 10 或更新版本为前提。
 使用真实 `RtlGetVersion` 与原生架构信息确认兼容表：x64 主机运行 x64，
 ARM64 主机运行 ARM64，Windows 11 或更新的 ARM64 也可运行 x64 模拟版本。
@@ -36,6 +49,18 @@ Windows 文件名与大小写冲突、源文件完整摘要以及复制期间变
 仅重定位到匹配架构的包内库名；这项静态检查仍需真实 Windows 加载验证。
 打包数据使用固定 ASCII 存储名，逻辑路径只存在于 UTF-8 catalog 中，避免
 合法的 `$`、`${...}` 等目录或文件名被 NSIS 当作编译期变量展开。
+
+`data/flutter_assets/version.json` 必须来自同次 Windows 构建，包含
+`app_name`、`package_name`、`version`、`build_number` 和 `flutter_version`，并与
+runner 的版本资源一致。`flutter_version` 保留构建工具实际版本串：只传入
+`--build-name` 时，Flutter 使用数字 build `0` 而不追加 `+0`，打包器保留此
+身份；显式 build 号同样必须与名称、数字版本和 runner 一致。兼容旧版缺少
+`flutter_version` 的元数据时，仍严格使用 `version+build_number` 规则。
+缺失整个文件时拒绝打包，不根据旧产物或 runner 推测补齐版本资料。
+安装脚本也接受经过校验的无后缀版本、`+0`、数字 build 及预发行版本，并拒绝
+非字符串、换行、非数字 build 或超过 65535 的 Windows 数字版本字段。
+`dbghelp.dll`、`oleacc.dll`、`uiautomationcore.dll` 与 `avicap32.dll` 属于支持的
+Windows 系统依赖，无需作为 app-local DLL 随包复制。
 
 默认输出到 `dist/`，例如 `Tuneberth-0.1.0+1-x64-Setup.exe`，旁边保存
 SHA-256 和构建 JSON。默认拒绝覆盖，明确替换可使用 `--force`。输出目录不能
@@ -90,6 +115,13 @@ python3 -m unittest discover -s tool -p package_windows_installer_test.py -v
 `TUNEBERTH_NSIS`、`TUNEBERTH_POWERSHELL` 后还会验证生成源码编译、
 PowerShell AST、注册范围和实际事务函数的内存后端恢复。私有解包 NSIS 时
 可设置 `NSISDIR` 指向其完整运行资源目录。
+Windows 内置 PowerShell 5.1 也可通过 `TUNEBERTH_POWERSHELL` 指定；测试子进程
+使用与安装器一致的进程级 `-ExecutionPolicy Bypass`，不修改主机执行策略，
+避免默认禁止脚本的 Windows 环境在进入测试函数前失败。
+
+测试明确按 UTF-8 读取仓库脚本，不依赖 Python 的系统默认编码。大小写碰撞
+用例向真实快照检查提供两个仅大小写不同的目录项，因此在默认大小写不敏感的
+NTFS 上也验证同一拒绝逻辑；普通/延迟系统库以及缺少非系统延迟依赖另有覆盖。
 
 本阶段验证了生成器与事务协议，未安装到主机，也未执行真实 Windows
 Registry、Shell COM 或 Flutter/音频加载。真实 Windows Release bundle

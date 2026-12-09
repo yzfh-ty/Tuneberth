@@ -42,6 +42,45 @@ void main() {
     },
   );
 
+  test('Windows drops reject incomplete paths before resolving a drive', () {
+    expect(
+      AudioFileArguments.parseDrop([
+        r'C:relative.mp3',
+        r'\relative.mp3',
+        '/relative.mp3',
+        'file:relative.mp3',
+        'file:/relative.mp3',
+        'file:///relative.mp3',
+        'file:///C:relative.mp3',
+        'file:///C%3Arelative.mp3',
+        'file://server',
+      ], windows: true),
+      isEmpty,
+    );
+  });
+
+  test('Windows drops decode drive and UNC file URIs only once', () {
+    expect(
+      AudioFileArguments.parseDrop([
+        'file:///C:/Music/a%20%23%25.flac',
+        r'c:\music\a #%.flac',
+        'file://server/share/%E6%AD%8C%20%2520.mp3',
+        r'\\SERVER\share\歌 %20.mp3',
+        'D:/Music/other.flac',
+        'file:///C:/Music/query.mp3?token=secret',
+        'file:///C:/Music/fragment.mp3#part',
+        'file://user@server/share/song.mp3',
+        'file://server:123/share/song.mp3',
+        'file:///C:/Music/bad%00.mp3',
+      ], windows: true),
+      [
+        r'C:\Music\a #%.flac',
+        r'\\server\share\歌 %20.mp3',
+        r'D:\Music\other.flac',
+      ],
+    );
+  });
+
   test('drop budgets apply even to duplicates or invalid paths', () {
     expect(
       () => AudioFileArguments.parseDrop(List.filled(257, '/music/a.mp3')),

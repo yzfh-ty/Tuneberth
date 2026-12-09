@@ -5,6 +5,7 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:tuneberth/app/app.dart';
 import 'package:tuneberth/app/app_dependencies.dart';
 import 'package:tuneberth/app/app_theme.dart';
@@ -114,13 +115,8 @@ void main() {
       final directory = await tester.runAsync(
         () => Directory.systemTemp.createTemp('tuneberth-drop-'),
       );
-      final first = File('${directory!.path}/第一首.wav');
-      final second = File('${directory.path}/a #? b.wav');
-      await tester.runAsync(() async {
-        await first.writeAsBytes([1]);
-        await second.writeAsBytes([2]);
-        await File('${directory.path}/unselected.wav').writeAsBytes([3]);
-      });
+      final first = File(p.join(directory!.path, '第一首.wav'));
+      final second = File(p.join(directory.path, 'a #% b.wav'));
       addTearDown(() async {
         await tester.pumpAndSettle();
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -128,6 +124,11 @@ void main() {
         await _drain(tester, deps.dispose());
         await tester.runAsync(deps.database!.close);
         await tester.runAsync(() => directory.delete(recursive: true));
+      });
+      await tester.runAsync(() async {
+        await first.writeAsBytes([1]);
+        await second.writeAsBytes([2]);
+        await File(p.join(directory.path, 'unselected.wav')).writeAsBytes([3]);
       });
       await tester.pumpWidget(TuneberthApp(dependencies: deps));
       await tester.pumpAndSettle();

@@ -358,11 +358,23 @@ public static class TuneberthArchitecture {
   return @{architecture=$architecture;major=[int]$version.major;build=[int]$version.build}
 }
 
+function SupportedPackageVersion($Value) {
+  if ($Value -isnot [string]) { return $false }
+  $versionMatch = [regex]::Match($Value, '\A([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+(0|[1-9][0-9]{0,4}))?\z')
+  if (!$versionMatch.Success) { return $false }
+  foreach ($index in @(1,2,3,4)) {
+    if (!$versionMatch.Groups[$index].Success) { continue }
+    [uint32]$component = 0
+    if (![uint32]::TryParse($versionMatch.Groups[$index].Value, [ref]$component) -or $component -gt 65535) { return $false }
+  }
+  return $true
+}
+
 function Install($Owner) {
   $catalogValue = ReadJson $Catalog
   $windows = NativeWindowsInfo
   if ($catalogValue.appId -ne $AppId -or $catalogValue.protocol -ne $Protocol -or
-    !(CompatibleWindowsTarget $windows.architecture $catalogValue.architecture $windows.major $windows.build) -or $catalogValue.version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\+\d+$' -or
+    !(CompatibleWindowsTarget $windows.architecture $catalogValue.architecture $windows.major $windows.build) -or !(SupportedPackageVersion $catalogValue.version) -or
     @($catalogValue.extensions).Length -gt 64 -or @($catalogValue.files.PSObject.Properties).Length -gt 10000) { Fail 'The payload does not match this Windows installation.' }
   if (@($catalogValue.extensions).Length -ne $AudioExtensions.Length -or
     @($catalogValue.extensions | Where-Object { $AudioExtensions -notcontains $_ }).Length -ne 0 -or

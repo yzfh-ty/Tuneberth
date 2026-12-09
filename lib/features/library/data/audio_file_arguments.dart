@@ -15,6 +15,11 @@ abstract final class AudioFileArguments {
     final paths = p.Context(
       style: useWindows ? p.Style.windows : p.Style.posix,
     );
+    bool isFullyQualified(String value) =>
+        paths.isAbsolute(value) &&
+        (!useWindows ||
+            RegExp(r'^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)')
+                .hasMatch(value));
     final selected = <String>[];
     var count = 0;
     var bytes = 0;
@@ -27,11 +32,7 @@ abstract final class AudioFileArguments {
         throw const FormatException('Oversized dropped selection');
       }
       if (value.isEmpty || value.contains('\u0000')) continue;
-      final fullyQualified =
-          !useWindows ||
-          RegExp(r'^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)')
-              .hasMatch(value);
-      if (paths.isAbsolute(value) && fullyQualified) {
+      if (isFullyQualified(value)) {
         selected.add(value);
         continue;
       }
@@ -39,21 +40,25 @@ abstract final class AudioFileArguments {
       if (uri == null ||
           uri.scheme != 'file' ||
           !uri.hasAbsolutePath ||
+          uri.hasQuery ||
+          uri.hasFragment ||
+          uri.userInfo.isNotEmpty ||
+          uri.hasPort ||
           !RegExp(r'^file:/', caseSensitive: false).hasMatch(value)) {
         continue;
       }
-      // parse() validates the rest of the URI and decodes it exactly once.
-      selected.add(value);
+      try {
+        final decoded = uri.toFilePath(windows: useWindows);
+        // A root-relative Windows URI still needs a drive. Reject it before
+        // parse() can supply one from the current working directory.
+        if (isFullyQualified(decoded)) selected.add(decoded);
+      } on UnsupportedError {
+        continue;
+      } on ArgumentError {
+        continue;
+      }
     }
-    return List.unmodifiable(
-      parse(selected, windows: useWindows).where(
-        (value) =>
-            paths.isAbsolute(value) &&
-            (!useWindows ||
-                RegExp(r'^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)')
-                    .hasMatch(value)),
-      ),
-    );
+    return parse(selected, windows: useWindows);
   }
 
   static List<String> parse(

@@ -1,0 +1,7 @@
+{
+  "app_name": "Tuneberth",
+  "version": "@TUNEBERTH_VERSION_NAME@",
+  "flutter_version": "@FLUTTER_VERSION@",
+  "build_number": "@FLUTTER_VERSION_BUILD@",
+  "package_name": "tuneberth"
+}
