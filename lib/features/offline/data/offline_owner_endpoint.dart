@@ -214,6 +214,18 @@ final class _LocalConnection implements OfflineOwnerConnection {
       final downloads = owner._downloads;
       final tracks = command.tracks;
       final operation = command.operation;
+      final needsAccount =
+          const {
+            OfflineOwnerOperation.enqueue,
+            OfflineOwnerOperation.enqueueBatch,
+            OfflineOwnerOperation.resume,
+            OfflineOwnerOperation.retry,
+          }.contains(operation) ||
+          (operation == OfflineOwnerOperation.resolveLocalSource &&
+              tracks.any((track) => track.isCloud));
+      if (needsAccount && !command.identity.hasAccountAuthority) {
+        throw const OfflineOwnerProtocolException();
+      }
       final needsTrack =
           operation == OfflineOwnerOperation.enqueue ||
           operation == OfflineOwnerOperation.resolveLocalSource;

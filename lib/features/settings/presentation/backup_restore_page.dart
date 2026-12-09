@@ -5,13 +5,15 @@ import 'package:flutter/material.dart';
 import '../../../app/app_runtime_host.dart';
 import '../../../app/app_theme.dart';
 import '../../../core/backup/backup_restore_service.dart';
+import 'recovery_exit_action.dart';
 
 /// Process-owned restore work remains visible after the old AppShell retires.
 /// This surface holds no graph-local controllers or route state.
 class BackupRestorePage extends StatelessWidget {
-  const BackupRestorePage({super.key, required this.runtime});
+  const BackupRestorePage({super.key, required this.runtime, this.onExit});
 
   final AppRuntimeHost runtime;
+  final Future<void> Function()? onExit;
 
   static Future<void> _invoke(Future<Object> Function() operation) async {
     try {
@@ -29,6 +31,8 @@ class BackupRestorePage extends StatelessWidget {
       final phase = runtime.phase;
       final awaiting = phase == AppRuntimePhase.awaitingRestoreConfirmation;
       final failed = phase == AppRuntimePhase.restoreFailed;
+      final closing =
+          phase == AppRuntimePhase.closing || phase == AppRuntimePhase.closed;
       final preview = runtime.restorePreview;
       final failure = runtime.restoreFailure;
       final canConfirm = awaiting && preview != null;
@@ -59,7 +63,10 @@ class BackupRestorePage extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            _RestoreHeading(phase: phase),
+                            _RestoreHeading(
+                              phase: phase,
+                              closeFailed: runtime.closeFailure != null,
+                            ),
                             if (awaiting && preview != null) ...[
                               const SizedBox(height: 24),
                               _PreviewSummary(preview: preview),
@@ -92,6 +99,18 @@ class BackupRestorePage extends StatelessWidget {
                                     : '已保存的恢复进度会保留。请重试当前步骤，应用会继续处理同一次恢复。',
                                 style: theme.textTheme.bodyMedium?.copyWith(
                                   color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                            if (onExit != null && (failed || closing)) ...[
+                              const SizedBox(height: 24),
+                              RecoveryExitAction(
+                                onExit: onExit!,
+                                buttonKey: const ValueKey(
+                                  'backup-restore-exit',
+                                ),
+                                errorKey: const ValueKey(
+                                  'backup-restore-exit-error',
                                 ),
                               ),
                             ],
@@ -145,9 +164,10 @@ class BackupRestorePage extends StatelessWidget {
 }
 
 class _RestoreHeading extends StatelessWidget {
-  const _RestoreHeading({required this.phase});
+  const _RestoreHeading({required this.phase, this.closeFailed = false});
 
   final AppRuntimePhase phase;
+  final bool closeFailed;
 
   @override
   Widget build(BuildContext context) {
@@ -159,12 +179,25 @@ class _RestoreHeading extends StatelessWidget {
         false,
       ),
       AppRuntimePhase.restoreFailed => ('恢复暂未完成', '当前步骤未能确认完成，请查看下方提示。', false),
+      AppRuntimePhase.applyingDeviceStorage => (
+        '正在应用离线目录',
+        '正在核验音频并重新接入曲库。',
+        true,
+      ),
+      AppRuntimePhase.deviceStorageFailed => (
+        '离线目录迁移暂未完成',
+        '请继续同一迁移或重新接入步骤。',
+        false,
+      ),
       AppRuntimePhase.restoring => (
         '正在重建播放器',
         '正在完成数据处理并重新打开曲库。完成前请保持应用开启。',
         true,
       ),
-      AppRuntimePhase.closing => ('正在安全关闭', '正在保存已接收的操作并释放播放器资源。', true),
+      AppRuntimePhase.closing =>
+        closeFailed
+            ? ('退出尚未完成', '资源关闭尚未确认，请重试退出。已保存的恢复进度会保留。', false)
+            : ('正在安全关闭', '正在保存已接收的操作并释放播放器资源。', true),
       AppRuntimePhase.closed => ('播放器已关闭', '恢复流程已结束，可以关闭窗口。', false),
       AppRuntimePhase.ready => ('播放器已就绪', '正在返回曲库，播放保持暂停。', false),
       AppRuntimePhase.starting => ('正在启动播放器', '正在读取当前曲库，请稍候。', true),

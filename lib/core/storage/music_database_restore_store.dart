@@ -437,6 +437,110 @@ BackupRestoreReceipt _restoreReceipt(Map<String, Object?> row) {
 }
 
 extension BackupRestoreDatabaseOperations on MusicDatabase {
+  /// Relocates verified offline bodies without changing their logical identity
+  /// or source metadata. A warm graph transition must supply its exact lease;
+  /// cold recovery may run only while no restore maintenance/journal exists.
+  Future<int> relocateOfflineMedia({
+    required List<MusicTrack> before,
+    required List<MusicTrack> after,
+    BackupRestoreMaintenanceLease? maintenanceLease,
+  }) async {
+    final oldById = {for (final track in before) track.id: track};
+    final newById = {for (final track in after) track.id: track};
+    if (oldById.length != before.length ||
+        newById.length != after.length ||
+        oldById.length != newById.length ||
+        !oldById.keys.toSet().containsAll(newById.keys)) {
+      throw const BackupRestoreException('离线目录迁移的歌曲身份不一致');
+    }
+    bool validLocation(String location) {
+      if (location.isEmpty ||
+          location.length > 32768 ||
+          location.contains('\u0000')) {
+        return false;
+      }
+      final uri = Uri.tryParse(location);
+      return location.startsWith('content://')
+          ? uri != null &&
+                uri.host.isNotEmpty &&
+                uri.path.isNotEmpty &&
+                !uri.hasQuery &&
+                !uri.hasFragment &&
+                uri.userInfo.isEmpty
+          : p.isAbsolute(location);
+    }
+
+    for (final entry in newById.entries) {
+      final previous = oldById[entry.key]!;
+      final next = entry.value;
+      if (!previous.isOffline ||
+          !next.isOffline ||
+          previous.sourceId != next.sourceId ||
+          previous.sha1.toLowerCase() != next.sha1.toLowerCase() ||
+          previous.fileSize != next.fileSize ||
+          !validLocation(previous.filePath) ||
+          !validLocation(next.filePath)) {
+        throw const BackupRestoreException('离线目录迁移的内容身份无效');
+      }
+      if (previous.filePath != next.filePath &&
+          (next.fileSize <= 0 ||
+              !RegExp(r'^[a-fA-F0-9]{40}$').hasMatch(next.sha1))) {
+        throw const BackupRestoreException('离线目录迁移需要完整内容核验');
+      }
+    }
+    return _transaction((txn) async {
+      final maintenance = await _readRestoreMaintenance(txn);
+      if (maintenanceLease == null) {
+        if (maintenance.blocked) throw const BackupRestoreException('请先完成曲库维护');
+      } else {
+        await _requireRestoreMaintenance(txn, maintenanceLease);
+        if (maintenance.pendingDigest != null) {
+          throw const BackupRestoreException('请先完成备份恢复');
+        }
+      }
+      final rows = await txn.query(
+        'music_track',
+        where: 'source_type = ?',
+        whereArgs: [MusicSourceType.offline.name],
+      );
+      final actual = {for (final row in rows) row['id'] as String: row};
+      for (final entry in newById.entries) {
+        final row = actual[entry.key];
+        if (row == null) {
+          throw const BackupRestoreException('离线歌曲已发生变化', stale: true);
+        }
+        final current = MusicDatabase._backupTrackFromRow(row);
+        final previous = oldById[entry.key]!;
+        if (current.sourceId != previous.sourceId ||
+            current.sha1.toLowerCase() != previous.sha1.toLowerCase() ||
+            current.fileSize != previous.fileSize ||
+            (current.filePath != previous.filePath &&
+                current.filePath != entry.value.filePath)) {
+          throw const BackupRestoreException('离线歌曲已发生变化', stale: true);
+        }
+      }
+      if (maintenanceLease != null) {
+        await txn.delete('backup_restore_maintenance');
+      }
+      for (final entry in newById.entries) {
+        if (actual[entry.key]!['file_path'] == entry.value.filePath) continue;
+        await txn.update(
+          'music_track',
+          {'file_path': entry.value.filePath},
+          where: 'id = ?',
+          whereArgs: [entry.key],
+        );
+      }
+      if (maintenanceLease != null) {
+        await txn.insert(
+          'backup_restore_maintenance',
+          _maintenanceRow(maintenanceLease),
+        );
+      }
+      return MusicDatabase._readCatalogRevision(txn);
+    });
+  }
+
   /// Does not repair roots, register cloud identities or advance revisions.
   /// Lease validation, journal state and all rows share one SQLite snapshot.
   Future<MusicDatabasePreparationSnapshot> captureGraphPreparation(

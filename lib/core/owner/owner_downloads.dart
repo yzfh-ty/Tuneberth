@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import '../../features/offline/data/offline_owner_endpoint.dart';
 import '../../features/offline/domain/offline_download.dart';
+import '../../features/offline/domain/offline_media_store.dart';
 import '../../features/offline/domain/offline_owner_protocol.dart';
 import '../../features/playback/domain/playback_source.dart';
 import 'owner_model_codec.dart';
@@ -221,6 +222,7 @@ abstract final class _DownloadCodec {
     'bootId': value.bootId,
     'authorizationGeneration': value.authorizationGeneration,
     'accountId': value.accountId,
+    'accountScopeKnown': value.accountScopeKnown,
   };
   static OfflineOwnerIdentity readIdentity(Object? value) {
     final map = OwnerModelCodec.object(value);
@@ -228,6 +230,7 @@ abstract final class _DownloadCodec {
       'bootId',
       'authorizationGeneration',
       'accountId',
+      if (map.containsKey('accountScopeKnown')) 'accountScopeKnown',
     });
     if (map['accountId'] != null && map['accountId'] is! String) {
       throw const OwnerProtocolException();
@@ -239,6 +242,9 @@ abstract final class _DownloadCodec {
         'authorizationGeneration',
       ),
       accountId: map['accountId'] as String?,
+      accountScopeKnown: map.containsKey('accountScopeKnown')
+          ? OwnerModelCodec.boolean(map, 'accountScopeKnown')
+          : true,
     );
   }
 
@@ -291,6 +297,7 @@ abstract final class _DownloadCodec {
     'queueOrdinal': value.queueOrdinal,
     'executionAttempt': value.executionAttempt,
     'filePath': value.filePath,
+    'mediaReference': value.mediaReference?.toJson(),
     'receivedBytes': value.receivedBytes,
     'totalBytes': value.totalBytes,
     'errorMessage': value.errorMessage == null ? null : '下载未完成，请检查网络或存储后重试',
@@ -310,6 +317,7 @@ abstract final class _DownloadCodec {
       'queueOrdinal',
       'executionAttempt',
       'filePath',
+      'mediaReference',
       'receivedBytes',
       'totalBytes',
       'errorMessage',
@@ -324,10 +332,16 @@ abstract final class _DownloadCodec {
         .where((value) => value.name == map['intent'])
         .firstOrNull;
     final generation = nullableInteger(map, 'authorizationGeneration');
+    final mediaReference = map['mediaReference'] == null
+        ? null
+        : OfflineMediaReference.fromJson(map['mediaReference']);
     if (status == null ||
         intent == null ||
         (error != null && error is! String) ||
-        generation == 0) {
+        generation == 0 ||
+        (mediaReference != null &&
+            (mediaReference.byteSize != map['receivedBytes'] ||
+                mediaReference.sha1 != map['contentSha1']))) {
       throw const OwnerProtocolException();
     }
     return OfflineDownload(
@@ -341,6 +355,7 @@ abstract final class _DownloadCodec {
       queueOrdinal: OwnerModelCodec.integer(map, 'queueOrdinal'),
       executionAttempt: OwnerModelCodec.integer(map, 'executionAttempt'),
       filePath: OwnerModelCodec.text(map, 'filePath'),
+      mediaReference: mediaReference,
       receivedBytes: OwnerModelCodec.integer(map, 'receivedBytes'),
       totalBytes: OwnerModelCodec.integer(map, 'totalBytes'),
       errorMessage: error as String?,

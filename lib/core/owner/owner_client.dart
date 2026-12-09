@@ -283,6 +283,15 @@ final class OwnerClient implements OwnerRpc, OwnerRpcReady {
     'maintenance.refresh',
     'maintenance.acquire',
     'maintenance.release',
+    'maintenance.retire',
+    // Device storage controls cannot depend on account/gateway directives.
+    // They retain ordinary request capacity, not logout's priority slots.
+    'storage.snapshot',
+    'storage.refresh',
+    'storage.plan',
+    'storage.cancel',
+    'storage.apply',
+    'storage.reauthorize',
   };
 
   /// Maintenance controls cannot wait behind a directive that maintenance must

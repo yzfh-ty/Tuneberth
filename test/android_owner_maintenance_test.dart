@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,12 +13,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 // ignore: depend_on_referenced_packages
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:tuneberth/core/auth/auth_tokens.dart';
+import 'package:tuneberth/core/auth/cloud115_account.dart';
 import 'package:tuneberth/core/auth/cloud115_user.dart';
 import 'package:tuneberth/core/auth/token_store.dart';
 import 'package:tuneberth/core/backup/backup_archive.dart';
 import 'package:tuneberth/core/backup/backup_restore_service.dart';
 import 'package:tuneberth/core/network/open115_client.dart';
 import 'package:tuneberth/core/network/open115_models.dart';
+import 'package:tuneberth/core/network/open115_exception.dart';
 import 'package:tuneberth/core/owner/android_owner_runtime.dart';
 import 'package:tuneberth/core/owner/owner_client.dart';
 import 'package:tuneberth/core/owner/owner_downloads.dart';
@@ -29,6 +33,10 @@ import 'package:tuneberth/core/storage/music_database_snapshot.dart';
 import 'package:tuneberth/features/library/domain/music_track.dart';
 import 'package:tuneberth/features/offline/domain/offline_owner_protocol.dart';
 import 'package:tuneberth/features/offline/domain/offline_schedule_outbox.dart';
+import 'package:tuneberth/features/offline/data/offline_download_manager.dart';
+import 'package:tuneberth/features/offline/data/offline_owner_downloads.dart';
+import 'package:tuneberth/features/offline/domain/offline_downloads.dart';
+import 'package:tuneberth/features/playback/domain/playback_source.dart';
 
 final class _Preferences extends InMemorySharedPreferencesStore {
   _Preferences() : super.empty();
@@ -80,11 +88,18 @@ final class _Api extends Open115Client {
       );
   Completer<void>? profileGate;
   Completer<void>? profileReached;
+  bool profileFails = false;
   int sourceRequests = 0;
   @override
   Future<Cloud115User> getUserInfo(String accessToken) async {
     if (!(profileReached?.isCompleted ?? true)) profileReached!.complete();
     await profileGate?.future;
+    if (profileFails) {
+      throw const Open115Exception(
+        kind: Open115ErrorKind.network,
+        message: 'Profile offline',
+      );
+    }
     return const Cloud115User(userId: 'owner-account', userName: 'Owner');
   }
 
@@ -640,13 +655,14 @@ void main() {
       expect(snapshot.hasSameTargets(current), isTrue);
       expect(nativeBlocked, isFalse);
       expect(owner.downloads.executionPermitted, isFalse);
-      expect(
-        await observer.call('downloads.page', {
-          'snapshotId': null,
-          'offset': 0,
-        }),
-        isNotEmpty,
-      );
+      final firstPage = await observer.call('downloads.page', {
+        'snapshotId': null,
+        'offset': 0,
+      });
+      expect(firstPage, isNotEmpty);
+      await observer.call('downloads.release', {
+        'snapshotId': firstPage['snapshotId'],
+      });
     },
   );
 
@@ -960,6 +976,33 @@ void main() {
       await external.close();
       final coldDirectory = Directory(p.join(directory.path, 'cold-open-ack'));
       await coldDirectory.create();
+      final body = List<int>.generate(1024, (index) => index % 251);
+      final coldTrack = MusicTrack(
+        id: '115:cold-copy',
+        sourceId: 'cold-copy',
+        sourceType: MusicSourceType.cloud115,
+        title: 'Completed device copy',
+        extension: 'flac',
+        fileName: 'cold-copy.flac',
+        fileSize: body.length,
+        sha1: sha1.convert(body).toString(),
+      );
+      final seed = OfflineDownloadManager(
+        directory: Directory(p.join(coldDirectory.path, 'offline_audio')),
+        accountId: () => 'owner-account',
+        sessionEpoch: () => 0,
+        authorizationGeneration: () => 11,
+        resolveSource: (track, _) async => PlaybackSource(
+          trackId: track.id,
+          uri: Uri.parse('https://fixture.invalid/audio'),
+        ),
+        clientFactory: () =>
+            MockClient((_) async => http.Response.bytes(body, 200)),
+      );
+      await seed.enqueue(coldTrack);
+      await seed.waitForIdle();
+      final localTrack = seed.entries.single.localTrack;
+      await seed.close();
       external = await MusicDatabase.open(
         customPath: p.join(coldDirectory.path, 'tuneberth_library.db'),
       );
@@ -972,6 +1015,9 @@ void main() {
       nativeBlocked = true;
       final coldTokens = _Tokens();
       api = _Api();
+      api.profileGate = Completer<void>();
+      api.profileReached = Completer<void>();
+      api.profileFails = true;
       owner = await AndroidOwnerRuntime.open(
         bootId: 'cold-open-ack-runtime',
         directory: coldDirectory,
@@ -1011,6 +1057,73 @@ void main() {
         }),
         isNotEmpty,
       );
+      // The durable store read may complete while profile I/O is still gated.
+      // Download projection is device-ready without borrowing that generation
+      // as a confirmed account or giving cloud IDs a cache shortcut.
+      await api.profileReached!.future.timeout(const Duration(seconds: 5));
+      final facade = OfflineOwnerDownloads(
+        NativeOfflineOwnerConnection(observer),
+      );
+      addTearDown(() async {
+        await facade.detach();
+        facade.dispose();
+      });
+      await facade.refresh();
+      expect(facade.connectionState, OfflineConnectionState.ready);
+      expect(facade.entries.single.isComplete, isTrue);
+      expect(facade.entryFor(coldTrack), isNull);
+      expect(
+        (await facade.resolveLocalSource(localTrack))?.uri,
+        Uri.file(localTrack.filePath),
+      );
+      final unknownConnection = owner.endpoint.attach();
+      final unknown = await unknownConnection.readPage();
+      await unknownConnection.releaseSnapshot(unknown.snapshotId);
+      await unknownConnection.detach();
+      expect(unknown.identity.accountScopeKnown, isFalse);
+      expect(unknown.identity.accountId, isNull);
+      expect(unknown.identity.authorizationGeneration, 0);
+      expect(owner.account.authorizationGeneration, 11);
+      final denied = owner.endpoint.attach();
+      await expectLater(
+        denied.execute(
+          OfflineOwnerCommand(
+            commandId: 'cold-cloud',
+            identity: unknown.identity,
+            operation: OfflineOwnerOperation.resolveLocalSource,
+            tracks: [coldTrack],
+          ),
+        ),
+        throwsA(isA<OfflineOwnerProtocolException>()),
+      );
+      await denied.detach();
+      api.profileGate!.complete();
+      await _until(() => owner.account.status == AuthStatus.error);
+      await facade.refresh();
+      expect(facade.connectionState, OfflineConnectionState.ready);
+      expect(facade.entryFor(coldTrack), isNull);
+      expect(
+        (await facade.resolveLocalSource(localTrack))?.uri,
+        Uri.file(localTrack.filePath),
+      );
+      api.profileGate = Completer<void>();
+      api.profileReached = Completer<void>();
+      api.profileFails = false;
+      final restoring = observer.call('account.restore', {});
+      await api.profileReached!.future.timeout(const Duration(seconds: 5));
+      await facade.refresh();
+      expect(facade.connectionState, OfflineConnectionState.ready);
+      expect(facade.entryFor(coldTrack), isNull);
+      api.profileGate!.complete();
+      await restoring.timeout(const Duration(seconds: 5));
+      await facade.refresh();
+      expect(facade.connectionState, OfflineConnectionState.ready);
+      expect(facade.entryFor(coldTrack)?.isComplete, isTrue);
+      expect(
+        (await facade.resolveLocalSource(coldTrack))?.uri,
+        Uri.file(localTrack.filePath),
+      );
+      expect(api.sourceRequests, 0);
     },
   );
 

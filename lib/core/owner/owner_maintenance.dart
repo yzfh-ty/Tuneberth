@@ -78,4 +78,25 @@ final class OwnerMaintenanceClient {
       await rpc.call('maintenance.release', {'lease': lease.toJson()}),
     );
   }
+
+  /// Exact shutdown retirement releases the SQL capability while the Owner
+  /// remains terminally fenced. Its returned lease proves this acknowledgement
+  /// belongs to this request; recoveryRequired may deliberately remain true.
+  Future<OwnerMaintenanceStatus> retire(
+    BackupRestoreMaintenanceLease lease,
+  ) async {
+    lease.validate();
+    final rpc = _rpc;
+    if (rpc is OwnerRpcReady) await (rpc as OwnerRpcReady).ensureConnected();
+    if (lease.bootId != rpc.bootId) throw const OwnerProtocolException();
+    final response = await rpc.call('maintenance.retire', {
+      'lease': lease.toJson(),
+    });
+    OwnerModelCodec.fields(response, {'lease', 'status'});
+    final confirmed = BackupRestoreMaintenanceLease.fromJson(response['lease']);
+    if (confirmed != lease) throw const OwnerProtocolException();
+    return OwnerMaintenanceStatus._decode(
+      OwnerModelCodec.object(response['status']),
+    );
+  }
 }

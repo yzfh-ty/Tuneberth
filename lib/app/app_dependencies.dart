@@ -37,7 +37,9 @@ import '../features/library/presentation/audio_file_open_controller.dart';
 import '../features/library/presentation/library_controller.dart';
 import '../features/offline/data/offline_download_manager.dart';
 import '../features/offline/data/offline_directory_coordinator.dart';
+import '../features/offline/data/android_saf_offline_store_picker.dart';
 import '../features/offline/domain/offline_downloads.dart';
+import '../features/offline/presentation/android_offline_directory_controller.dart';
 import '../features/offline/presentation/offline_directory_controller.dart';
 import '../features/playback/data/audio_focus_playback_engine.dart';
 import '../features/playback/data/audio_session_focus.dart';
@@ -85,6 +87,8 @@ class AppDependencies {
     Future<void> Function()? closeOfflineDownloads,
     void Function()? onOfflineSessionChanged,
     this.offlineDirectory,
+    this.androidOfflineDirectory,
+    Future<void> Function()? closeAndroidOfflineDirectory,
     this.equalizer,
     this.replayGain,
     this.crossfade,
@@ -100,6 +104,8 @@ class AppDependencies {
   }) : _preferencesWriter = preferences,
        _rawAuthSession = authSession,
        _rawDownloads = offlineDownloads,
+       _closeAndroidOfflineDirectory =
+           closeAndroidOfflineDirectory ?? androidOfflineDirectory?.close,
        _lifecycle = lifecycle ?? RuntimeGraphLifecycle.active(),
        _disposeAuthSession =
            disposeAuthSession ??
@@ -200,6 +206,8 @@ class AppDependencies {
   final Future<void> Function()? _closeOfflineDownloads;
   final void Function()? _onOfflineSessionChanged;
   final OfflineDirectoryController? offlineDirectory;
+  final AndroidOfflineDirectoryController? androidOfflineDirectory;
+  final Future<void> Function()? _closeAndroidOfflineDirectory;
   final EqualizerController? equalizer;
   final ReplayGainController? replayGain;
   final CrossfadeController? crossfade;
@@ -275,6 +283,7 @@ class AppDependencies {
     _gatewayCommands.beginRetirement();
     _downloadCommands?.beginRetirement();
     offlineDirectory?.beginRetirement();
+    androidOfflineDirectory?.beginRetirement();
   }
 
   /// Retire the whole old graph before a restore host acquires DB maintenance.
@@ -309,6 +318,8 @@ class AppDependencies {
             if (_downloadCommands != null) _downloadCommands!.drainAccepted(),
             if (offlineDirectory != null)
               offlineDirectory!.drainForRetirement(),
+            if (_closeAndroidOfflineDirectory != null)
+              _closeAndroidOfflineDirectory(),
           ]);
           final manager = _rawDownloads;
           if (manager is OfflineDownloadManager) {
@@ -637,6 +648,22 @@ class AppDependencies {
       }
       final gateway =
           environment.decorateGateway?.call(ownedGateway) ?? ownedGateway;
+      final androidOfflinePicker = androidOwner == null
+          ? null
+          : AndroidSafOfflineStorePicker();
+      final androidOfflineDirectory = androidOwner == null
+          ? null
+          : AndroidOfflineDirectoryController(
+              client: androidOwner.storage,
+              pickStore: androidOfflinePicker!.call,
+            );
+      Future<void> closeAndroidOfflineDirectory() async {
+        androidOfflineDirectory?.beginRetirement();
+        await androidOfflinePicker?.close();
+        await androidOfflineDirectory?.close();
+      }
+
+      cleanup.androidOfflineDirectory = closeAndroidOfflineDirectory;
       final metadataReader = LocalMetadataReader(
         coverCacheDirectory: coverCacheDir,
       );
@@ -746,7 +773,14 @@ class AppDependencies {
         // The UI owns a separate SQLite connection and only reloads commits
         // acknowledged by the headless owner; it never replays its projection.
         offlineDownloads = androidOwner.downloads;
-        if (!prepared) await androidOwner.initialize();
+        if (!prepared) {
+          await androidOwner.initialize();
+          try {
+            await androidOfflineDirectory!.refresh(checkHealth: true);
+          } catch (_) {
+            debugPrint('离线目录状态暂不可用，可在设置中刷新');
+          }
+        }
       } else if (prepared) {
         offlineDownloads = null;
       } else {
@@ -930,6 +964,8 @@ class AppDependencies {
                 await process.ensureOwnerMaintenance();
               },
         offlineDirectory: offlineDirectory,
+        androidOfflineDirectory: androidOfflineDirectory,
+        closeAndroidOfflineDirectory: closeAndroidOfflineDirectory,
         equalizer: equalizer,
         replayGain: replayGain,
         crossfade: crossfade,
@@ -1061,6 +1097,11 @@ class AppDependencies {
             await androidOwner.initializeForActivation(
               expectedBootId: maintenanceLease.bootId,
             );
+            try {
+              await androidOfflineDirectory!.refresh(checkHealth: true);
+            } catch (_) {
+              debugPrint('离线目录状态暂不可用，可在设置中刷新');
+            }
           } else if (!downloadsInstalled) {
             // A failed acquisition retains its exact manager until close is
             // confirmed. Retrying cannot create a competing directory owner.
@@ -1179,6 +1220,8 @@ class AppDependencies {
     Future<void> Function()? closeOfflineDownloads,
     void Function()? onOfflineSessionChanged,
     OfflineDirectoryController? offlineDirectory,
+    AndroidOfflineDirectoryController? androidOfflineDirectory,
+    Future<void> Function()? closeAndroidOfflineDirectory,
     AudioEqualizerBackend? equalizerBackend,
     AudioReplayGainBackend? replayGainBackend,
     Future<void> Function()? invalidateCloudPlaybackSources,
@@ -1265,6 +1308,8 @@ class AppDependencies {
       playbackCoordinator: playbackCoordinator,
       offlineDownloads: offlineDownloads,
       offlineDirectory: offlineDirectory,
+      androidOfflineDirectory: androidOfflineDirectory,
+      closeAndroidOfflineDirectory: closeAndroidOfflineDirectory,
       equalizer: equalizer,
       replayGain: replayGain,
       crossfade: crossfade,
@@ -1423,6 +1468,9 @@ class AppDependencies {
       });
     }
     await _releaseResource('gateway', () => _disposeCloudGateway?.call());
+    await _releaseResource('android-offline-directory', () async {
+      await _closeAndroidOfflineDirectory?.call();
+    });
     await _releaseResource('account', () => _disposeAuthSession?.call());
     await _releaseResource('client', () => _open115Client?.dispose());
     await _releaseResource('owner', () async => closeOwnerConnection?.call());

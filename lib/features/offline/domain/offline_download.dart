@@ -1,5 +1,6 @@
 import '../../library/domain/music_track.dart';
 import 'offline_promotion.dart';
+import 'offline_media_store.dart';
 
 enum OfflineDownloadStatus {
   queued,
@@ -48,6 +49,8 @@ final class OfflineDownload {
     this.errorMessage,
     this.contentSha1 = '',
     this.promotion,
+    this.mediaReference,
+    this.retainedMediaPromotions = const [],
     this.systemInterrupted = false,
     this.authorizationGeneration,
     this._intent,
@@ -98,6 +101,8 @@ final class OfflineDownload {
   final String? errorMessage;
   final String contentSha1;
   final OfflinePromotion? promotion;
+  final OfflineMediaReference? mediaReference;
+  final List<OfflinePromotion> retainedMediaPromotions;
 
   /// Running user intent retained while a system execution permit is absent.
   /// This never authorizes a transfer by itself; the host must grant a fresh
@@ -119,7 +124,7 @@ final class OfflineDownload {
   MusicTrack get localTrack => track.copyWith(
     id: 'offline:$id',
     sourceType: MusicSourceType.offline,
-    filePath: filePath,
+    filePath: mediaReference?.uri.toString() ?? filePath,
     fileSize: isComplete ? receivedBytes : track.fileSize,
     sha1: contentSha1.isEmpty ? track.sha1 : contentSha1,
     pickCode: '',
@@ -136,6 +141,9 @@ final class OfflineDownload {
     String? contentSha1,
     OfflinePromotion? promotion,
     bool clearPromotion = false,
+    OfflineMediaReference? mediaReference,
+    bool clearMediaReference = false,
+    List<OfflinePromotion>? retainedMediaPromotions,
     bool? systemInterrupted,
     int? authorizationGeneration,
     bool clearAuthorizationGeneration = false,
@@ -161,6 +169,11 @@ final class OfflineDownload {
     errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     contentSha1: contentSha1 ?? this.contentSha1,
     promotion: clearPromotion ? null : (promotion ?? this.promotion),
+    mediaReference: clearMediaReference
+        ? null
+        : (mediaReference ?? this.mediaReference),
+    retainedMediaPromotions:
+        retainedMediaPromotions ?? this.retainedMediaPromotions,
     systemInterrupted:
         systemInterrupted ??
         (status == null || status == OfflineDownloadStatus.queued

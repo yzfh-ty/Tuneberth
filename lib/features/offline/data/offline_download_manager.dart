@@ -18,6 +18,10 @@ import '../domain/offline_promotion.dart';
 import '../domain/offline_schedule_outbox.dart';
 import 'offline_directory_lease.dart';
 import 'offline_partial_file.dart';
+import 'offline_media_store.dart';
+
+part 'offline_download_media_store.dart';
+part 'android_offline_media_migration.dart';
 
 /// Serial, bounded-memory downloads into an application-owned directory.
 ///
@@ -40,6 +44,7 @@ class OfflineDownloadManager extends ChangeNotifier
     OfflineDirectoryLease? directoryLease,
     this.requireCatalogSync = false,
     this._executionPermitted = true,
+    this.mediaStores,
   }) : _clientFactory = clientFactory ?? http.Client.new,
        _providedDirectoryLease = directoryLease,
        _storageQuotaBytes = _validateQuota(storageQuotaBytes);
@@ -58,6 +63,7 @@ class OfflineDownloadManager extends ChangeNotifier
   final Future<void> Function(int?)? _saveStorageQuota;
   final Duration networkTimeout;
   final bool requireCatalogSync;
+  final OfflineMediaStoreRouter? mediaStores;
   final _entries = <String, OfflineDownload>{};
   final _pendingAdmissions = <String, _BatchAdmission>{};
   int _intentCounter = 0;
@@ -86,6 +92,10 @@ class OfflineDownloadManager extends ChangeNotifier
   Future<void>? _maintenanceDrain;
   final _sourceResolutions = <Future<void>>{};
   bool _executionPermitted;
+  bool _mediaMigrationBlocked = false;
+  int _mediaMigrationReservedBytes = 0;
+  int _mediaManifestReservedBytes = 0;
+  bool get mediaMigrationBlocked => _mediaMigrationBlocked;
   int _executionGeneration = 0;
   int _executionHostGeneration = 0;
   final _pauseGenerations = <String, int>{};
@@ -119,6 +129,7 @@ class OfflineDownloadManager extends ChangeNotifier
   Map<String, OfflineScheduleTarget>? _executionPermitTargets;
   bool get _hasExecutionPermit =>
       _executionPermitted &&
+      !_mediaMigrationBlocked &&
       (_executionPermitSession == null ||
           _matchesResumeSession(_executionPermitSession!));
 
@@ -165,8 +176,9 @@ class OfflineDownloadManager extends ChangeNotifier
     final found = <String, int>{};
     await for (final entity in _directory.list(followLinks: false)) {
       if (entity is File &&
-          RegExp(r'^[a-f0-9]{64}\.[a-z0-9]{1,8}(?:\.part)?$')
-              .hasMatch(p.basename(entity.path))) {
+          RegExp(
+            r'^[a-f0-9]{64}\.(?:[a-z0-9]{1,8}(?:\.part)?|migration-[a-f0-9]{32}\.part)$',
+          ).hasMatch(p.basename(entity.path))) {
         found[entity.path] = await entity.length();
       }
     }
@@ -176,10 +188,10 @@ class OfflineDownloadManager extends ChangeNotifier
   }
 
   int _committedBytes(Iterable<OfflineDownload> entries) {
-    var committed = _ownedMediaBytes.values.fold(
-      0,
-      (sum, bytes) => sum + bytes,
-    );
+    var committed =
+        _ownedMediaBytes.values.fold(0, (sum, bytes) => sum + bytes) +
+        _externalMediaBytes(entries) +
+        _mediaMigrationReservedBytes;
     for (final entry in entries) {
       committed += _reservedBytes(entry);
     }
@@ -196,7 +208,11 @@ class OfflineDownloadManager extends ChangeNotifier
         ? entry.track.fileSize
         : entry.totalBytes;
     final partial = _ownedMediaBytes['${entry.filePath}.part'] ?? 0;
-    return expected > partial ? expected - partial : 0;
+    final external =
+        usesExternalMediaStore && entry.promotion?.mediaPublication == null
+        ? max(expected, partial)
+        : 0;
+    return (expected > partial ? expected - partial : 0) + external;
   }
 
   void _checkStorageBudget(int committed) {
@@ -524,7 +540,10 @@ class OfflineDownloadManager extends ChangeNotifier
         }
         final decoded = jsonDecode(await _manifest.readAsString());
         if (decoded is Map &&
-            (decoded['version'] == 1 || decoded['version'] == 2)) {
+            decoded['version'] is int &&
+            (decoded['version'] == 1 ||
+                decoded['version'] == 2 ||
+                decoded['version'] == 3)) {
           final legacy = decoded['version'] == 1;
           if (!legacy) {
             int counter(String key) {
@@ -558,7 +577,11 @@ class OfflineDownloadManager extends ChangeNotifier
             final intentRevisions = <int>{};
             final queueOrdinals = <int>{};
             for (final raw in records) {
-              final entry = _decodeEntry(raw, legacy: legacy);
+              final entry = _decodeEntry(
+                raw,
+                legacy: legacy,
+                mediaAllowed: decoded['version'] == 3,
+              );
               if (entry == null ||
                   !identities.add(entry.id) ||
                   (!legacy &&
@@ -585,7 +608,7 @@ class OfflineDownloadManager extends ChangeNotifier
             // partials: an invalid later record invalidates the entire index.
             for (final entry in decodedEntries) {
               var restored = entry;
-              if (entry.isComplete) {
+              if (entry.isComplete && entry.mediaReference == null) {
                 final file = File(entry.filePath);
                 var unavailable = !_sha1Pattern.hasMatch(entry.contentSha1);
                 try {
@@ -633,7 +656,7 @@ class OfflineDownloadManager extends ChangeNotifier
                     receivedBytes: prepared!.size,
                     totalBytes: prepared.size,
                   );
-                } else {
+                } else if (prepared?.mediaPublication == null) {
                   restored = restored.copyWith(clearPromotion: true);
                   final partial = _partial(restored);
                   final progress = await partial.inspectProgress();
@@ -793,6 +816,8 @@ class OfflineDownloadManager extends ChangeNotifier
         receivedBytes: existing?.receivedBytes ?? 0,
         contentSha1: existing?.contentSha1 ?? '',
         promotion: !_allowsDirectRecovery ? existing?.promotion : null,
+        mediaReference: existing?.mediaReference,
+        retainedMediaPromotions: _retainedForNewAdmission(existing),
         systemInterrupted:
             !_hasExecutionPermit || _executionPermitTargets != null,
       ),
@@ -1065,6 +1090,7 @@ class OfflineDownloadManager extends ChangeNotifier
           ),
           resumeSession: session,
         );
+        await _cleanupCompletedStaging(_entries[id]);
       } on _DownloadCancelled {
         // A concurrent cancel/remove owns the result now.
       }
@@ -1214,7 +1240,9 @@ class OfflineDownloadManager extends ChangeNotifier
         checkCurrent: checkCurrent,
       );
       checkCurrent();
-      if (body == null) return false;
+      if (body == null && promotion.mediaPublication?.document == null) {
+        return false;
+      }
       if (run == null) {
         entry = await _bindExplicitAuthorization(
           entry,
@@ -1223,6 +1251,61 @@ class OfflineDownloadManager extends ChangeNotifier
         );
       }
       checkCurrent();
+      if (usesExternalMediaStore) {
+        void externalCheck() {
+          final current = _entries[entry.id];
+          if (run != null) _checkRun(run);
+          if (_closed ||
+              current == null ||
+              current.intentRevision != entry.intentRevision ||
+              current.executionAttempt != entry.executionAttempt ||
+              (resumeGeneration != null &&
+                  (_pauseGenerations[entry.id] ?? 0) != resumeGeneration) ||
+              !_hasEntryExecutionPermit(current) ||
+              !_admissionSessionMatches(
+                entry.accountId,
+                epoch,
+                authorizationGeneration,
+              )) {
+            throw const _DownloadCancelled();
+          }
+        }
+
+        await _publishExternalMedia(
+          entry,
+          body,
+          promotion,
+          run: run,
+          resumeSession: _ResumeSession(
+            entry.accountId,
+            epoch,
+            authorizationGeneration,
+          ),
+          checkCurrent: externalCheck,
+        );
+        return true;
+      }
+      if (body == null) {
+        throw const OfflineMediaStoreException(
+          OfflineMediaFailure.unavailable,
+          '原媒体目录仍有待恢复的音频，请先恢复目录授权或完成迁移',
+        );
+      }
+      if (promotion.mediaPublication != null) {
+        final retained = [...entry.retainedMediaPromotions, promotion];
+        if (retained.length > 64) throw StateError('待处理的目录写入记录过多，请先清理后重试');
+        entry = entry.copyWith(
+          promotion: OfflinePromotion(
+            attempt: promotion.attempt,
+            size: promotion.size,
+            sha1: promotion.sha1,
+          ),
+          retainedMediaPromotions: retained,
+        );
+        _entries[entry.id] = entry;
+        await _persist();
+        checkCurrent();
+      }
       if (p.equals(body.path, '${entry.filePath}.part')) {
         await _serializeStorage(() async {
           checkCurrent();
@@ -1628,6 +1711,7 @@ class OfflineDownloadManager extends ChangeNotifier
     Iterable<OfflineScheduleTarget>? permittedTargets,
   }) async {
     _checkOpen();
+    if (_mediaMigrationBlocked) throw StateError('离线目录迁移尚未完成，请重试迁移');
     final targets = permittedTargets == null
         ? null
         : Map<String, OfflineScheduleTarget>.unmodifiable({
@@ -1715,7 +1799,7 @@ class OfflineDownloadManager extends ChangeNotifier
   Future<void> resumeForegroundExecution() {
     try {
       _checkOpen();
-      if (_maintenanceDrain != null) {
+      if (_maintenanceDrain != null || _mediaMigrationBlocked) {
         throw StateError('离线维护仍在排空，请等待完成后重试');
       }
       _foregroundResumeRequest = _currentForegroundExecutionRequest;
@@ -1966,6 +2050,8 @@ class OfflineDownloadManager extends ChangeNotifier
                 receivedBytes: existing?.receivedBytes ?? 0,
                 contentSha1: existing?.contentSha1 ?? '',
                 promotion: !_allowsDirectRecovery ? existing?.promotion : null,
+                mediaReference: existing?.mediaReference,
+                retainedMediaPromotions: _retainedForNewAdmission(existing),
                 systemInterrupted:
                     !_hasExecutionPermit || _executionPermitTargets != null,
               ),
@@ -2082,7 +2168,7 @@ class OfflineDownloadManager extends ChangeNotifier
               _reservedBytes(admission.previous) +
               _reservedBytes(candidate);
           if (nextCount > _maximumEntries ||
-              nextBytes > _maximumManifestBytes ||
+              nextBytes + _mediaManifestReservedBytes > _maximumManifestBytes ||
               (_storageQuotaBytes != null &&
                   nextCommitted > _storageQuotaBytes!)) {
             failed++;
@@ -2295,10 +2381,11 @@ class OfflineDownloadManager extends ChangeNotifier
     try {
       await _serializeStorage(() async {
         await _partial(entry).discard();
+        await _removeExternalMedia(entry);
         await _deleteIfPresent(File(entry.filePath));
         await _scanStorage();
       });
-    } on FileSystemException {
+    } on Object {
       _entries[id] = entry.copyWith(errorMessage: '无法删除离线文件，请停止播放后重试');
       await _persist();
       _notify();
@@ -2343,7 +2430,12 @@ class OfflineDownloadManager extends ChangeNotifier
               !_generationMatches(authorizationGeneration))) {
         return null;
       }
-      return PlaybackSource(trackId: track.id, uri: file.uri);
+      return PlaybackSource(
+        trackId: track.id,
+        uri: entry.mediaReference?.uri ?? file.uri,
+      );
+    } on OfflineMediaStoreException {
+      return null;
     } on FileSystemException {
       // Contention/temporary access errors reject only this attempt. They do
       // not establish corruption and must not invalidate a verified copy.
@@ -2439,6 +2531,7 @@ class OfflineDownloadManager extends ChangeNotifier
             ),
             run: run,
           );
+          await _cleanupCompletedStaging(_entries[id]);
           continue;
         }
         await _download(entry, run);
@@ -2507,6 +2600,8 @@ class OfflineDownloadManager extends ChangeNotifier
                 ? error.message
                 : error is StateError && error.message == _quotaExceededMessage
                 ? _quotaExceededMessage
+                : error is OfflineMediaStoreException
+                ? error.message
                 : error is FileSystemException
                 ? '无法保存离线文件，请检查存储空间和目录权限后重试'
                 : '下载失败，请检查网络后重试',
@@ -2558,6 +2653,8 @@ class OfflineDownloadManager extends ChangeNotifier
   }
 
   Future<void> _download(OfflineDownload original, _DownloadRun run) async {
+    await _checkDestinationAvailable();
+    _checkRun(run);
     final partial = _partial(original);
     var digest = _DigestSink();
     var hasher = sha1.startChunkedConversion(digest);
@@ -2777,7 +2874,11 @@ class OfflineDownloadManager extends ChangeNotifier
                     storageCommittedBytes +
                         chunk.length -
                         _reservedBytes(entry) +
-                        (expectedSize > after ? expectedSize - after : 0),
+                        (expectedSize > after ? expectedSize - after : 0) +
+                        (usesExternalMediaStore &&
+                                entry?.promotion?.mediaPublication == null
+                            ? max(expectedSize, after)
+                            : 0),
                   );
                   try {
                     await partial.append(
@@ -2876,6 +2977,16 @@ class OfflineDownloadManager extends ChangeNotifier
         rethrow;
       }
       _checkRun(run);
+      if (await _publishExternalMedia(
+        prepared,
+        partial.part,
+        promotion,
+        run: run,
+        checkCurrent: () => _checkRun(run),
+      )) {
+        promoted = true;
+        return;
+      }
       await _serializeStorage(() async {
         _checkRun(run);
         await partial.part.rename(original.filePath);
@@ -2957,6 +3068,10 @@ class OfflineDownloadManager extends ChangeNotifier
   }
 
   Future<bool> _isVerifiedFile(OfflineDownload entry) async {
+    final reference = entry.mediaReference;
+    if (reference != null) {
+      return (await _store(reference.descriptor)).verifyReference(reference);
+    }
     try {
       final file = File(entry.filePath);
       return await file.length() == entry.receivedBytes &&
@@ -3238,23 +3353,36 @@ class OfflineDownloadManager extends ChangeNotifier
               'total': 1 << 44,
               'sha1': 'f' * 40,
               'promotion': {
-                'version': 1,
+                'version': entry.promotion?.mediaPublication == null ? 1 : 2,
                 'attempt': 'f' * 32,
                 'size': 1 << 44,
                 'sha1': 'f' * 40,
+                if (entry.promotion?.mediaPublication != null)
+                  'mediaPublication': entry.promotion!.mediaPublication!
+                      .toJson(),
               },
             },
           },
       ],
     });
-    if (utf8.encode(payload).length > _maximumManifestBytes) {
+    if (utf8.encode(payload).length + _mediaManifestReservedBytes >
+        _maximumManifestBytes) {
       throw StateError('离线任务目录已达容量上限，请先删除不再需要的任务');
     }
     return payload;
   }
 
   Map<String, Object?> _manifestHeader({bool reserveCompletion = false}) => {
-    'version': 2,
+    'version':
+        usesExternalMediaStore ||
+            _entries.values.any(
+              (e) =>
+                  e.mediaReference != null ||
+                  e.promotion?.mediaPublication != null ||
+                  e.retainedMediaPromotions.isNotEmpty,
+            )
+        ? 3
+        : 2,
     'intentCounter': reserveCompletion
         ? OfflineScheduleSnapshot.maximumCounter
         : _intentCounter,
@@ -3294,10 +3422,12 @@ class OfflineDownloadManager extends ChangeNotifier
           'total': 1 << 44,
           'sha1': 'f' * 40,
           'promotion': {
-            'version': 1,
+            'version': entry.promotion?.mediaPublication == null ? 1 : 2,
             'attempt': 'f' * 32,
             'size': 1 << 44,
             'sha1': 'f' * 40,
+            if (entry.promotion?.mediaPublication != null)
+              'mediaPublication': entry.promotion!.mediaPublication!.toJson(),
           },
         }),
       )
@@ -3318,6 +3448,12 @@ class OfflineDownloadManager extends ChangeNotifier
     'total': entry.totalBytes,
     'sha1': entry.contentSha1,
     if (entry.promotion != null) 'promotion': entry.promotion!.encode(),
+    if (entry.mediaReference != null)
+      'mediaReference': entry.mediaReference!.toJson(),
+    if (entry.retainedMediaPromotions.isNotEmpty)
+      'retainedMediaPromotions': [
+        for (final value in entry.retainedMediaPromotions) value.encode(),
+      ],
     // Errors are transient UI messages. Restart restores a fixed safe message,
     // so failures never increase the manifest's reserved size.
     'track': {
@@ -3348,11 +3484,43 @@ class OfflineDownloadManager extends ChangeNotifier
     },
   };
 
-  OfflineDownload? _decodeEntry(Object? raw, {required bool legacy}) {
+  OfflineDownload? _decodeEntry(
+    Object? raw, {
+    required bool legacy,
+    bool mediaAllowed = false,
+  }) {
     if (raw is! Map) return null;
+    if (mediaAllowed &&
+        !const {
+          'id',
+          'account',
+          'authorizationGeneration',
+          'status',
+          'intent',
+          'intentRevision',
+          'queueOrdinal',
+          'executionAttempt',
+          'systemInterrupted',
+          'received',
+          'total',
+          'sha1',
+          'promotion',
+          'mediaReference',
+          'retainedMediaPromotions',
+          'track',
+        }.containsAll(raw.keys)) {
+      return null;
+    }
     if (raw.containsKey('systemInterrupted') &&
         (raw['systemInterrupted'] is! bool ||
             (raw['systemInterrupted'] == true && raw['status'] != 'queued'))) {
+      return null;
+    }
+    if (!mediaAllowed &&
+        (raw.containsKey('mediaReference') ||
+            raw.containsKey('retainedMediaPromotions') ||
+            (raw['promotion'] is Map &&
+                (raw['promotion'] as Map)['version'] == 2))) {
       return null;
     }
     final id = raw['id'];
@@ -3370,6 +3538,42 @@ class OfflineDownloadManager extends ChangeNotifier
                     OfflineDownload.maximumAuthorizationGeneration)) ||
         metadata is! Map) {
       return null;
+    }
+    if (mediaAllowed) {
+      for (final key in ['received', 'total']) {
+        final value = raw[key];
+        if (value is! int || value < 0 || value > _maximumDownloadBytes) {
+          return null;
+        }
+      }
+      if (raw['sha1'] is! String ||
+          metadata['fileSize'] is! int ||
+          !const {
+            'id',
+            'sourceId',
+            'title',
+            'artist',
+            'album',
+            'albumArtist',
+            'genre',
+            'year',
+            'trackNumber',
+            'discNumber',
+            'durationMs',
+            'fileName',
+            'extension',
+            'fileSize',
+            'sha1',
+            'modifiedAt',
+            'bitrate',
+            'sampleRate',
+            'channels',
+            'lyrics',
+            'coverPath',
+            'metadataLoaded',
+          }.containsAll(metadata.keys)) {
+        return null;
+      }
     }
     String text(String key) =>
         metadata[key] is String ? metadata[key] as String : '';
@@ -3456,6 +3660,29 @@ class OfflineDownloadManager extends ChangeNotifier
         return null;
       }
     }
+    final reference = raw['mediaReference'] == null
+        ? null
+        : OfflineMediaReference.fromJson(raw['mediaReference']);
+    final retainedRaw = raw['retainedMediaPromotions'] ?? const [];
+    if (retainedRaw is! List || retainedRaw.length > 64) return null;
+    final retained = <OfflinePromotion>[];
+    for (final value in retainedRaw) {
+      final item = OfflinePromotion.decode(
+        value,
+        expectedSize: track.fileSize,
+        expectedSha1: track.sha1,
+      );
+      if (item?.mediaPublication == null) return null;
+      retained.add(item!);
+    }
+    if (reference != null &&
+        (reference.byteSize != raw['received'] ||
+            reference.sha1 != raw['sha1'] ||
+            (track.fileSize > 0 && reference.byteSize != track.fileSize) ||
+            (track.sha1.trim().isNotEmpty &&
+                reference.sha1 != track.sha1.trim().toLowerCase()))) {
+      return null;
+    }
     final promotion = OfflinePromotion.decode(
       raw['promotion'],
       expectedSize: track.fileSize,
@@ -3488,6 +3715,8 @@ class OfflineDownloadManager extends ChangeNotifier
           : 0,
       contentSha1: raw['sha1'] is String ? raw['sha1'] as String : '',
       promotion: promotion,
+      mediaReference: reference,
+      retainedMediaPromotions: List.unmodifiable(retained),
       systemInterrupted: raw['systemInterrupted'] == true,
       errorMessage: status == OfflineDownloadStatus.failed
           ? '上次下载未完成或文件不可用，请重试'
@@ -3523,8 +3752,12 @@ class OfflineDownloadManager extends ChangeNotifier
     unawaited(
       _close().then<void>(
         (_) => completion.complete(),
-        onError: (Object error, StackTrace stackTrace) =>
-            completion.completeError(error, stackTrace),
+        onError: (Object error, StackTrace stackTrace) {
+          // Retain the directory lease if a native owner could not drain. A
+          // later close joins that same owner's cleanup retry.
+          if (_lockHeld && mediaStores != null) _closing = null;
+          completion.completeError(error, stackTrace);
+        },
       ),
     );
     return completion.future;
@@ -3569,6 +3802,7 @@ class OfflineDownloadManager extends ChangeNotifier
       await _pauseOperations;
       if (_lockHeld) await _persist();
     } finally {
+      await mediaStores?.close();
       await _releaseDirectoryLock();
       super.dispose();
     }

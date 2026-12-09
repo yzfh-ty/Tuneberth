@@ -19,7 +19,8 @@ validation checkpoints and Android device acceptance remain separate evidence.
   internal runtime capabilities cannot change the strict UI handshake.
 - The root Dart entrypoint must be retained as `tuneberthOwnerMain`.
 - Native startup registers only the credentials plugin, legacy secure storage,
-  shared preferences, SQLite and the dedicated runtime bridge. It never uses the
+  shared preferences, SQLite, the dedicated SAF media storage plugin and the
+  runtime bridge. It never uses the
   generated native plugin registrant or registers playback/UI plugins.
 - Frames are strict JSON, at most 256 KiB in UTF-8. Native verifies routing
   version, owner boot and connection ownership; Dart owns domain validation,
@@ -114,6 +115,74 @@ do not prove an orphaned capability can be taken over, provide the complete
 import/relink interface, or authorize an unrelated writer to establish a new
 reservation during Owner initialization. Unknown foreign reservations remain
 blocked until exclusive ownership can be established.
+
+Final host shutdown uses `maintenance.retire` with the exact lease. It confirms
+capability retirement while keeping native scheduling and ordinary admission
+closed, including after a started storage migration fails. Its same-lease
+receipt supports explicit retries after a lost reply. This terminal Owner
+does not refresh or acquire new work before it drains and exits.
+
+## Download account scope
+
+Download projections carry `bootId`, `authorizationGeneration`, `accountId`
+and `accountScopeKnown`. The reader accepts the old three-field identity as an
+already confirmed legacy scope; new writers always include the fourth field.
+An unknown account is distinct from a confirmed null account after logout.
+
+Before credentials or a profile are restored, the Owner can publish a device
+projection at generation zero with an unknown account. Completed local copies
+can be inspected and resolved without the profile request succeeding. Device
+pause/cancel/remove and quota commands still validate the current boot and
+snapshot identity. Cloud cache shortcuts, enqueue, retry and resume require a
+confirmed account and positive authorization generation.
+
+The observed generation never moves backwards while an unconfirmed change
+withdraws cloud authority. The UI retains the confirmed account binding for
+each current boot/generation, including confirmed logout. A first unknown scope
+may become confirmed; an unknown transition cannot replace an already confirmed
+account at the same generation. The native maintenance-open acknowledgement
+opens admission independently of profile restoration; it never authorizes a
+cloud transfer or restores a paused/cancelled intent.
+
+## Device offline storage
+
+The shared UI connection also exposes a typed `OwnerStorageClient`. Device
+storage settings are separate from portable preferences and account authority.
+The private control directory continues to own the download manifest and resume
+bodies; verified completed audio may live in a managed SAF directory.
+
+- `storage.snapshot` and `storage.refresh` accept `{}`. Their complete snapshot
+  includes boot/revision/generation, active destination, pending plan, health,
+  retained stores and the durable `recoveryRequired` flag. Health can report
+  maintenance fencing independently of an unfinished storage migration.
+- `storage.plan` and `storage.cancel` require the expected boot, revision and
+  storage generation plus a unique command ID. Selecting a destination saves
+  a plan; it does not interrupt the current store. A started migration cannot
+  be cancelled as an unstarted plan.
+- `storage.apply` additionally requires the exact database maintenance lease
+  and plan ID. The UI process first drains and retires its entire old graph;
+  the Owner validates its actual lease before copying any media. A persistent
+  started flag fences ordinary downloads and scheduling after failure or
+  process restart until the same migration completes.
+- Migration journals retain target ownership and confirmed phases across
+  references, catalog and active configuration commits. The process host
+  retries by refreshing the snapshot under the same lease and checking the
+  original plan. A lost final reply can be confirmed only by the exact target
+  and generation; it cannot apply a replacement plan.
+- `storage.reauthorize` uses the same plan, exact lease and current revision.
+  The user selects the original source/target trees again; native ownership
+  and root identities must match. Only their renewed persistent grant times
+  are bound on this device. The original migration journal remains intact,
+  and copied documents still require full ownership and content verification.
+- Directory migration preserves task intent and stable offline track IDs.
+  Playback and downloads remain paused while a new graph is prepared. Old
+  audio is retained; writes and deletes use native ownership proofs and wait
+  for actual document readers to retire.
+
+The headless whitelist registers `AndroidSafMediaStorePlugin`, which has no
+Activity or playback dependency. The ordinary UI SAF library plugin owns the
+picker and playback leases. Protocol and device verification details are in
+[the SAF plugin README](../tuneberth_android_saf/README.md).
 
 ## System download scheduling
 

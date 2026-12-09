@@ -8,16 +8,26 @@ final class OfflineOwnerIdentity {
     required this.bootId,
     required this.authorizationGeneration,
     required this.accountId,
+    this.accountScopeKnown = true,
   });
 
   final String bootId;
   final int authorizationGeneration;
   final String? accountId;
 
+  /// False means the Owner has not confirmed this authorization's account.
+  /// A known null account is an acknowledged absence, not a pending profile.
+  final bool accountScopeKnown;
+  bool get hasAccountAuthority =>
+      accountScopeKnown &&
+      authorizationGeneration > 0 &&
+      (accountId?.isNotEmpty ?? false);
+
   bool matches(OfflineOwnerIdentity other) =>
       bootId == other.bootId &&
       authorizationGeneration == other.authorizationGeneration &&
-      accountId == other.accountId;
+      accountId == other.accountId &&
+      accountScopeKnown == other.accountScopeKnown;
 }
 
 /// Every page belongs to one frozen snapshot. Live progress cannot change the

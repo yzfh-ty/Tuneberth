@@ -25,6 +25,8 @@ import '../../offline/domain/offline_downloads.dart';
 import '../../offline/presentation/offline_storage_panel.dart';
 import '../../offline/presentation/offline_directory_controller.dart';
 import '../../offline/presentation/offline_directory_panel.dart';
+import '../../offline/presentation/android_offline_directory_controller.dart';
+import '../../offline/presentation/android_offline_directory_panel.dart';
 import 'cloud115_auth_dialog.dart';
 import 'cloud115_account_actions.dart';
 import 'cloud115_folder_dialog.dart';
@@ -49,6 +51,8 @@ class SettingsPage extends StatelessWidget {
     this.crossfade,
     this.offlineDownloads,
     this.offlineDirectory,
+    this.androidOfflineDirectory,
+    this.applyAndroidOfflineStorage,
     this.onRelocateLocalFolder,
     this.relocationFolderPicker,
     this.captureBackupArchive,
@@ -70,6 +74,8 @@ class SettingsPage extends StatelessWidget {
   final CrossfadeController? crossfade;
   final OfflineDownloads? offlineDownloads;
   final OfflineDirectoryController? offlineDirectory;
+  final AndroidOfflineDirectoryController? androidOfflineDirectory;
+  final AndroidOfflineStorageApply? applyAndroidOfflineStorage;
   final LocalFolderRelocator? onRelocateLocalFolder;
   final LocalRelocationFolderPicker? relocationFolderPicker;
   final Future<Uint8List> Function()? captureBackupArchive;
@@ -478,6 +484,13 @@ class SettingsPage extends StatelessWidget {
                     OfflineDirectoryPanel(
                       controller: offlineDirectory!,
                       enabled: !libraryController.isRelocatingLocalFolder,
+                    ),
+                  ],
+                  if (androidOfflineDirectory != null) ...[
+                    const SizedBox(height: 24),
+                    AndroidOfflineDirectoryPanel(
+                      controller: androidOfflineDirectory!,
+                      applyThroughHost: applyAndroidOfflineStorage,
                     ),
                   ],
                   const SizedBox(height: 32),

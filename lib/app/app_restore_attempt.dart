@@ -38,9 +38,17 @@ final class AppRestoreAttempt {
          const BackupArchiveCodec().encode(archive),
        );
 
+  /// A graph transition with no imported archive. It retains the same exact
+  /// maintenance and candidate owners as restoration, but only rebuilds the
+  /// current durable library after a device operation has committed.
+  AppRestoreAttempt.maintenance({
+    required this.process,
+    this.environment = const AppGraphEnvironment(),
+  }) : _archive = null;
+
   final AppProcessServices process;
   final AppGraphEnvironment environment;
-  final BackupArchive _archive;
+  final BackupArchive? _archive;
   static final String _bootId = 'restore-host:${_randomIdentity()}';
   final String _connectionId = 'restore-host:${_randomIdentity()}';
   final String _nonce = _randomIdentity();
@@ -85,6 +93,7 @@ final class AppRestoreAttempt {
   Future<BackupRestorePreview> prepare() {
     try {
       _checkOpen();
+      if (_archive == null) throw StateError('维护切换没有待导入的备份');
       if (_confirmStarted || _cancelling) {
         throw StateError('恢复事务已经接受确认或取消');
       }
@@ -127,7 +136,7 @@ final class AppRestoreAttempt {
       _recovered = true;
     }
     _checkOpen();
-    final selected = await _service!.preview(_archive);
+    final selected = await _service!.preview(_archive!);
     _checkOpen();
     _preview = selected;
     _phase = AppRestoreAttemptPhase.awaitingConfirmation;
@@ -149,6 +158,51 @@ final class AppRestoreAttempt {
       preferences: _preferences!,
       maintenanceLease: _lease!,
     );
+  }
+
+  Future<T> withMaintenanceLease<T>(
+    Future<T> Function(BackupRestoreMaintenanceLease lease) action,
+  ) {
+    try {
+      _checkOpen();
+      if (_archive != null ||
+          _confirmStarted ||
+          _cancelling ||
+          _candidate != null ||
+          _activatedGraph != null ||
+          _operation != null) {
+        throw StateError('当前维护阶段不能执行设备存储操作');
+      }
+    } catch (error, stack) {
+      return Future<T>.error(error, stack);
+    }
+    final completion = Completer<T>();
+    final settled = Completer<void>();
+    _operation = settled.future;
+    completion.future.ignore();
+    unawaited(() async {
+      try {
+        await _openService();
+        _checkOpen();
+        if (!_recovered) {
+          await _service!.recoverPending();
+          _recovered = true;
+        }
+        _checkOpen();
+        _phase = AppRestoreAttemptPhase.applying;
+        final result = await action(_lease!);
+        _checkOpen();
+        _phase = AppRestoreAttemptPhase.awaitingConfirmation;
+        completion.complete(result);
+      } catch (error, stack) {
+        _failure = error;
+        completion.completeError(error, stack);
+      } finally {
+        _operation = null;
+        settled.complete();
+      }
+    }());
+    return completion.future;
   }
 
   Future<BackupRestoreMaintenanceLease> _acquireMaintenance() async {
@@ -174,6 +228,9 @@ final class AppRestoreAttempt {
   Future<AppDependencies> _finish({required bool cancel}) {
     try {
       _checkOpen();
+      if (!cancel && _archive == null) {
+        throw StateError('维护切换只能重新接入当前曲库');
+      }
       if (cancel ? _confirmStarted : _cancelling) {
         throw StateError('恢复确认与取消不能相互替换');
       }
@@ -262,7 +319,7 @@ final class AppRestoreAttempt {
   Future<void> _applyConfirmedArchive() async {
     _phase = AppRestoreAttemptPhase.applying;
     final digest = sha256
-        .convert(const BackupArchiveCodec().encode(_archive))
+        .convert(const BackupArchiveCodec().encode(_archive!))
         .toString();
     final committed = await _database!.getBackupRestoreReceipt(digest);
     _checkOpen();
@@ -343,12 +400,7 @@ final class AppRestoreAttempt {
           }
           if (Platform.isAndroid) {
             final owner = _owner ??= await process.ensureOwnerMaintenance();
-            final status = await owner.release(lease);
-            if (status.recoveryRequired ||
-                status.persistentBlocked ||
-                owner.releaseNeedsConfirmation) {
-              throw const BackupRestoreException('恢复维护释放仍待确认，请重试关闭');
-            }
+            await owner.retire(lease);
           } else {
             final status = await _database!.releaseBackupRestoreMaintenance(
               lease,

@@ -51,6 +51,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     MethodChannel.MethodCallHandler, PluginRegistry.ActivityResultListener {
     companion object {
+        private val detachedPlaybackLeases = ConcurrentHashMap<String, SafPlaybackLease<ParcelFileDescriptor>>()
+        private val detachedVerificationReads = ConcurrentHashMap.newKeySet<DocumentVerification>()
         private const val CHANNEL = "de.tyverse.tuneberth/android_saf_library"
         private const val PICK_TREE = 0x7453
         private const val PICK_BACKUP = 0x7454
@@ -89,18 +91,26 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     private val ranges = ConcurrentHashMap<String, RangeRead>()
     private val documentReads = ConcurrentHashMap.newKeySet<Scan>()
     private val verifications = ConcurrentHashMap<String, DocumentVerification>()
-    private val leases = ConcurrentHashMap<String, ParcelFileDescriptor>()
+    private val leases = ConcurrentHashMap<String, SafPlaybackLease<ParcelFileDescriptor>>()
+    private val mediaStore = AndroidSafMediaStorePlugin()
     private val attached = AtomicBoolean(false)
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
+        mediaStore.onAttachedToEngine(binding)
         channel = MethodChannel(binding.binaryMessenger, CHANNEL)
         channel.setMethodCallHandler(this)
         attached.set(true)
+        playbackWorkers.execute {
+            detachedPlaybackLeases.forEach { (id, lease) ->
+                try { lease.close(); detachedPlaybackLeases.remove(id, lease) } catch (_: Exception) { }
+            }
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         attached.set(false)
+        mediaStore.onDetachedFromEngine(binding)
         channel.setMethodCallHandler(null)
         activityBinding?.removeActivityResultListener(this)
         activityBinding = null
@@ -114,10 +124,15 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         documentReads.forEach { it.cancel() }
         documentReads.clear()
         verifications.values.forEach {
+            detachedVerificationReads.add(it)
             requestVerificationCancellation(it)
         }
         synchronized(leases) {
-            leases.keys.toList().forEach { id -> leases.remove(id)?.closeQuietly() }
+            leases.forEach { (id, lease) ->
+                detachedPlaybackLeases[id] = lease
+                try { lease.close(); leases.remove(id, lease); detachedPlaybackLeases.remove(id, lease) }
+                catch (_: Exception) { /* Retain the descriptor and registry permit for a later retry. */ }
+            }
         }
         workers.shutdownNow()
         rangeWorkers.shutdownNow()
@@ -139,6 +154,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activityBinding = binding
+        mediaStore.onAttachedToActivity(binding)
         binding.addActivityResultListener(this)
     }
 
@@ -146,11 +162,13 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         onAttachedToActivity(binding)
 
     override fun onDetachedFromActivityForConfigChanges() {
+        mediaStore.onDetachedFromActivityForConfigChanges()
         activityBinding?.removeActivityResultListener(this)
         activityBinding = null
     }
 
     override fun onDetachedFromActivity() {
+        mediaStore.onDetachedFromActivity()
         onDetachedFromActivityForConfigChanges()
         picker?.error("ACTIVITY_DETACHED", "The folder picker Activity was detached", null)
         picker = null
@@ -208,7 +226,11 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
                 }
                 "releasePlayback" -> {
                     val id = requiredString(call, "leaseId")
-                    background(result, executor = playbackWorkers) { leases.remove(id)?.close(); null }
+                    background(result, executor = playbackWorkers) {
+                        val lease = leases[id]
+                        if (lease != null) { lease.close(); leases.remove(id, lease) }
+                        null
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -375,6 +397,8 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     }
 
     private fun releaseGrant(uri: Uri) {
+        // Removing an ordinary library source cannot revoke an active offline store.
+        if (mediaStore.retainsGrant(uri.toString())) return
         scans.values.filter { it.tree == uri }.forEach { it.cancel() }
         val treeId = DocumentsContract.getTreeDocumentId(uri)
         ranges.values.filter {
@@ -498,8 +522,11 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     ): List<Map<String, Any?>> {
         scan.check()
         verifyTree(scan.tree, scan)
+        val authority = scan.tree.authority.orEmpty()
+        val rootId = DocumentsContract.getTreeDocumentId(scan.tree)
+        if (mediaStore.isManagedRoot(authority, rootId)) return emptyList()
         val pending = ArrayDeque<Pair<String, Int>>()
-        pending.add(DocumentsContract.getTreeDocumentId(scan.tree) to 0)
+        pending.add(rootId to 0)
         val visitedDirectories = HashSet<String>()
         val visitedFiles = HashSet<String>()
         val tracks = ArrayList<Map<String, Any?>>()
@@ -507,6 +534,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
         while (pending.isNotEmpty()) {
             scan.check()
             val (parentId, depth) = pending.removeFirst()
+            if (mediaStore.isManagedRoot(authority, parentId)) continue
             if (!visitedDirectories.add(parentId)) continue
             if (depth > MAX_DEPTH) throw SafFailure("SCAN_LIMIT", "The directory tree is too deep")
             val children = ArrayList<Doc>()
@@ -526,7 +554,9 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
                 scan.check()
                 if (doc.isDirectory) {
                     // Document IDs are opaque. Track visited IDs instead of reconstructing paths.
-                    if (!visitedDirectories.contains(doc.id)) pending.add(doc.id to depth + 1)
+                    if (!visitedDirectories.contains(doc.id) && !mediaStore.isManagedRoot(authority, doc.id)) {
+                        pending.add(doc.id to depth + 1)
+                    }
                     continue
                 }
                 if (extension(doc.name) !in AUDIO_EXTENSIONS || !visitedFiles.add(doc.id)) continue
@@ -703,24 +733,25 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     }
 
     private fun openPlayback(uri: Uri): Map<String, Any?> {
-        val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("The provider returned no playback descriptor")
+        val key = AndroidSafMediaStoreProvider(context).key(uri.toString())
+        val permit = SafDocumentAccessRegistry.process.acquireRead(key)
+        val descriptor = try {
+            context.contentResolver.openFileDescriptor(uri, "r")
+                ?: throw IOException("The provider returned no playback descriptor")
+        } catch (error: Exception) { permit.close(); throw error }
+        val lease = SafPlaybackLease(descriptor, permit)
+        val id = UUID.randomUUID().toString()
         try {
-            val seekable = try {
-                Os.lseek(descriptor.fileDescriptor, 0, OsConstants.SEEK_CUR)
-                true
-            } catch (_: android.system.ErrnoException) {
-                false
-            }
-            val id = UUID.randomUUID().toString()
-            // fd:// borrows this descriptor; callers must keep the lease until mpv unloads it.
+            val seekable = try { Os.lseek(descriptor.fileDescriptor, 0, OsConstants.SEEK_CUR); true }
+                catch (_: android.system.ErrnoException) { false }
             synchronized(leases) {
                 if (!attached.get()) throw SafFailure("ENGINE_DETACHED", "The Flutter engine was detached")
-                leases[id] = descriptor
+                leases[id] = lease
             }
             return mapOf("leaseId" to id, "uri" to "fd://${descriptor.fd}", "seekable" to seekable)
         } catch (error: Exception) {
-            descriptor.closeQuietly()
+            try { lease.close() }
+            catch (_: Exception) { detachedPlaybackLeases[id] = lease }
             throw error
         }
     }
@@ -853,6 +884,8 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
                 read.started.set(true)
                 try {
                     read.check()
+                    read.accessPermit = SafDocumentAccessRegistry.process.acquireRead(
+                        AndroidSafMediaStoreProvider(context).key(uri.toString()))
                     val before = verificationSnapshot(uri, read)
                     if (before.document.size != expectedBytes) {
                         throw SafFailure("CONTENT_MISMATCH", "The document content differs")
@@ -941,6 +974,9 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     private fun completeVerificationIfReady(read: DocumentVerification) {
         if (!read.completion.ready || read.resources.hasOpenResources) return
+        read.accessPermit?.close()
+        read.accessPermit = null
+        detachedVerificationReads.remove(read)
         verifications.remove(read.id, read)
         if (read.completed.compareAndSet(false, true)) {
             val failure = when {
@@ -1153,6 +1189,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
 
     private fun failureCode(error: Exception): String = when (error) {
         is SafFailure -> error.code
+        is SafDocumentAccessRegistry.Busy -> "DOCUMENT_BUSY"
         is FreshDocumentContentReader.Failure -> error.code
         is OperationCanceledException -> "SCAN_CANCELLED"
         is SecurityException -> "GRANT_DENIED"
@@ -1227,6 +1264,7 @@ class AndroidSafLibraryPlugin : FlutterPlugin, ActivityAware,
     private class Scan(val tree: Uri) : IoOperation()
     private class RangeRead(val uri: Uri, val scanId: String?) : IoOperation("READ_CANCELLED")
     private class DocumentVerification(val id: String, val uri: Uri, val result: MethodChannel.Result) : IoOperation("VERIFY_CANCELLED") {
+        @Volatile var accessPermit: SafDocumentAccessRegistry.Permit? = null
         val resources = VerificationResourceScope()
         val completion = VerificationCompletionGate()
         val started = AtomicBoolean(false)

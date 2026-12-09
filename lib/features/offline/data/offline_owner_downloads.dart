@@ -46,6 +46,7 @@ final class OfflineOwnerDownloads extends ChangeNotifier
   List<OfflineDownload> _entries = const [];
   Map<String, OfflineDownload> _byId = const {};
   final Set<String> _retiredBoots = {};
+  final Map<(String, int), String?> _confirmedAccounts = {};
   final Set<String> _pendingReleases = {};
   OfflineOwnerIdentity? _identity;
   int _revision = -1;
@@ -84,7 +85,9 @@ final class OfflineOwnerDownloads extends ChangeNotifier
     if (track.isOffline) {
       return _byId[track.id.replaceFirst('offline:', '')];
     }
-    final account = _identity?.accountId;
+    final account = _identity?.hasAccountAuthority == true
+        ? _identity?.accountId
+        : null;
     if (!track.isCloud || account == null || account.isEmpty) return null;
     final id = sha256
         .convert(
@@ -190,6 +193,8 @@ final class OfflineOwnerDownloads extends ChangeNotifier
           identity.bootId.isEmpty ||
           identity.bootId.length > 128 ||
           identity.authorizationGeneration < 0 ||
+          (!identity.accountScopeKnown && identity.accountId != null) ||
+          (identity.accountId != null && !identity.hasAccountAuthority) ||
           first.revision < 0 ||
           first.totalEntries < 0 ||
           first.totalEntries > OfflineOwnerPage.maximumEntries ||
@@ -204,9 +209,13 @@ final class OfflineOwnerDownloads extends ChangeNotifier
           (first.revision < _revision ||
               identity.authorizationGeneration <
                   current.authorizationGeneration ||
-              (identity.authorizationGeneration ==
-                      current.authorizationGeneration &&
-                  identity.accountId != current.accountId))) {
+              (!identity.matches(current) && first.revision <= _revision))) {
+        throw const OfflineOwnerProtocolException();
+      }
+      final accountKey = (identity.bootId, identity.authorizationGeneration);
+      if (identity.accountScopeKnown &&
+          _confirmedAccounts.containsKey(accountKey) &&
+          _confirmedAccounts[accountKey] != identity.accountId) {
         throw const OfflineOwnerProtocolException();
       }
       final entries = <OfflineDownload>[];
@@ -268,6 +277,14 @@ final class OfflineOwnerDownloads extends ChangeNotifier
       _entries = List.unmodifiable(entries);
       _byId = Map.unmodifiable(byId);
       _identity = identity;
+      if (identity.accountScopeKnown) {
+        _confirmedAccounts[accountKey] = identity.accountId;
+      }
+      _confirmedAccounts.removeWhere(
+        (key, _) =>
+            key.$1 != identity.bootId ||
+            key.$2 < identity.authorizationGeneration,
+      );
       _revision = first.revision;
       _catalogRevision = catalogRevision;
       _quota = first.storageQuotaBytes;

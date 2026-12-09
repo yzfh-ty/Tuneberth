@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart';
 
 import '../core/backup/backup_archive.dart';
 import '../core/backup/backup_restore_service.dart';
+import '../features/offline/domain/android_offline_storage.dart';
+import '../features/offline/domain/offline_media_store.dart';
+import '../features/offline/data/android_saf_offline_store_picker.dart';
 import 'app_dependencies.dart';
 import 'app_graph_environment.dart';
 import 'app_process_services.dart';
@@ -20,6 +23,8 @@ enum AppRuntimePhase {
   awaitingRestoreConfirmation,
   restoring,
   restoreFailed,
+  applyingDeviceStorage,
+  deviceStorageFailed,
   closing,
   closed,
 }
@@ -66,10 +71,18 @@ final class AppRuntimeHost extends ChangeNotifier {
   _RestoreCommand? _runningRestoreCommand;
   _RestoreCommand? _lastRestoreCommand;
   AppRestoreAttempt? _restore;
+  AppRestoreAttempt? _deviceAttempt;
+  Future<void> Function(BackupRestoreMaintenanceLease)? _deviceAction;
+  Future<void> Function(BackupRestoreMaintenanceLease)? _deviceReauthorize;
+  AndroidSafOfflineStorePicker? _devicePicker;
+  Future<AppDependencies>? _deviceOperation;
+  Object? _deviceFailure;
+  bool _deviceActionApplied = false;
   AppDependencies? _current;
   AppDependencies? _retiringGraph;
   Object? _restoreFailure;
   Object? _startupFailure;
+  Object? _closeFailure;
   StackTrace? _startupFailureStack;
   AppRuntimePhase _phase = AppRuntimePhase.starting;
   int _generation = 0;
@@ -91,6 +104,16 @@ final class AppRuntimeHost extends ChangeNotifier {
   BackupRestorePreview? get restorePreview => _restore?.preview;
   BackupRestoreReceipt? get restoreReceipt => _restore?.receipt;
   Object? get restoreFailure => _restoreFailure;
+  Object? get closeFailure => _closeFailure;
+  Object? get deviceStorageFailure => _deviceFailure;
+  bool get hasPendingDeviceStorage => _deviceAttempt != null && !_readyForUse;
+  bool get canReauthorizeDeviceStorage =>
+      hasPendingDeviceStorage &&
+      _oldRetired &&
+      !_deviceActionApplied &&
+      _deviceReauthorize != null &&
+      _deviceOperation == null &&
+      !_closingAdmission;
 
   AppDependencies get current {
     if (!isReady) throw StateError('播放器运行图尚不可用');
@@ -161,6 +184,147 @@ final class AppRuntimeHost extends ChangeNotifier {
     await _retireOldGraph();
     _checkRestoring();
     return _restore!.prepare();
+  }
+
+  /// A device migration retires the complete old graph before using an exact
+  /// maintenance capability. It rebuilds current durable data, never imports
+  /// a backup or revives the retired controllers. Accepted external requests
+  /// retain the existing FIFO and are assigned to the next published graph.
+  Future<AppDependencies> applyDeviceStorage(
+    Future<void> Function(BackupRestoreMaintenanceLease lease) action, {
+    Future<void> Function(BackupRestoreMaintenanceLease lease)? reauthorize,
+  }) {
+    if (!isReady ||
+        _publishing ||
+        _restoreOperation != null ||
+        _deviceOperation != null ||
+        (_deviceAttempt != null && !_readyForUse)) {
+      return Future.error(StateError('播放器暂时不能迁移离线目录'));
+    }
+    _retiringGraph = _current;
+    _oldRetired = false;
+    _readyForUse = false;
+    _deviceAction = action;
+    _deviceReauthorize = reauthorize;
+    _deviceActionApplied = false;
+    _deviceFailure = null;
+    _deviceAttempt = AppRestoreAttempt.maintenance(
+      process: process,
+      environment: environment,
+    );
+    return _runDeviceStorage();
+  }
+
+  Future<AppDependencies> retryDeviceStorage() {
+    if (_deviceAttempt == null || _readyForUse || _closingAdmission) {
+      return Future.error(StateError('没有待重试的离线目录迁移'));
+    }
+    return _runDeviceStorage();
+  }
+
+  Future<void> applyAndroidOfflineStorage(
+    AndroidOfflineStorageSnapshot expected,
+    String planId,
+  ) async {
+    final plan = expected.pending;
+    if (plan == null || plan.id != planId) {
+      throw StateError('离线目录计划已变化，请刷新后重试');
+    }
+    final stores = <String, OfflineNativeStore>{
+      if (plan.source?.nativeStore != null)
+        plan.source!.storeId: plan.source!.nativeStore!,
+      if (plan.target?.nativeStore != null)
+        plan.target!.storeId: plan.target!.nativeStore!,
+    };
+    await applyDeviceStorage(
+      (lease) async {
+        final owner = await process.ensureOwnerMaintenance();
+        await owner.applyStorage(
+          expected: expected,
+          planId: planId,
+          lease: lease,
+        );
+      },
+      reauthorize: stores.isEmpty
+          ? null
+          : (lease) async {
+              await _devicePicker?.close();
+              final picker = AndroidSafOfflineStorePicker();
+              _devicePicker = picker;
+              try {
+                final renewed = <OfflineNativeStore>[];
+                for (final store in stores.values) {
+                  if (_closingAdmission) throw StateError('播放器正在退出');
+                  final selected = await picker.renew(store);
+                  if (selected == null) throw StateError('已取消目录重新授权');
+                  renewed.add(selected);
+                }
+                if (_closingAdmission) throw StateError('播放器正在退出');
+                final owner = await process.ensureOwnerMaintenance();
+                await owner.reauthorizeStorage(
+                  expected: expected,
+                  planId: planId,
+                  lease: lease,
+                  renewedStores: renewed,
+                );
+              } finally {
+                await picker.close();
+                if (identical(_devicePicker, picker)) _devicePicker = null;
+              }
+            },
+    );
+  }
+
+  Future<AppDependencies> reauthorizeDeviceStorage() {
+    if (!canReauthorizeDeviceStorage) {
+      return Future.error(StateError('当前阶段不能重新授权离线目录'));
+    }
+    return _runDeviceStorage(reauthorize: true);
+  }
+
+  Future<AppDependencies> _runDeviceStorage({bool reauthorize = false}) {
+    final existing = _deviceOperation;
+    if (existing != null) return existing;
+    final completion = Completer<AppDependencies>();
+    _deviceOperation = completion.future;
+    completion.future.ignore();
+    _deviceFailure = null;
+    _phase = AppRuntimePhase.applyingDeviceStorage;
+    unawaited(() async {
+      try {
+        await _retireOldGraph();
+        if (_closingAdmission) throw StateError('播放器正在退出');
+        if (reauthorize) {
+          await _deviceAttempt!.withMaintenanceLease(_deviceReauthorize!);
+        }
+        if (!_deviceActionApplied) {
+          await _deviceAttempt!.withMaintenanceLease(_deviceAction!);
+          _deviceActionApplied = true;
+        }
+        if (_closingAdmission) throw StateError('播放器正在退出');
+        final graph = await _deviceAttempt!.cancel();
+        _current = graph;
+        if (_closingAdmission) throw StateError('播放器正在退出');
+        await graph.audioFiles.initialize();
+        if (_closingAdmission) throw StateError('播放器正在退出');
+        _retiringGraph = null;
+        await _publish(graph);
+        _deviceAttempt = null;
+        _deviceAction = null;
+        _deviceReauthorize = null;
+        completion.complete(graph);
+      } catch (error, stack) {
+        _deviceFailure = error;
+        if (!_closingAdmission) _phase = AppRuntimePhase.deviceStorageFailed;
+        completion.completeError(error, stack);
+      } finally {
+        _deviceOperation = null;
+        if (!_closingAdmission) notifyListeners();
+      }
+    }());
+    // _retireOldGraph() has already synchronously fenced the old graph.
+    if (!_closingAdmission) notifyListeners();
+    return completion.future;
   }
 
   Future<void> _retireOldGraph() async {
@@ -374,6 +538,7 @@ final class AppRuntimeHost extends ChangeNotifier {
     if (existing != null) return existing;
     if (_closed) return Future.value();
     _closingAdmission = true;
+    _closeFailure = null;
     _readyForUse = false;
     _phase = AppRuntimePhase.closing;
     // Desktop inbox shutdown drains its handler. Reject generation waiters
@@ -389,6 +554,8 @@ final class AppRuntimeHost extends ChangeNotifier {
         completion.complete();
       } catch (error, stack) {
         if (identical(_closing, completion.future)) _closing = null;
+        _closeFailure = error;
+        if (!_closed) notifyListeners();
         completion.completeError(error, stack);
       }
     }());
@@ -399,8 +566,11 @@ final class AppRuntimeHost extends ChangeNotifier {
     await process.stopDesktopRequests();
     await _starting?.catchError((Object _) {});
     await _restoreOperation?.then<void>((_) {}, onError: (Object _) {});
+    await _devicePicker?.close();
+    await _deviceOperation?.then<void>((_) {}, onError: (Object _) {});
     await Future.wait(_acceptedFiles.toList());
     await _restore?.close();
+    await _deviceAttempt?.close();
     // Unconfirmed native disposal retains process services and the election
     // lock. Retrying shutdown must confirm the exact graph before proceeding.
     final graph = _current;

@@ -56,6 +56,7 @@ dependencies {
     // These projects are included by Flutter's plugin loader from pubspec.
     // Explicit dependencies make the audited whitelist compile-time checked.
     implementation(project(":tuneberth_android_auth"))
+    implementation(project(":tuneberth_android_saf"))
     implementation(project(":flutter_secure_storage"))
     implementation(project(":shared_preferences_android"))
     implementation(project(":sqflite_android"))

@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show SystemNavigator;
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/backup/backup_archive_import.dart';
 import '../features/library/presentation/desktop_audio_drop_target.dart';
 import '../features/settings/presentation/backup_restore_page.dart';
+import '../features/settings/presentation/device_storage_transition_page.dart';
 import 'app_dependencies.dart';
 import 'app_runtime_host.dart';
 import 'app_shell.dart';
@@ -171,6 +173,20 @@ class _TuneberthAppState extends State<TuneberthApp>
     await runtime.prepareRestore(bytes);
   }
 
+  Future<void> _exitRecovery(AppRuntimeHost expectedRuntime) async {
+    if (!identical(widget.runtime, expectedRuntime)) {
+      throw StateError('此播放器界面已关闭');
+    }
+    final shell = widget.desktopShell;
+    if (shell != null) {
+      await shell.requestExit();
+      return;
+    }
+    await expectedRuntime.close();
+    if (!mounted || !identical(widget.runtime, expectedRuntime)) return;
+    await SystemNavigator.pop();
+  }
+
   void _updateThemeMode(ThemeMode mode) {
     final dependencies = _availableDependencies;
     if (dependencies == null) return;
@@ -232,6 +248,16 @@ class _TuneberthAppState extends State<TuneberthApp>
           themeMode: _themeMode,
           onThemeModeChanged: _updateThemeMode,
           dependencies: dependencies,
+          applyAndroidOfflineStorage: generation == null
+              ? null
+              : (expected, planId) {
+                  if (!identical(widget.runtime, runtime) ||
+                      !runtime!.isReady ||
+                      runtime.generation != generation) {
+                    return Future.error(StateError('此播放器界面已关闭'));
+                  }
+                  return runtime.applyAndroidOfflineStorage(expected, planId);
+                },
           desktopShell: widget.desktopShell,
           initialAudioPaths: widget.runtime == null
               ? widget.initialAudioPaths
@@ -243,7 +269,16 @@ class _TuneberthAppState extends State<TuneberthApp>
               ? null
               : (bytes) => _prepareRestore(bytes, runtime!, generation),
         ),
-        null => BackupRestorePage(runtime: widget.runtime!),
+        null =>
+          widget.runtime!.hasPendingDeviceStorage
+              ? DeviceStorageTransitionPage(
+                  runtime: widget.runtime!,
+                  onExit: () => _exitRecovery(runtime!),
+                )
+              : BackupRestorePage(
+                  runtime: widget.runtime!,
+                  onExit: () => _exitRecovery(runtime!),
+                ),
       },
     );
   }

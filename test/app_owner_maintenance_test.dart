@@ -10,6 +10,8 @@ import 'package:tuneberth/core/owner/owner_maintenance.dart';
 import 'package:tuneberth/core/owner/owner_rpc.dart';
 import 'package:tuneberth/core/owner/owner_wire.dart';
 import 'package:tuneberth/features/playback/domain/system_media_session.dart';
+import 'package:tuneberth/features/offline/domain/android_offline_storage.dart';
+import 'package:tuneberth/features/offline/domain/offline_media_store.dart';
 
 const _boot = 'process-maintenance-owner';
 const _connection = 'process-maintenance-connection';
@@ -24,6 +26,9 @@ final class _Transport implements OwnerTransport {
         requests.add((operation, Map.of(payload), context.connectionId));
         if (!(requestEntered?.isCompleted ?? true)) requestEntered!.complete();
         await requestGate?.future;
+        if (operation.startsWith('storage.') && storageDispatch != null) {
+          return storageDispatch!(operation, payload);
+        }
         if (operation == 'maintenance.acquire') {
           final nonce = payload['nonce']! as String;
           return leases
@@ -47,6 +52,17 @@ final class _Transport implements OwnerTransport {
           );
           return maintenanceStatus;
         }
+        if (operation == 'maintenance.retire') {
+          retired.add(
+            BackupRestoreMaintenanceLease.fromJson(
+              (payload['lease']! as Map).cast<String, Object?>(),
+            ),
+          );
+          return {
+            'lease': payload['lease'],
+            'status': {'recoveryRequired': true, 'persistentBlocked': false},
+          };
+        }
         if (operation != 'maintenance.status' &&
             operation != 'maintenance.refresh') {
           throw StateError('Ordinary Owner operation escaped maintenance');
@@ -63,6 +79,7 @@ final class _Transport implements OwnerTransport {
   final requests = <(String, Map<String, Object?>, String)>[];
   final leases = <String, BackupRestoreMaintenanceLease>{};
   final released = <BackupRestoreMaintenanceLease>[];
+  final retired = <BackupRestoreMaintenanceLease>[];
   Map<String, Object?> maintenanceStatus = Map.of(_status);
   final attachEntered = Completer<void>();
   final detachEntered = Completer<void>();
@@ -75,6 +92,8 @@ final class _Transport implements OwnerTransport {
   int detachFailures = 0;
   bool loseNextResult = false;
   bool corruptNextResult = false;
+  Future<Map<String, Object?>> Function(String, Map<String, Object?>)?
+  storageDispatch;
 
   @override
   Stream<String> get events => eventController.stream;
@@ -164,6 +183,119 @@ void main() {
     await process.close();
     await transport.cleanUp();
   });
+
+  test('device migration refreshes the same plan before using its current revision', () async {
+    final maintenance = await process.ensureOwnerMaintenance();
+    final lease = await maintenance.acquire(nonce: _nonce);
+    final expected = _storageSnapshot(revision: 1);
+    transport.storageDispatch = (operation, payload) async {
+      if (operation == 'storage.refresh') {
+        return _storageSnapshot(revision: 2).toJson();
+      }
+      expect(operation, 'storage.apply');
+      expect(payload['expectedRevision'], 2);
+      expect(payload['planId'], _planId);
+      expect(payload['lease'], lease.toJson());
+      return _storageSnapshot(revision: 3, completed: true).toJson();
+    };
+    final result = await maintenance.applyStorage(
+      expected: expected,
+      planId: _planId,
+      lease: lease,
+    );
+    expect(result.pending, isNull);
+    expect(result.storageGeneration, 2);
+  });
+
+  test('lost device migration ACK confirms the committed plan without applying it twice', () async {
+    final maintenance = await process.ensureOwnerMaintenance();
+    final lease = await maintenance.acquire(nonce: _nonce);
+    final expected = _storageSnapshot(revision: 1);
+    var applied = false;
+    var applyCalls = 0;
+    transport.storageDispatch = (operation, payload) async {
+      if (operation == 'storage.refresh') {
+        return _storageSnapshot(
+          revision: applied ? 3 : 2,
+          completed: applied,
+        ).toJson();
+      }
+      expect(operation, 'storage.apply');
+      applyCalls++;
+      applied = true;
+      transport.loseNextResult = true;
+      return _storageSnapshot(revision: 3, completed: true).toJson();
+    };
+    await expectLater(
+      maintenance.applyStorage(
+        expected: expected,
+        planId: _planId,
+        lease: lease,
+      ),
+      throwsA(anything),
+    );
+    final result = await maintenance.applyStorage(
+      expected: expected,
+      planId: _planId,
+      lease: lease,
+    );
+    expect(result.pending, isNull);
+    expect(applyCalls, 1);
+  });
+
+  test('migration retry cannot retire a replacement plan', () async {
+    final maintenance = await process.ensureOwnerMaintenance();
+    final lease = await maintenance.acquire(nonce: _nonce);
+    transport.storageDispatch = (operation, payload) async {
+      expect(operation, 'storage.refresh');
+      return _storageSnapshot(
+        revision: 2,
+        planId: 'dddddddddddddddddddddddddddddddd',
+      ).toJson();
+    };
+    await expectLater(
+      maintenance.applyStorage(
+        expected: _storageSnapshot(revision: 1),
+        planId: _planId,
+        lease: lease,
+      ),
+      throwsA(isA<OwnerProtocolException>()),
+    );
+    expect(transport.requests.where((r) => r.$1 == 'storage.apply'), isEmpty);
+  });
+
+  test(
+    'shutdown retirement confirms a blocked Owner and never reopens admission',
+    () async {
+      final maintenance = await process.ensureOwnerMaintenance();
+      final lease = await maintenance.acquire(nonce: _nonce);
+      final status = await maintenance.retire(lease);
+      expect(status.recoveryRequired, isTrue);
+      expect(maintenance.currentLease, isNull);
+      expect(maintenance.releaseNeedsConfirmation, isFalse);
+      await maintenance.retire(lease);
+      expect(transport.retired, [lease]);
+      expect(transport.released, isEmpty);
+      await expectLater(maintenance.acquire(nonce: _nonce), throwsA(anything));
+      await expectLater(maintenance.release(lease), throwsA(anything));
+    },
+  );
+
+  test(
+    'lost shutdown retirement ACK retries only the original capability',
+    () async {
+      final maintenance = await process.ensureOwnerMaintenance();
+      final lease = await maintenance.acquire(nonce: _nonce);
+      transport.loseNextResult = true;
+      await expectLater(maintenance.retire(lease), throwsA(anything));
+      expect(maintenance.currentLease, lease);
+      expect(maintenance.releaseNeedsConfirmation, isTrue);
+      final status = await maintenance.retire(lease);
+      expect(status.recoveryRequired, isTrue);
+      expect(transport.retired, [lease, lease]);
+      expect(transport.released, isEmpty);
+    },
+  );
 
   test(
     'concurrent ensure shares one factory and actual serialized connection',
@@ -514,3 +646,37 @@ void main() {
     }
   });
 }
+
+const _planId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const _oldStore = OfflineMediaStoreDescriptor(
+  kind: OfflineMediaStoreKind.androidSaf,
+  storeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  storageGeneration: 1,
+  nativeStore: OfflineNativeStore(
+    treeUri: 'content://provider/tree/first',
+    rootUri: 'content://provider/tree/first/document/root',
+    markerUri: 'content://provider/tree/first/document/marker',
+    storeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    grantPersistedAtMillis: 0,
+  ),
+);
+
+AndroidOfflineStorageSnapshot _storageSnapshot({
+  required int revision,
+  bool completed = false,
+  String planId = _planId,
+}) => AndroidOfflineStorageSnapshot(
+  bootId: _boot,
+  revision: revision,
+  storageGeneration: completed ? 2 : 1,
+  active: completed ? null : _oldStore,
+  pending: completed
+      ? null
+      : AndroidOfflineStoragePlan(
+          id: planId,
+          source: _oldStore,
+          target: null,
+          targetGeneration: 2,
+        ),
+  health: AndroidOfflineStorageHealth.ready,
+);

@@ -6,6 +6,7 @@ import android.os.Looper
 import com.it_nomads.fluttersecurestorage.FlutterSecureStoragePlugin
 import com.tekartik.sqflite.SqflitePlugin
 import de.tyverse.tuneberth.auth.AndroidCredentialStorePlugin
+import de.tyverse.tuneberth.saf.AndroidSafMediaStorePlugin
 import io.flutter.FlutterInjector
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -335,6 +336,7 @@ internal object OfflineOwnerRegistry {
                         }
                     })
                     engine.plugins.add(AndroidCredentialStorePlugin())
+                    engine.plugins.add(AndroidSafMediaStorePlugin())
                     engine.plugins.add(FlutterSecureStoragePlugin())
                     engine.plugins.add(SharedPreferencesPlugin())
                     engine.plugins.add(SqflitePlugin())

@@ -14,6 +14,7 @@ import 'package:tuneberth/core/storage/music_database.dart';
 import 'package:tuneberth/features/library/data/android_saf_library.dart';
 import 'package:tuneberth/features/library/presentation/library_controller.dart';
 import 'package:tuneberth/features/offline/domain/offline_downloads.dart';
+import 'package:tuneberth/features/offline/domain/android_offline_storage.dart';
 import 'package:tuneberth/features/playback/data/audio_focus_playback_engine.dart';
 import 'package:tuneberth/features/playback/data/media_kit_playback_engine.dart';
 import 'package:tuneberth/features/playback/data/playback_http_source_bridge.dart';
@@ -618,6 +619,16 @@ final class _OwnerTransport implements OwnerTransport {
         operations.add(operation);
         connectionIds.add(context.connectionId);
         switch (operation) {
+          case 'storage.snapshot':
+          case 'storage.refresh':
+            return AndroidOfflineStorageSnapshot(
+              bootId: 'android-boot',
+              revision: 1,
+              storageGeneration: 1,
+              active: null,
+              pending: null,
+              health: AndroidOfflineStorageHealth.ready,
+            ).toJson();
           case 'maintenance.status':
             await onStatus?.call();
             return {

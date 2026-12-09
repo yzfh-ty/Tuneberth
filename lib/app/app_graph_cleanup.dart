@@ -11,6 +11,7 @@ final class AppGraphCleanup {
   FutureOr<void> Function()? library;
   FutureOr<void> Function()? downloads;
   FutureOr<void> Function()? offlineDirectory;
+  FutureOr<void> Function()? androidOfflineDirectory;
   FutureOr<void> Function()? saf;
   FutureOr<void> Function()? engine;
   FutureOr<void> Function()? nativeAudio;
@@ -48,7 +49,12 @@ final class AppGraphCleanup {
     await _releaseGroup([mediaVerification]);
     // Accepted imports and catalog writers can still issue playback controls.
     // They must drain before any native player dependency is revoked.
-    await _releaseGroup([audioInbox, downloads, library]);
+    await _releaseGroup([
+      audioInbox,
+      downloads,
+      androidOfflineDirectory,
+      library,
+    ]);
     Object? mediaFailure;
     StackTrace? mediaFailureStack;
     try {

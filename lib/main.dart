@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'app/app.dart';
 import 'app/app_process_services.dart';
 import 'app/app_runtime_host.dart';
+import 'app/app_startup_controller.dart';
+import 'app/android_startup_app.dart';
 import 'app/desktop_shell_controller.dart';
 import 'app/tuneberth_widgets_binding.dart';
 import 'core/owner/android_owner_runtime.dart';
@@ -23,6 +26,28 @@ Future<void> tuneberthOwnerMain() => runAndroidOwnerRuntime();
 Future<void> main(List<String> arguments) async {
   final binding = TuneberthWidgetsBinding();
   final initialPaths = AudioFileArguments.parse(arguments);
+  if (Platform.isAndroid) {
+    final startup = AppStartupController(
+      createRuntime: () => AppRuntimeHost(
+        process: AppProcessServices.live(),
+        initialAudioPaths: initialPaths,
+      ),
+    );
+    binding.closeProcess = startup.close;
+    runApp(
+      AndroidStartupApp(
+        controller: startup,
+        onExit: () async {
+          await startup.close();
+          await SystemNavigator.pop();
+        },
+      ),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(startup.start().catchError((Object _) {}));
+    });
+    return;
+  }
   final window = DesktopWindow();
   DesktopInstance? desktop;
   if (DesktopWindow.isSupported) {

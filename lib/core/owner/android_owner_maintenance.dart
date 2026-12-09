@@ -8,6 +8,8 @@ final class _MaintenanceAttempt {
   Future<BackupRestoreMaintenanceLease>? acquisition;
   Future<Map<String, Object?>>? release;
   bool released = false;
+  bool retiring = false;
+  bool retirementReleaseAttempted = false;
 }
 
 extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
@@ -22,8 +24,16 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
     });
   }
 
-  Future<void> _setMaintenanceGate({required bool blocked}) => _nativeScheduler
-      .setMaintenanceGate(++_nativeGateGeneration, blocked: blocked);
+  Future<void> _setMaintenanceGate({required bool blocked}) async {
+    final generation = ++_nativeGateGeneration;
+    if (blocked) storage.setRecoveryBlocked(true);
+    await _nativeScheduler.setMaintenanceGate(generation, blocked: blocked);
+    // A newer withdrawal may be admitted while this open acknowledgement is
+    // pending. Only the newest confirmed open can admit another storage plan.
+    if (!blocked && generation == _nativeGateGeneration) {
+      storage.setRecoveryBlocked(false);
+    }
+  }
 
   Future<void> _withdrawUnconfirmedOpen() async {
     _requiresBackupRecovery = true;
@@ -44,6 +54,9 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
     Map<String, Object?> payload,
     OwnerCallContext context,
   ) {
+    if (_shutdownRetired) {
+      return Future.error(const OwnerUnavailableException());
+    }
     if (payload.length != 1 ||
         payload['nonce'] is! String ||
         !RegExp(r'^[A-Za-z0-9_.:-]{1,128}$')
@@ -64,6 +77,7 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
       final lease = attempt.lease;
       if (lease != null) return Future.value(lease);
     } else {
+      _lastReleasedMaintenanceLease = null;
       attempt = _MaintenanceAttempt(context.connectionId, nonce);
       _maintenanceAttempt = attempt;
     }
@@ -217,7 +231,9 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
     }
     if (attempt.connectionId != context.connectionId ||
         attempt.nonce != lease.nonce ||
-        attempt.lease != lease) {
+        attempt.lease != lease ||
+        attempt.retiring ||
+        _shutdownRetired) {
       return Future.error(const OwnerUnavailableException());
     }
     return attempt.release ??= _activity.run(() async {
@@ -227,7 +243,13 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
         // Every explicit retry reasserts the gate before rearming.
         await _setMaintenanceGate(blocked: true);
         if (_closing) throw const OwnerUnavailableException();
+        if (_storageOperation != null ||
+            storage.recoveryRequired ||
+            downloads.mediaMigrationBlocked) {
+          throw const OwnerUnavailableException();
+        }
         await _releaseMaintenanceLease(lease);
+        _lastReleasedMaintenanceLease = lease;
         attempt.released = true;
         if (_closing) throw const OwnerUnavailableException();
         final state = await database.getBackupRestoreMaintenance();
@@ -288,12 +310,144 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
     }
   }
 
+  Future<Map<String, Object?>> _retireBackupMaintenance(
+    Map<String, Object?> payload,
+    OwnerCallContext context,
+  ) {
+    final BackupRestoreMaintenanceLease lease;
+    try {
+      if (payload.length != 1 || !payload.containsKey('lease')) {
+        throw const OwnerProtocolException();
+      }
+      lease = BackupRestoreMaintenanceLease.fromJson(payload['lease']);
+      if (lease.bootId != bootId ||
+          lease.connectionId != context.connectionId) {
+        throw const OwnerUnavailableException();
+      }
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final attempt = _maintenanceAttempt;
+    if (_lastReleasedMaintenanceLease == lease &&
+        _retiredMaintenanceLease != lease &&
+        (attempt == null ||
+            (attempt.lease == lease &&
+                attempt.released &&
+                attempt.release == null))) {
+      return _retirePreviouslyReleasedLease(lease);
+    }
+    if (attempt == null) {
+      if (!_shutdownRetired || _retiredMaintenanceLease != lease) {
+        return Future.error(const OwnerUnavailableException());
+      }
+      return _activity.run(() async {
+        if ((await database.getBackupRestoreMaintenance()).activeLease !=
+            null) {
+          throw const OwnerUnavailableException();
+        }
+        return {
+          'lease': lease.toJson(),
+          'status': await _backupRecoveryStatus(),
+        };
+      });
+    }
+    if (attempt.connectionId != context.connectionId ||
+        attempt.lease != lease ||
+        attempt.nonce != lease.nonce ||
+        attempt.released ||
+        (attempt.release != null && !attempt.retiring)) {
+      return Future.error(const OwnerUnavailableException());
+    }
+    // Terminal admission is revoked before the first asynchronous boundary.
+    _shutdownRetired = true;
+    _requiresBackupRecovery = true;
+    attempt.retiring = true;
+    return attempt.release ??= _activity.run(() async {
+      try {
+        await _setMaintenanceGate(blocked: true);
+        await _storageOperation?.then<void>((_) {}, onError: (Object _) {});
+        await Future.wait(_acceptedOperations.toList());
+        final current =
+            (await database.getBackupRestoreMaintenance()).activeLease;
+        if (current != lease &&
+            !(current == null && attempt.retirementReleaseAttempted)) {
+          throw const OwnerUnavailableException();
+        }
+        attempt.retirementReleaseAttempted = true;
+        await _releaseMaintenanceLease(lease);
+        _retiredMaintenanceLease = lease;
+        attempt.released = true;
+        _maintenanceAttempt = null;
+        return {
+          'lease': lease.toJson(),
+          'status': await _backupRecoveryStatus(),
+        };
+      } finally {
+        attempt.release = null;
+      }
+    });
+  }
+
+  Future<Map<String, Object?>> _retirePreviouslyReleasedLease(
+    BackupRestoreMaintenanceLease lease,
+  ) {
+    final existing = _releasedLeaseRetirement;
+    if (existing != null) return existing;
+    final wasOpen = !_requiresBackupRecovery;
+    _shutdownRetired = true;
+    _requiresBackupRecovery = true;
+    _maintenanceNeedsDrain = _maintenanceNeedsDrain || wasOpen;
+    final suspension = _downloadsInitializationStarted
+        ? downloads.suspendForSystem()
+        : Future<void>.value();
+    final previousPermit = _permit;
+    _permit = Future.wait([
+      previousPermit.catchError((Object _) {}),
+      suspension,
+    ]).then<void>((_) {});
+    unawaited(_permit.catchError((Object _) {}));
+    final host = _host;
+    if (host != null) {
+      unawaited(_finishSystemHost(host).catchError((Object _) {}));
+    }
+    final completion = Completer<Map<String, Object?>>();
+    _releasedLeaseRetirement = completion.future;
+    unawaited(() async {
+      try {
+        completion.complete(
+          await _activity.run(() async {
+            await _setMaintenanceGate(blocked: true);
+            await _drainMaintenanceWriters();
+            if (_lastReleasedMaintenanceLease != lease ||
+                (await database.getBackupRestoreMaintenance()).activeLease !=
+                    null) {
+              throw const OwnerUnavailableException();
+            }
+            _retiredMaintenanceLease = lease;
+            _maintenanceAttempt = null;
+            return {
+              'lease': lease.toJson(),
+              'status': await _backupRecoveryStatus(),
+            };
+          }),
+        );
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        _releasedLeaseRetirement = null;
+      }
+    }());
+    return completion.future;
+  }
+
   /// Detach is a durable revocation, not proof that the UI SQLite queue drained.
   /// A late restore transaction must still validate the now-retired exact lease.
   Future<void> _detachMaintenanceConnection(String id) async {
     await server.detach(id);
     accountHandler.detach(id);
     await downloadHandler.detach(id);
+    storageHandler.detach(id);
+    await _storageOperation?.then<void>((_) {}, onError: (Object _) {});
     final attempt = _maintenanceAttempt;
     if (attempt == null || attempt.connectionId != id) return;
     try {
@@ -307,7 +461,11 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
         lease.connectionId == id &&
         lease.nonce == attempt.nonce) {
       attempt.lease = lease;
-      await _releaseBackupMaintenance(
+      final retire =
+          storage.recoveryRequired ||
+          downloads.mediaMigrationBlocked ||
+          _shutdownRetired;
+      await (retire ? _retireBackupMaintenance : _releaseBackupMaintenance)(
         {'lease': lease.toJson()},
         OwnerCallContext(
           connectionId: id,
@@ -324,6 +482,8 @@ extension _AndroidOwnerMaintenance on AndroidOwnerRuntime {
   }
 
   Future<void> _closeMaintenance() async {
+    await _releasedLeaseRetirement?.then<void>((_) {}, onError: (Object _) {});
+    await _storageOperation?.then<void>((_) {}, onError: (Object _) {});
     final attempt = _maintenanceAttempt;
     if (attempt == null) return;
     try {

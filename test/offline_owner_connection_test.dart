@@ -1055,6 +1055,97 @@ void main() {
   );
 
   test(
+    'an initially unknown account can confirm within its durable generation',
+    () async {
+      var identity = const OfflineOwnerIdentity(
+        bootId: 'scope-boot',
+        authorizationGeneration: 7,
+        accountId: null,
+        accountScopeKnown: false,
+      );
+      final source = _Downloads();
+      final endpoint = OfflineOwnerEndpoint(
+        downloads: source,
+        identity: () => identity,
+      );
+      final facade = OfflineOwnerDownloads(endpoint.attach());
+      addTearDown(() async {
+        await facade.detach();
+        facade.dispose();
+        await endpoint.close();
+      });
+      await facade.refresh();
+      expect(facade.connectionState, OfflineConnectionState.ready);
+      identity = const OfflineOwnerIdentity(
+        bootId: 'scope-boot',
+        authorizationGeneration: 7,
+        accountId: 'alice',
+      );
+      endpoint.authorityChanged();
+      await facade.refresh();
+      await facade.pause('missing');
+      expect(source.pauseCalls, 1);
+      expect(facade.connectionState, OfflineConnectionState.ready);
+    },
+  );
+
+  for (final confirmed in <String?>['alice', null]) {
+    test(
+      'confirmed ${confirmed ?? 'signed out'} scope survives an unknown transition and rejects another account',
+      () async {
+        var identity = OfflineOwnerIdentity(
+          bootId: 'scope-boot',
+          authorizationGeneration: 7,
+          accountId: confirmed,
+        );
+        final endpoint = OfflineOwnerEndpoint(
+          downloads: _Downloads(),
+          identity: () => identity,
+        );
+        final transport = _Intercept(endpoint.attach());
+        final facade = OfflineOwnerDownloads(transport);
+        addTearDown(() async {
+          await facade.detach();
+          facade.dispose();
+          await endpoint.close();
+        });
+        await facade.refresh();
+        identity = const OfflineOwnerIdentity(
+          bootId: 'scope-boot',
+          authorizationGeneration: 7,
+          accountId: null,
+          accountScopeKnown: false,
+        );
+        // Advance the authoritative revision without automatically reading the
+        // deliberately invalid next scope; explicit refresh is the tested path.
+        transport.forwardInvalidations = false;
+        endpoint.authorityChanged();
+        await facade.refresh();
+        expect(facade.connectionState, OfflineConnectionState.ready);
+        identity = const OfflineOwnerIdentity(
+          bootId: 'scope-boot',
+          authorizationGeneration: 7,
+          accountId: 'bob',
+        );
+        endpoint.authorityChanged();
+        await expectLater(
+          facade.refresh(),
+          throwsA(isA<OfflineOwnerProtocolException>()),
+        );
+        expect(facade.connectionState, OfflineConnectionState.unavailable);
+        identity = const OfflineOwnerIdentity(
+          bootId: 'scope-boot',
+          authorizationGeneration: 8,
+          accountId: 'bob',
+        );
+        endpoint.authorityChanged();
+        await facade.refresh();
+        expect(facade.connectionState, OfflineConnectionState.ready);
+      },
+    );
+  }
+
+  test(
     'a snapshot delayed beyond transport completion cannot restore ready',
     () async {
       final endpoint = OfflineOwnerEndpoint(
@@ -1131,8 +1222,10 @@ class _Intercept implements OfflineOwnerConnection {
   )?
   deliverReceipt;
   int releaseFailures = 0;
+  bool forwardInvalidations = true;
   @override
-  Stream<void> get invalidations => inner.invalidations;
+  Stream<void> get invalidations =>
+      forwardInvalidations ? inner.invalidations : const Stream.empty();
   @override
   Future<OfflineOwnerPage> readPage({
     String? snapshotId,

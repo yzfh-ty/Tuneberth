@@ -8,6 +8,7 @@ import '../core/owner/owner_downloads.dart';
 import '../core/owner/owner_gateway.dart';
 import '../core/owner/owner_maintenance.dart';
 import '../core/owner/owner_rpc.dart';
+import '../core/owner/owner_storage.dart';
 import '../features/offline/data/offline_owner_downloads.dart';
 
 /// One UI lease shared by account, cloud playback and download projections.
@@ -31,15 +32,28 @@ final class AndroidUiOwner {
       NativeOfflineOwnerConnection(client),
       reloadCatalog: reloadCatalog,
     );
-    return AndroidUiOwner._(client, account, gateway, downloads);
+    return AndroidUiOwner._(
+      client,
+      account,
+      gateway,
+      downloads,
+      OwnerStorageClient(rpc: client),
+    );
   }
 
-  AndroidUiOwner._(this.client, this.account, this.gateway, this.downloads);
+  AndroidUiOwner._(
+    this.client,
+    this.account,
+    this.gateway,
+    this.downloads,
+    this.storage,
+  );
 
   final OwnerClient client;
   final OwnerAccountFacade account;
   final OwnerGatewayFacade gateway;
   final OfflineOwnerDownloads downloads;
+  final OwnerStorageClient storage;
   Future<void>? _initialization;
   Future<void>? _activationInitialization;
   Future<void>? _closing;
@@ -66,6 +80,11 @@ final class AndroidUiOwner {
       if (!downloadsReady) debugPrint('数据恢复尚未完成，离线下载暂不可用');
     } catch (_) {
       debugPrint('离线下载恢复状态暂不可用，可在恢复完成后重试');
+    }
+    try {
+      await storage.snapshot(refresh: true);
+    } catch (_) {
+      debugPrint('离线目录连接暂不可用，可在设置中重试');
     }
     try {
       await account.initialize();
@@ -110,6 +129,7 @@ final class AndroidUiOwner {
         }
 
         await confirmOpen();
+        await storage.snapshot(refresh: true);
         await account.initialize();
         await confirmOpen();
         await downloads.refresh();
@@ -139,7 +159,11 @@ final class AndroidUiOwner {
       try {
         await account.close();
       } finally {
-        await client.close();
+        try {
+          await storage.close();
+        } finally {
+          await client.close();
+        }
       }
     }
   }

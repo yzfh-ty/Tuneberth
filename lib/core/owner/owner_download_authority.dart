@@ -16,6 +16,8 @@ final class OwnerDownloadAuthority {
     accountId: null,
   );
   OwnerDownloadIdentity get identity => _identity;
+  bool _accountScopeKnown = false;
+  bool get accountScopeKnown => _accountScopeKnown;
 
   /// Returns whether already admitted work lost its account authority.
   bool observe(Cloud115Account account) {
@@ -35,6 +37,12 @@ final class OwnerDownloadAuthority {
       }
     }
     _identity = (epoch: epoch, generation: generation, accountId: accountId);
+    _accountScopeKnown =
+        !account.disconnectPending &&
+        generation != null &&
+        (accountId != null ||
+            (!account.hasCredentials &&
+                account.status == AuthStatus.disconnected));
     return before.epoch != epoch ||
         (before.accountId != null && before != _identity);
   }

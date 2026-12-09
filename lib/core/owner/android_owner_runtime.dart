@@ -11,6 +11,10 @@ import 'package:tuneberth_android_owner/tuneberth_android_owner.dart';
 import '../../features/library/data/cloud_audio_metadata_reader.dart';
 import '../../features/library/domain/music_track.dart';
 import '../../features/offline/data/offline_download_manager.dart';
+import '../../features/offline/data/android_offline_storage_coordinator.dart';
+import '../../features/offline/data/android_saf_offline_media_store.dart';
+import '../../features/offline/data/offline_media_store.dart';
+import '../../features/offline/domain/android_offline_storage.dart';
 import '../../features/offline/data/offline_owner_endpoint.dart';
 import '../../features/offline/data/offline_schedule_reconciler.dart';
 import '../../features/offline/domain/offline_owner_protocol.dart';
@@ -29,6 +33,7 @@ import 'owner_download_authority.dart';
 import 'owner_gateway.dart';
 import 'owner_native_scheduler.dart';
 import 'owner_rpc.dart';
+import 'owner_storage.dart';
 import 'owner_runtime_activity.dart';
 import 'owner_wire.dart';
 
@@ -145,6 +150,9 @@ final class AndroidOwnerRuntime {
     required this.gateway,
     required this.downloads,
     required this.authority,
+    required this.storage,
+    required this.mediaStores,
+    required this.mediaMigration,
   });
   final String bootId;
   final AppPreferences preferences;
@@ -154,6 +162,12 @@ final class AndroidOwnerRuntime {
   final Open115Gateway gateway;
   final OfflineDownloadManager downloads;
   final OwnerDownloadAuthority authority;
+  final AndroidOfflineStorageCoordinator storage;
+  final OfflineMediaStoreRouter mediaStores;
+  final AndroidOfflineMediaStoreCoordinator mediaMigration;
+  late final OwnerStorageHandler storageHandler;
+  BackupRestoreMaintenanceLease? _storageApplyLease;
+  Future<AndroidOfflineStorageSnapshot>? _storageOperation;
   late final OwnerAccountHandler accountHandler;
   late final OwnerGatewayHandler gatewayHandler;
   late final OwnerDownloadsHandler downloadHandler;
@@ -174,17 +188,25 @@ final class AndroidOwnerRuntime {
   bool _requiresBackupRecovery = true;
   bool _downloadsInitializationStarted = false;
   bool _downloadsReady = false;
+  int _downloadProjectionGeneration = 0;
   Future<bool>? _recoveryRefresh;
   Future<void>? _repairInstallation;
   final _acceptedOperations = <Future<void>>{};
   _MaintenanceAttempt? _maintenanceAttempt;
   bool _maintenanceNeedsDrain = false;
   int _nativeGateGeneration = 0;
+  bool _shutdownRetired = false;
+  BackupRestoreMaintenanceLease? _retiredMaintenanceLease;
+  BackupRestoreMaintenanceLease? _lastReleasedMaintenanceLease;
+  Future<Map<String, Object?>>? _releasedLeaseRetirement;
+  final _storageVerifierStores = Set<OfflineMediaStore>.identity();
 
   /// Ordinary admission stays fenced until recovery/maintenance has confirmed
   /// the writer drain and native rearm. This grants no orphan takeover rights.
   bool get requiresBackupRecovery =>
       _requiresBackupRecovery ||
+      _shutdownRetired ||
+      storage.recoveryRequired ||
       _maintenanceAttempt != null ||
       _recoveryRefresh != null;
 
@@ -196,6 +218,8 @@ final class AndroidOwnerRuntime {
     AppPreferences? preferences,
     Open115Client? client,
     TokenStore? tokenStore,
+    Future<OfflineMediaStore> Function(OfflineMediaStoreDescriptor)?
+    createMediaStore,
   }) async {
     preferences ??= await AppPreferences.load();
     final database = await MusicDatabase.open(
@@ -215,8 +239,56 @@ final class AndroidOwnerRuntime {
         cacheDirectory: Directory(p.join(directory.path, 'cloud_metadata')),
       ),
     );
+    final offlineDirectory = Directory(p.join(directory.path, 'offline_audio'));
+    final storageControlDirectory = Directory(
+      p.join(directory.path, 'offline_control'),
+    );
+    late final AndroidOfflineStorageCoordinator storage;
+    final mediaStores = OfflineMediaStoreRouter(
+      createStore:
+          createMediaStore ??
+          (descriptor) async => AndroidSafOfflineMediaStore(
+            descriptor: descriptor,
+            effectiveNativeStore: () =>
+                storage.effectiveNativeStore(descriptor.nativeStore!),
+          ),
+    );
+    final mediaMigration = AndroidOfflineMediaStoreCoordinator(
+      controlDirectory: storageControlDirectory,
+    );
+    late final AndroidOwnerRuntime runtime;
+    storage = AndroidOfflineStorageCoordinator(
+      bootId: bootId,
+      controlDirectory: storageControlDirectory,
+      verifyStore: (descriptor) async {
+        if (descriptor == null) return;
+        final health = await (await mediaStores.resolve(descriptor)).health();
+        if (!health.available) {
+          throw AndroidOfflineStorageException(health.message ?? '离线目录暂不可用');
+        }
+      },
+      verifyGrantedStore: (native) =>
+          runtime._verifyGrantedNativeStore(native, createMediaStore),
+      migrate: (planId, target, commitActive) async {
+        await mediaMigration.apply(
+          manager: runtime.downloads,
+          planId: planId,
+          targetDescriptor: target,
+          ownerDrained: runtime._storageApplyLease != null,
+          commitActive: commitActive,
+          commitCatalog: (before, after) async {
+            await database.relocateOfflineMedia(
+              before: before,
+              after: after,
+              maintenanceLease: runtime._storageApplyLease,
+            );
+          },
+        );
+      },
+    );
     final downloads = OfflineDownloadManager(
-      directory: Directory(p.join(directory.path, 'offline_audio')),
+      directory: offlineDirectory,
+      mediaStores: mediaStores,
       requireCatalogSync: true,
       executionPermitted: false,
       storageQuotaBytes: preferences.offlineStorageQuotaBytes,
@@ -235,7 +307,7 @@ final class AndroidOwnerRuntime {
       onCompletedTracksChanged: (tracks) =>
           database.syncTracksForSource(MusicSourceType.offline, tracks),
     );
-    final runtime = AndroidOwnerRuntime._(
+    runtime = AndroidOwnerRuntime._(
       bootId: bootId,
       preferences: preferences,
       database: database,
@@ -244,14 +316,30 @@ final class AndroidOwnerRuntime {
       gateway: gateway,
       downloads: downloads,
       authority: authority,
+      storage: storage,
+      mediaStores: mediaStores,
+      mediaMigration: mediaMigration,
     );
     runtime._wire();
     try {
+      await storage.initialize();
+      await mediaStores.activate(storage.activeDescriptor);
       final maintenance = await database.getBackupRestoreMaintenance();
-      if (!maintenance.blocked) {
+      if (!maintenance.blocked && storage.snapshot.configurationValid) {
+        await runtime._setMaintenanceGate(blocked: true);
         runtime._downloadsInitializationStarted = true;
         await downloads.initialize();
         runtime._downloadsReady = true;
+        try {
+          await storage.recoverAtColdStartup();
+        } catch (_) {
+          // Keep this Owner available for device controls and exact recovery.
+        }
+        if (storage.recoveryRequired || downloads.mediaMigrationBlocked) {
+          await runtime._activity.flush();
+          return runtime;
+        }
+        await storage.refresh();
         await runtime._setMaintenanceGate(blocked: false);
         runtime._requiresBackupRecovery = false;
         runtime._downloadsChanged();
@@ -301,12 +389,18 @@ final class AndroidOwnerRuntime {
     endpoint = OfflineOwnerEndpoint(
       downloads: downloads,
       identity: () {
-        final generation = account.authorizationGeneration;
-        if (generation == null) throw const OwnerUnavailableException();
+        // Device copies are readable before token/profile restoration. Build
+        // generation and account from one observed authority, and retain the
+        // last durable generation while unconfirmed changes revoke cloud use.
+        final identity = authority.identity;
+        final known =
+            authority.accountScopeKnown &&
+            identity.generation == _downloadProjectionGeneration;
         return OfflineOwnerIdentity(
           bootId: bootId,
-          authorizationGeneration: generation,
-          accountId: authority.identity.accountId,
+          authorizationGeneration: _downloadProjectionGeneration,
+          accountId: known ? identity.accountId : null,
+          accountScopeKnown: known,
         );
       },
       catalogRevision: database.getCatalogRevision,
@@ -315,6 +409,13 @@ final class AndroidOwnerRuntime {
       endpoint: endpoint,
       emit: (id, event) => server.emit(event, connectionId: id),
     );
+    storageHandler = OwnerStorageHandler(
+      coordinator: storage,
+      applyMaintenance: _applyStorageMaintenance,
+      reauthorizeMaintenance: _reauthorizeStorageMaintenance,
+      emit: server.emit,
+    );
+    storage.addListener(_storageChanged);
     account.addListener(_accountChanged);
     // Authority must update before publishing the account invalidation which
     // can make another isolate immediately request a download snapshot.
@@ -332,6 +433,12 @@ final class AndroidOwnerRuntime {
     OwnerCallContext context,
   ) {
     if (_closing) return Future.error(const OwnerUnavailableException());
+    if (operation == 'maintenance.retire') {
+      return _retireBackupMaintenance(payload, context);
+    }
+    if (_shutdownRetired && operation != 'maintenance.status') {
+      return Future.error(const OwnerUnavailableException());
+    }
     if (operation == 'maintenance.acquire') {
       return _acquireBackupMaintenance(
         payload,
@@ -353,6 +460,14 @@ final class AndroidOwnerRuntime {
         }
         return _backupRecoveryStatus();
       });
+    }
+    // Device controls remain available while account restoration or persistent
+    // maintenance fences ordinary cloud/download admission. Apply verifies its
+    // held capability separately; plan/cancel use the coordinator's own fence.
+    if (storageHandler.accepts(operation)) {
+      return _runAccepted(
+        () => storageHandler.handle(operation, payload, context),
+      );
     }
     if (requiresBackupRecovery &&
         !const {
@@ -414,6 +529,148 @@ final class AndroidOwnerRuntime {
     };
   }
 
+  void _storageChanged() {
+    if (_closing) return;
+    server.emit(const OwnerRpcEvent('storage', {}));
+  }
+
+  Future<void> _drainStorageVerifiers() async {
+    Object? failure;
+    StackTrace? failureStack;
+    for (final store in _storageVerifierStores.toList()) {
+      try {
+        await store.close();
+        _storageVerifierStores.remove(store);
+      } catch (error, stack) {
+        failure ??= error;
+        failureStack ??= stack;
+      }
+    }
+    if (failure != null) Error.throwWithStackTrace(failure, failureStack!);
+  }
+
+  Future<void> _verifyGrantedNativeStore(
+    OfflineNativeStore native,
+    Future<OfflineMediaStore> Function(OfflineMediaStoreDescriptor)? factory,
+  ) async {
+    await _drainStorageVerifiers();
+    if (_closing || _shutdownRetired) throw const OwnerUnavailableException();
+    final descriptor = OfflineMediaStoreDescriptor(
+      kind: OfflineMediaStoreKind.androidSaf,
+      storeId: native.storeId,
+      storageGeneration: 1,
+      nativeStore: native,
+    );
+    final store = factory == null
+        ? AndroidSafOfflineMediaStore(descriptor: descriptor)
+        : await factory(descriptor);
+    _storageVerifierStores.add(store);
+    try {
+      if (store.descriptor != descriptor) throw const OwnerProtocolException();
+      final health = await store.health();
+      if (!health.available) {
+        throw const AndroidOfflineStorageException('所选目录授权暂不可用');
+      }
+    } finally {
+      await store.close();
+      _storageVerifierStores.remove(store);
+    }
+  }
+
+  Future<AndroidOfflineStorageSnapshot> _applyStorageMaintenance(
+    AndroidOfflineStoragePlan plan,
+    int expectedRevision,
+    int expectedGeneration,
+    BackupRestoreMaintenanceLease lease,
+    OwnerCallContext context,
+  ) {
+    if (_storageOperation != null) {
+      return Future.error(const OwnerUnavailableException());
+    }
+    final completion = Completer<AndroidOfflineStorageSnapshot>();
+    _storageOperation = completion.future;
+    unawaited(() async {
+      try {
+        final attempt = _maintenanceAttempt;
+        final state = await database.getBackupRestoreMaintenance();
+        if (_closing ||
+            context.isCancelled() ||
+            !_downloadsReady ||
+            attempt == null ||
+            attempt.lease != lease ||
+            attempt.released ||
+            attempt.release != null ||
+            state.activeLease != lease ||
+            lease.bootId != bootId ||
+            lease.connectionId != context.connectionId ||
+            storage.pendingPlan?.id != plan.id) {
+          throw const OwnerUnavailableException();
+        }
+        await _setMaintenanceGate(blocked: true);
+        _storageApplyLease = lease;
+        completion.complete(
+          await storage.apply(
+            expectedRevision: expectedRevision,
+            expectedGeneration: expectedGeneration,
+            planId: plan.id,
+          ),
+        );
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        _storageApplyLease = null;
+        _storageOperation = null;
+      }
+    }());
+    return completion.future;
+  }
+
+  Future<AndroidOfflineStorageSnapshot> _reauthorizeStorageMaintenance(
+    AndroidOfflineStoragePlan plan,
+    int expectedRevision,
+    int expectedGeneration,
+    List<OfflineNativeStore> renewedStores,
+    BackupRestoreMaintenanceLease lease,
+    OwnerCallContext context,
+  ) {
+    if (_storageOperation != null || _shutdownRetired) {
+      return Future.error(const OwnerUnavailableException());
+    }
+    final completion = Completer<AndroidOfflineStorageSnapshot>();
+    _storageOperation = completion.future;
+    unawaited(() async {
+      try {
+        final state = await database.getBackupRestoreMaintenance();
+        final attempt = _maintenanceAttempt;
+        if (_closing ||
+            context.isCancelled() ||
+            attempt?.lease != lease ||
+            attempt!.released ||
+            attempt.release != null ||
+            state.activeLease != lease ||
+            lease.bootId != bootId ||
+            lease.connectionId != context.connectionId ||
+            storage.pendingPlan?.id != plan.id) {
+          throw const OwnerUnavailableException();
+        }
+        await _setMaintenanceGate(blocked: true);
+        completion.complete(
+          await storage.reauthorize(
+            expectedRevision: expectedRevision,
+            expectedGeneration: expectedGeneration,
+            planId: plan.id,
+            renewedStores: renewedStores,
+          ),
+        );
+      } catch (error, stack) {
+        completion.completeError(error, stack);
+      } finally {
+        _storageOperation = null;
+      }
+    }());
+    return completion.future;
+  }
+
   Future<void> _installRepair() {
     final existing = _repairInstallation;
     if (existing != null) return existing;
@@ -438,7 +695,9 @@ final class AndroidOwnerRuntime {
   /// gone. Concurrent calls share initialization; a failed manager retains its
   /// own failed initialize Future and cannot silently acquire a second writer.
   Future<bool> refreshBackupRecovery() {
-    if (_closing) return Future.error(const OwnerUnavailableException());
+    if (_closing || _shutdownRetired) {
+      return Future.error(const OwnerUnavailableException());
+    }
     final existing = _recoveryRefresh;
     if (existing != null) return existing;
     final completion = Completer<bool>();
@@ -454,10 +713,19 @@ final class AndroidOwnerRuntime {
           }
           if (!_requiresBackupRecovery) return true;
           await _setMaintenanceGate(blocked: true);
+          await storage.refresh();
+          if (!storage.snapshot.configurationValid) return false;
+          await mediaStores.activate(storage.activeDescriptor);
           if (_closing || _maintenanceAttempt != null) return false;
           _downloadsInitializationStarted = true;
           await downloads.initialize();
           _downloadsReady = true;
+          if (storage.recoveryRequired) {
+            await storage.recoverAtColdStartup();
+          }
+          if (storage.recoveryRequired || downloads.mediaMigrationBlocked) {
+            return false;
+          }
           if (_closing || _maintenanceAttempt != null) return false;
           if (_maintenanceNeedsDrain) {
             // An explicit refresh after a failed, detached acquisition must
@@ -505,20 +773,32 @@ final class AndroidOwnerRuntime {
   }
 
   void startRestoration() {
-    if (_closing || _requiresBackupRecovery || _restoration != null) return;
+    if (_closing ||
+        _shutdownRetired ||
+        _requiresBackupRecovery ||
+        storage.recoveryRequired ||
+        _restoration != null) {
+      return;
+    }
     _restoration = _activity.run(() async {
-      if (!_closing && !_requiresBackupRecovery) await account.restore();
+      if (!_closing && !_requiresBackupRecovery && !storage.recoveryRequired) {
+        await account.restore();
+      }
     });
     unawaited(_restoration!.catchError((Object _) {}));
   }
 
   void _accountChanged() {
-    if (_closing) return;
+    if (_closing || _shutdownRetired) return;
     if (authority.observe(account)) {
       if (_downloadsReady) downloads.cancelForSessionChange();
     }
+    final generation = authority.identity.generation;
+    if (generation != null && generation > _downloadProjectionGeneration) {
+      _downloadProjectionGeneration = generation;
+    }
     endpoint.authorityChanged();
-    if (_requiresBackupRecovery) return;
+    if (_requiresBackupRecovery || storage.recoveryRequired) return;
     final identity = authority.identity;
     // A suspension revokes synchronously; the queued tail only awaits its
     // actual drain. Transient restoring of the same authority keeps its permit.
@@ -546,7 +826,12 @@ final class AndroidOwnerRuntime {
     _activity.setDownloadsActive(
       downloads.executionPermitted && downloads.hasActiveDownloads,
     );
-    if (_closing || _requiresBackupRecovery) return;
+    if (_closing ||
+        _shutdownRetired ||
+        _requiresBackupRecovery ||
+        storage.recoveryRequired) {
+      return;
+    }
     unawaited(_schedule().catchError((Object _) {}));
     final host = _host;
     if (host != null &&
@@ -559,7 +844,10 @@ final class AndroidOwnerRuntime {
 
   Future<void> _schedule({bool repair = false, bool recovering = false}) {
     if (_closing ||
+        _shutdownRetired ||
         !_downloadsReady ||
+        storage.recoveryRequired ||
+        downloads.mediaMigrationBlocked ||
         (_requiresBackupRecovery && !recovering)) {
       return Future.value();
     }
@@ -568,7 +856,11 @@ final class AndroidOwnerRuntime {
     // coalesces concurrent callers while retaining every commit wakeup.
     operation = _activity
         .run(() {
-          if (_closing || (_requiresBackupRecovery && !recovering)) {
+          if (_closing ||
+              _shutdownRetired ||
+              storage.recoveryRequired ||
+              downloads.mediaMigrationBlocked ||
+              (_requiresBackupRecovery && !recovering)) {
             return Future<void>.value();
           }
           return repair
@@ -605,7 +897,10 @@ final class AndroidOwnerRuntime {
         (mode == 'repair') != (snapshot == null)) {
       return Future.error(const OwnerProtocolException());
     }
-    if (_requiresBackupRecovery) {
+    if (_shutdownRetired ||
+        _requiresBackupRecovery ||
+        storage.recoveryRequired ||
+        downloads.mediaMigrationBlocked) {
       // A stale OS job is ordinary while recovery is pending. Finish its native
       // reference without touching the manager, schedule store or credentials.
       final operation = _queueHost(() => _nativeScheduler.finish(hostId));
@@ -735,12 +1030,16 @@ final class AndroidOwnerRuntime {
     unawaited(suspension.catchError((Object _) {}));
     await release(server.close);
     await release(downloadHandler.close);
+    await release(storageHandler.close);
     await release(accountHandler.close);
     await release(endpoint.close);
     await release(() async {
       await _recoveryRefresh;
     });
     await release(_closeMaintenance);
+    await release(storage.close);
+    await release(_drainStorageVerifiers);
+    storage.removeListener(_storageChanged);
     await _restoration?.catchError((Object _) {});
     await _permit.catchError((Object _) {});
     await _hostTail.catchError((Object _) {});
@@ -748,7 +1047,7 @@ final class AndroidOwnerRuntime {
     await release(() async {
       await Future.wait(_scheduleFlights.toList());
       // Flush cancellation/completion changes before releasing the store.
-      if (_downloadsReady && !_requiresBackupRecovery) {
+      if (_downloadsReady && !requiresBackupRecovery) {
         await _scheduleReconciler.reconcile();
       }
     });

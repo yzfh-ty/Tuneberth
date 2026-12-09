@@ -8,6 +8,7 @@ import '../features/library/presentation/favorites_page.dart';
 import '../features/library/presentation/library_page.dart';
 import '../features/library/presentation/playlists_page.dart';
 import '../features/offline/presentation/offline_downloads_page.dart';
+import '../features/offline/presentation/android_offline_directory_controller.dart';
 import '../features/playback/presentation/player_bar.dart';
 import '../features/playback/presentation/playback_shortcuts.dart';
 import '../features/settings/presentation/settings_page.dart';
@@ -37,6 +38,7 @@ class AppShell extends StatefulWidget {
     this.desktopShell,
     this.pickBackupArchive,
     this.prepareRestore,
+    this.applyAndroidOfflineStorage,
     this.initialAudioPaths = const [],
   });
 
@@ -46,6 +48,7 @@ class AppShell extends StatefulWidget {
   final DesktopShellController? desktopShell;
   final Future<Uint8List?> Function()? pickBackupArchive;
   final Future<void> Function(Uint8List bytes)? prepareRestore;
+  final AndroidOfflineStorageApply? applyAndroidOfflineStorage;
   final List<String> initialAudioPaths;
 
   @override
@@ -228,6 +231,8 @@ class _AppShellState extends State<AppShell> {
         crossfade: deps.crossfade,
         offlineDownloads: deps.offlineDownloads,
         offlineDirectory: deps.offlineDirectory,
+        androidOfflineDirectory: deps.androidOfflineDirectory,
+        applyAndroidOfflineStorage: widget.applyAndroidOfflineStorage,
         onRelocateLocalFolder: deps.relocateLocalFolder,
         captureBackupArchive: deps.canExportBackup
             ? deps.captureBackupArchive

@@ -6,6 +6,9 @@ import '../core/owner/owner_client.dart';
 import '../core/owner/owner_maintenance.dart';
 import '../core/owner/owner_rpc.dart';
 import '../core/owner/owner_wire.dart';
+import '../core/owner/owner_storage.dart';
+import '../features/offline/domain/android_offline_storage.dart';
+import '../features/offline/domain/offline_media_store.dart';
 
 /// A process-owned maintenance connection, never an account or download graph.
 /// An uncertain exchange keeps its exact native connection and acquire nonce.
@@ -38,10 +41,15 @@ final class AppOwnerMaintenance {
   final _PinnedMaintenanceTransport _transport;
   late final OwnerClient _rpc;
   late final OwnerMaintenanceClient _controls;
+  OwnerStorageClient? _storage;
   final _accepted = <Future<void>>{};
   Future<void>? _connecting;
   Future<BackupRestoreMaintenanceLease>? _acquiring;
   Future<OwnerMaintenanceStatus>? _releasing;
+  Future<OwnerMaintenanceStatus>? _retiring;
+  BackupRestoreMaintenanceLease? _lastRetiredLease;
+  OwnerMaintenanceStatus? _retiredStatus;
+  bool _retirementStarted = false;
   Future<void>? _closing;
   String? _acquisitionNonce;
   BackupRestoreMaintenanceLease? _lease;
@@ -115,6 +123,75 @@ final class AppOwnerMaintenance {
     return _controls.refresh();
   });
 
+  Future<AndroidOfflineStorageSnapshot> applyStorage({
+    required AndroidOfflineStorageSnapshot expected,
+    required String planId,
+    required BackupRestoreMaintenanceLease lease,
+  }) => _run(() async {
+    await _ensureConnected();
+    if (_lease != lease ||
+        _retirementStarted ||
+        _releaseNeedsConfirmation ||
+        _releasing != null ||
+        lease.bootId != bootId ||
+        lease.connectionId != connectionId) {
+      throw const OwnerProtocolException();
+    }
+    final storage = _storage ??= OwnerStorageClient(rpc: _rpc);
+    final originalPlan = expected.pending;
+    if (expected.bootId != bootId || originalPlan?.id != planId) {
+      throw const OwnerProtocolException();
+    }
+    final current = await storage.snapshot(refresh: true);
+    if (current.pending == null) {
+      if (current.active == originalPlan!.target &&
+          current.storageGeneration == originalPlan.targetGeneration &&
+          !current.recoveryRequired) {
+        return current;
+      }
+      throw const OwnerProtocolException();
+    }
+    if (current.pending!.id != planId ||
+        current.pending!.target != originalPlan!.target ||
+        current.pending!.targetGeneration != originalPlan.targetGeneration) {
+      throw const OwnerProtocolException();
+    }
+    return storage.apply(expected: current, planId: planId, lease: lease);
+  });
+
+  Future<AndroidOfflineStorageSnapshot> reauthorizeStorage({
+    required AndroidOfflineStorageSnapshot expected,
+    required String planId,
+    required BackupRestoreMaintenanceLease lease,
+    required List<OfflineNativeStore> renewedStores,
+  }) => _run(() async {
+    await _ensureConnected();
+    if (_lease != lease ||
+        _retirementStarted ||
+        _releaseNeedsConfirmation ||
+        _releasing != null ||
+        lease.bootId != bootId ||
+        lease.connectionId != connectionId ||
+        expected.bootId != bootId ||
+        expected.pending?.id != planId) {
+      throw const OwnerProtocolException();
+    }
+    final storage = _storage ??= OwnerStorageClient(rpc: _rpc);
+    final current = await storage.snapshot(refresh: true);
+    if (current.pending?.id != planId ||
+        current.pending?.target != expected.pending!.target ||
+        current.pending?.targetGeneration !=
+            expected.pending!.targetGeneration) {
+      throw const OwnerProtocolException();
+    }
+    return storage.reauthorize(
+      expected: current,
+      planId: planId,
+      lease: lease,
+      renewedStores: renewedStores,
+    );
+  });
+
   Future<BackupRestoreMaintenanceLease> acquire({required String nonce}) {
     try {
       _checkOpen();
@@ -122,6 +199,7 @@ final class AppOwnerMaintenance {
         throw const OwnerProtocolException();
       }
       if ((_acquisitionNonce != null && _acquisitionNonce != nonce) ||
+          _retirementStarted ||
           _releasing != null ||
           _releaseNeedsConfirmation) {
         throw StateError('原恢复维护请求尚未确认释放');
@@ -163,7 +241,8 @@ final class AppOwnerMaintenance {
     try {
       _checkOpen();
       lease.validate();
-      if ((_acquisitionNonce != null && _acquisitionNonce != lease.nonce) ||
+      if (_retirementStarted ||
+          (_acquisitionNonce != null && _acquisitionNonce != lease.nonce) ||
           (_lease != null && _lease != lease) ||
           (_acquisitionNonce == null && _lastReleasedLease != lease) ||
           _acquiring != null) {
@@ -210,6 +289,60 @@ final class AppOwnerMaintenance {
     return completion.future;
   }
 
+  /// Final shutdown retires this capability while keeping ordinary Owner work
+  /// fenced. An unfinished device migration must remain recoverable on disk.
+  Future<OwnerMaintenanceStatus> retire(BackupRestoreMaintenanceLease lease) {
+    try {
+      _checkOpen();
+      lease.validate();
+      if (lease == _lastRetiredLease && _retiredStatus != null) {
+        return Future.value(_retiredStatus!);
+      }
+      if ((_acquisitionNonce != null && _acquisitionNonce != lease.nonce) ||
+          (_lease != null && _lease != lease) ||
+          (_acquisitionNonce == null && _lastReleasedLease != lease) ||
+          _acquiring != null ||
+          _releasing != null) {
+        throw const OwnerProtocolException();
+      }
+    } catch (error, stack) {
+      return Future.error(error, stack);
+    }
+    final existing = _retiring;
+    if (existing != null) return existing;
+    _retirementStarted = true;
+    _lease = lease;
+    _acquisitionNonce = lease.nonce;
+    _releaseNeedsConfirmation = true;
+    final completion = Completer<OwnerMaintenanceStatus>();
+    _retiring = completion.future;
+    unawaited(
+      _run(() async {
+        await _ensureConnected();
+        if (lease.bootId != bootId || lease.connectionId != connectionId) {
+          throw const OwnerProtocolException();
+        }
+        final status = await _controls.retire(lease);
+        _lastRetiredLease = lease;
+        _retiredStatus = status;
+        _lease = null;
+        _acquisitionNonce = null;
+        _releaseNeedsConfirmation = false;
+        return status;
+      }).then<void>(
+        (status) {
+          _retiring = null;
+          completion.complete(status);
+        },
+        onError: (Object error, StackTrace stack) {
+          _retiring = null;
+          completion.completeError(error, stack);
+        },
+      ),
+    );
+    return completion.future;
+  }
+
   /// Final process shutdown stops new controls before graph drains begin.
   /// Accepted controls retain their exact connection until they settle.
   void stopAdmission() => _closedToOperations = true;
@@ -227,6 +360,7 @@ final class AppOwnerMaintenance {
           await Future.wait(_accepted.toList());
         }
         if (!_rpcClosed) {
+          await _storage?.close();
           await _rpc.close();
           _rpcClosed = true;
         }
